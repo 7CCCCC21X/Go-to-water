@@ -61,7 +61,7 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 | `PREMATCH_DRY_RUN` | `true` | 实盘前先只签名、不发送 |
 
 5. 重启策略用默认的 On Failure 即可；**不要开 Serverless（App Sleeping）**。
-6. 建议设 Watch Paths（Settings → Build）：`src/**`、`Cargo.toml`、`Cargo.lock`、`Dockerfile`，免得改文档也触发部署。每次部署 = 程序重启：旧实例全撤退出，新实例实盘先对账再挂单。
+6. **建议关掉自动部署**（服务 Settings 里 GitHub 自动部署点 Disable）：这个分支上的任何推送（包括以后让 Claude 改代码）都会触发重新部署，也就是在你不知情时重启做市程序。要更新时按 Ctrl/Cmd+K → Deploy Latest Commit 手动部署。如果保留自动部署，至少设 Watch Paths（Settings → Build）：`src/**`、`Cargo.toml`、`Cargo.lock`、`Dockerfile`。每次部署 = 程序重启：旧实例全撤退出，新实例实盘先对账再挂单。
 
 ### 日常操作
 
