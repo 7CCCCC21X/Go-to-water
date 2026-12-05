@@ -138,9 +138,8 @@ pub struct OddsApiConfig {
     pub regions: String,
     /// 非空时用 bookmakers 参数代替 regions（每 10 家公司计 1 个 region 的额度）。
     pub bookmakers: Vec<String>,
-    /// 套餐每月额度：拿到第一个响应头之前按它估算预算。额度在每月 1 日重置。
-    pub monthly_credits: u32,
-    /// 保留额度，不用于常规轮询。
+    /// 保留额度，不用于常规轮询。剩余额度取自每次响应的 `x-requests-remaining`，
+    /// 按“到下月 1 日（官方额度重置日）还剩多少时间”均摊。
     pub reserve_credits: u32,
     /// 同一个 sport 两次请求的最小间隔（含“漂移触发刷新”）。
     #[serde(with = "dur")]
@@ -165,7 +164,6 @@ impl Default for OddsApiConfig {
             base_url: "https://api.the-odds-api.com".into(),
             regions: "eu".into(),
             bookmakers: vec![],
-            monthly_credits: 500,
             reserve_credits: 20,
             min_interval: Duration::seconds(60),
             tiers: vec![
