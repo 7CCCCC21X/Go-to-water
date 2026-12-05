@@ -1,0 +1,271 @@
+//! 按距开赛时间分阶段 + 新闻窗口 + 订单过期时间。
+//!
+//! 盘前做市最容易亏钱的不是平时，而是开赛前的信息真空期
+//! （电竞的 BP/选图、临时替补；NBA 的伤病名单）。所以：
+//! - 越接近开赛，挂单越少、价差越宽、对赔率新鲜度要求越高；
+//! - 最后一段只做减仓；截止后全撤；
+//! - 每张订单的过期时间都不晚于截止时间 —— 机器人宕机，单子也会在开赛前自己失效。
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum Phase {
+    /// 离开赛太远：信息少、赔率稀，暂不挂单。
+    NotOpen,
+    /// 正常双边报价。
+    Normal,
+    /// 临近开赛：缩量、加宽、赔率新鲜度要求更高。
+    Caution,
+    /// 只挂减仓方向。
+    ReduceOnly,
+    /// 截止：全撤，不带单进滚球。
+    Closed,
+}
+
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Phase::NotOpen => "未开盘",
+            Phase::Normal => "正常",
+            Phase::Caution => "谨慎",
+            Phase::ReduceOnly => "只减仓",
+            Phase::Closed => "已截止",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScheduleConfig {
+    /// 开赛前多久开始挂单。
+    #[serde(with = "dur")]
+    pub open_before: Duration,
+    /// 开赛前多久进入谨慎阶段。
+    #[serde(with = "dur")]
+    pub caution_before: Duration,
+    /// 开赛前多久进入只减仓阶段。
+    #[serde(with = "dur")]
+    pub reduce_only_before: Duration,
+    /// 开赛前多久全撤（截止）。
+    #[serde(with = "dur")]
+    pub cutoff_before: Duration,
+}
+
+impl ScheduleConfig {
+    /// 电竞默认：BP/选图通常在开赛前 10~20 分钟，截止要更早。
+    pub fn esports_default() -> Self {
+        Self {
+            open_before: Duration::hours(36),
+            caution_before: Duration::hours(2),
+            reduce_only_before: Duration::minutes(45),
+            cutoff_before: Duration::minutes(20),
+        }
+    }
+
+    /// 传统体育默认（NBA 等）：伤病名单在开赛前 30~60 分钟最终确认。
+    pub fn traditional_default() -> Self {
+        Self {
+            open_before: Duration::hours(24),
+            caution_before: Duration::minutes(90),
+            reduce_only_before: Duration::minutes(45),
+            cutoff_before: Duration::minutes(15),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let ok = self.open_before > self.caution_before
+            && self.caution_before > self.reduce_only_before
+            && self.reduce_only_before > self.cutoff_before
+            && self.cutoff_before >= Duration::zero();
+        if ok {
+            Ok(())
+        } else {
+            Err("需要 open_before > caution_before > reduce_only_before > cutoff_before ≥ 0".into())
+        }
+    }
+
+    pub fn phase(&self, start: DateTime<Utc>, now: DateTime<Utc>) -> Phase {
+        let t = start - now;
+        if t <= self.cutoff_before {
+            Phase::Closed
+        } else if t <= self.reduce_only_before {
+            Phase::ReduceOnly
+        } else if t <= self.caution_before {
+            Phase::Caution
+        } else if t <= self.open_before {
+            Phase::Normal
+        } else {
+            Phase::NotOpen
+        }
+    }
+
+    /// 截止时刻。
+    pub fn cutoff_at(&self, start: DateTime<Utc>) -> DateTime<Utc> {
+        start - self.cutoff_before
+    }
+
+    /// 订单过期时间 = min(现在 + ttl, 截止时刻)。剩余寿命太短（<10s）就不下单。
+    pub fn order_expiry(
+        &self,
+        start: DateTime<Utc>,
+        now: DateTime<Utc>,
+        ttl: Duration,
+    ) -> Option<DateTime<Utc>> {
+        let exp = (now + ttl).min(self.cutoff_at(start));
+        (exp > now + Duration::seconds(10)).then_some(exp)
+    }
+}
+
+/// 新闻/阵容窗口：这段时间内不挂单（例如已知的伤病名单发布时间、BP 时间）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Blackout {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub reason: String,
+}
+
+pub fn active_blackout(blackouts: &[Blackout], now: DateTime<Utc>) -> Option<&Blackout> {
+    blackouts.iter().find(|b| b.start <= now && now < b.end)
+}
+
+/// 解析 "36h"、"1h30m"、"90s"、"2d" 这类时长；纯数字按秒。
+pub fn parse_duration(s: &str) -> Result<Duration, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("空时长".into());
+    }
+    if let Ok(secs) = s.parse::<i64>() {
+        return Ok(Duration::seconds(secs));
+    }
+    let mut total = Duration::zero();
+    let mut num = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_digit() {
+            num.push(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            continue;
+        }
+        let n: i64 = num.parse().map_err(|_| format!("时长格式错误: {s}"))?;
+        num.clear();
+        total += match ch {
+            'd' => Duration::days(n),
+            'h' => Duration::hours(n),
+            'm' => Duration::minutes(n),
+            's' => Duration::seconds(n),
+            _ => return Err(format!("未知时长单位 '{ch}'（支持 d/h/m/s）: {s}")),
+        };
+    }
+    if !num.is_empty() {
+        return Err(format!("时长缺少单位: {s}"));
+    }
+    Ok(total)
+}
+
+pub fn format_duration(d: Duration) -> String {
+    let mut secs = d.num_seconds();
+    if secs == 0 {
+        return "0s".into();
+    }
+    let mut out = String::new();
+    if secs < 0 {
+        out.push('-');
+        secs = -secs;
+    }
+    for (unit, size) in [('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)] {
+        if secs >= size {
+            out.push_str(&format!("{}{unit}", secs / size));
+            secs %= size;
+        }
+    }
+    out
+}
+
+/// serde：时长用 "1h30m" 这样的字符串（或整数秒）。
+pub mod dur {
+    use super::{format_duration, parse_duration};
+    use chrono::Duration;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format_duration(*d))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Secs(i64),
+            Text(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Secs(s) => Ok(Duration::seconds(s)),
+            Raw::Text(t) => parse_duration(&t).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phases_by_time_to_start() {
+        let cfg = ScheduleConfig::esports_default();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let at = |mins: i64| cfg.phase(start, start - Duration::minutes(mins));
+        assert_eq!(at(60 * 40), Phase::NotOpen);
+        assert_eq!(at(60 * 10), Phase::Normal);
+        assert_eq!(at(90), Phase::Caution);
+        assert_eq!(at(30), Phase::ReduceOnly);
+        assert_eq!(at(20), Phase::Closed);
+        assert_eq!(at(-5), Phase::Closed);
+        cfg.validate().unwrap();
+        ScheduleConfig::traditional_default().validate().unwrap();
+    }
+
+    #[test]
+    fn expiry_never_passes_cutoff() {
+        let cfg = ScheduleConfig::esports_default();
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let now = start - Duration::minutes(25);
+        let exp = cfg.order_expiry(start, now, Duration::minutes(10)).unwrap();
+        assert_eq!(exp, start - Duration::minutes(20));
+        // 离截止只剩 5 秒：不下单
+        let late = start - Duration::minutes(20) - Duration::seconds(5);
+        assert!(
+            cfg.order_expiry(start, late, Duration::minutes(10))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn blackout_window() {
+        let t0 = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let b = vec![Blackout {
+            start: t0,
+            end: t0 + Duration::minutes(10),
+            reason: "伤病名单".into(),
+        }];
+        assert!(active_blackout(&b, t0 - Duration::seconds(1)).is_none());
+        assert!(active_blackout(&b, t0 + Duration::minutes(5)).is_some());
+        assert!(active_blackout(&b, t0 + Duration::minutes(10)).is_none());
+    }
+
+    #[test]
+    fn duration_parsing() {
+        assert_eq!(parse_duration("36h").unwrap(), Duration::hours(36));
+        assert_eq!(parse_duration("1h30m").unwrap(), Duration::minutes(90));
+        assert_eq!(parse_duration("90").unwrap(), Duration::seconds(90));
+        assert_eq!(parse_duration("2d 6h").unwrap(), Duration::hours(54));
+        assert!(parse_duration("10x").is_err());
+        assert!(parse_duration("10h5").is_err());
+        assert_eq!(format_duration(Duration::minutes(90)), "1h30m");
+        let cfg: ScheduleConfig = toml::from_str(
+            "open_before = \"36h\"\ncaution_before = \"2h\"\nreduce_only_before = 2700\ncutoff_before = \"20m\"",
+        )
+        .unwrap();
+        assert_eq!(cfg, ScheduleConfig::esports_default());
+    }
+}

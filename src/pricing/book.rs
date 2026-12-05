@@ -1,0 +1,332 @@
+//! 订单簿（L2）、微观价格（microprice）与时间序列缓存。
+//!
+//! 用在两处：
+//! - 参考盘口（Polymarket 同一结果的 token），算微观价格、深度和“自锚定以来的漂移”；
+//! - 我们自己的挂单场所（Predict.fun），算“去掉自己挂单后”别人的最优价，用于防吃单和只让一个 tick。
+
+use crate::types::{Level, QuoteSide, Top};
+use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
+use std::collections::{BTreeMap, VecDeque};
+
+/// 价格键：价格 × 1e6 取整，避免浮点做 key。
+type PriceKey = i64;
+const SCALE: f64 = 1_000_000.0;
+
+fn key(p: f64) -> PriceKey {
+    (p * SCALE).round() as PriceKey
+}
+
+fn unkey(k: PriceKey) -> f64 {
+    k as f64 / SCALE
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct L2Book {
+    bids: BTreeMap<PriceKey, f64>,
+    asks: BTreeMap<PriceKey, f64>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl L2Book {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 用快照整体替换。
+    pub fn replace(
+        &mut self,
+        bids: impl IntoIterator<Item = (f64, f64)>,
+        asks: impl IntoIterator<Item = (f64, f64)>,
+        ts: DateTime<Utc>,
+    ) {
+        self.bids.clear();
+        self.asks.clear();
+        for (p, s) in bids {
+            self.set(QuoteSide::Bid, p, s);
+        }
+        for (p, s) in asks {
+            self.set(QuoteSide::Ask, p, s);
+        }
+        self.updated_at = Some(ts);
+    }
+
+    /// 设置某一档的总量（不是增量）；size ≤ 0 删除该档。
+    pub fn set(&mut self, side: QuoteSide, price: f64, size: f64) {
+        if !(price.is_finite() && size.is_finite()) {
+            return;
+        }
+        let map = match side {
+            QuoteSide::Bid => &mut self.bids,
+            QuoteSide::Ask => &mut self.asks,
+        };
+        if size <= 0.0 {
+            map.remove(&key(price));
+        } else {
+            map.insert(key(price), size);
+        }
+    }
+
+    pub fn best_bid(&self) -> Option<Level> {
+        self.bids.iter().next_back().map(|(k, s)| Level {
+            price: unkey(*k),
+            size: *s,
+        })
+    }
+
+    pub fn best_ask(&self) -> Option<Level> {
+        self.asks.iter().next().map(|(k, s)| Level {
+            price: unkey(*k),
+            size: *s,
+        })
+    }
+
+    pub fn top(&self) -> Top {
+        Top {
+            bid: self.best_bid(),
+            ask: self.best_ask(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bids.is_empty() && self.asks.is_empty()
+    }
+
+    /// 买卖是否交叉（数据异常或增量丢失）。
+    pub fn is_crossed(&self) -> bool {
+        matches!((self.best_bid(), self.best_ask()), (Some(b), Some(a)) if b.price >= a.price)
+    }
+
+    /// 中间价 ± band 范围内两侧挂单的名义金额（价格 × 数量）之和。
+    pub fn depth_notional_within(&self, band: f64) -> f64 {
+        let Some(mid) = self.top().mid() else {
+            return 0.0;
+        };
+        let lo = key(mid - band);
+        let hi = key(mid + band);
+        let b: f64 = self.bids.range(lo..).map(|(k, s)| unkey(*k) * s).sum();
+        let a: f64 = self.asks.range(..=hi).map(|(k, s)| unkey(*k) * s).sum();
+        b + a
+    }
+
+    /// 从这本簿中扣掉一组“自己的挂单”（价格, 数量），返回别人挂单的视图。
+    /// 不扣掉的话，“只比最优价好一个 tick”会把自己当对手，越抬越高。
+    pub fn without(&self, own: &[(QuoteSide, f64, f64)]) -> L2Book {
+        let mut b = self.clone();
+        for &(side, price, size) in own {
+            let map = match side {
+                QuoteSide::Bid => &mut b.bids,
+                QuoteSide::Ask => &mut b.asks,
+            };
+            let k = key(price);
+            if let Some(level) = map.get_mut(&k) {
+                *level -= size;
+                if *level <= 1e-9 {
+                    map.remove(&k);
+                }
+            }
+        }
+        b
+    }
+
+    /// 把以 B 结果计价的簿翻转成以 A 计价：A 的买价 = 1 − B 的卖价。
+    pub fn complement(&self) -> L2Book {
+        let mut out = L2Book {
+            updated_at: self.updated_at,
+            ..Default::default()
+        };
+        for (k, s) in &self.asks {
+            out.bids.insert(key(1.0 - unkey(*k)), *s);
+        }
+        for (k, s) in &self.bids {
+            out.asks.insert(key(1.0 - unkey(*k)), *s);
+        }
+        out
+    }
+
+    pub fn signal(&self, depth_band: f64) -> Option<RefSignal> {
+        let top = self.top();
+        let (bid, ask) = (top.bid?, top.ask?);
+        if bid.price >= ask.price {
+            return None;
+        }
+        Some(RefSignal {
+            bid: bid.price,
+            ask: ask.price,
+            mid: 0.5 * (bid.price + ask.price),
+            micro: microprice(bid, ask),
+            spread: ask.price - bid.price,
+            depth_notional: self.depth_notional_within(depth_band),
+            ts: self.updated_at?,
+        })
+    }
+}
+
+/// 参考盘口的摘要信号。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RefSignal {
+    pub bid: f64,
+    pub ask: f64,
+    pub mid: f64,
+    /// 按对侧挂单量加权的中间价：买盘厚 → 价格更可能上行 → 微观价格偏向卖价。
+    pub micro: f64,
+    pub spread: f64,
+    /// 中间价附近一定范围内的挂单名义金额（美元）。
+    pub depth_notional: f64,
+    pub ts: DateTime<Utc>,
+}
+
+pub fn microprice(bid: Level, ask: Level) -> f64 {
+    let denom = bid.size + ask.size;
+    if denom <= 0.0 {
+        return 0.5 * (bid.price + ask.price);
+    }
+    (ask.price * bid.size + bid.price * ask.size) / denom
+}
+
+/// 定长时间窗口的 (时间, 值) 序列，用来查“某个时刻的参考价”。
+/// 外部赔率的 as-of 往往早于我们收到它的时间，漂移要从 as-of 那一刻算起。
+#[derive(Debug, Clone)]
+pub struct SeriesBuffer {
+    buf: VecDeque<(DateTime<Utc>, f64)>,
+    max_age: Duration,
+}
+
+impl SeriesBuffer {
+    pub fn new(max_age: Duration) -> Self {
+        Self {
+            buf: VecDeque::new(),
+            max_age,
+        }
+    }
+
+    pub fn push(&mut self, t: DateTime<Utc>, v: f64) {
+        // 乱序数据直接丢弃，保证单调
+        if let Some((last_t, _)) = self.buf.back()
+            && t < *last_t
+        {
+            return;
+        }
+        self.buf.push_back((t, v));
+        let cutoff = t - self.max_age;
+        // 至少保留一个早于 cutoff 的点，才能回答 cutoff 时刻的值
+        while self.buf.len() > 1 && self.buf[1].0 <= cutoff {
+            self.buf.pop_front();
+        }
+    }
+
+    /// 时刻 t 的值：t 之前（含）最后一个点。t 早于全部数据时返回 None。
+    pub fn at(&self, t: DateTime<Utc>) -> Option<f64> {
+        let idx = self.buf.partition_point(|(ts, _)| *ts <= t);
+        if idx == 0 {
+            None
+        } else {
+            Some(self.buf[idx - 1].1)
+        }
+    }
+
+    pub fn last(&self) -> Option<(DateTime<Utc>, f64)> {
+        self.buf.back().copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(s: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000 + s, 0).unwrap()
+    }
+
+    #[test]
+    fn book_levels_and_top() {
+        let mut b = L2Book::new();
+        b.replace(
+            [(0.48, 100.0), (0.47, 50.0)],
+            [(0.52, 300.0), (0.53, 10.0)],
+            ts(0),
+        );
+        assert_eq!(b.best_bid().unwrap().price, 0.48);
+        assert_eq!(b.best_ask().unwrap().price, 0.52);
+        b.set(QuoteSide::Bid, 0.48, 0.0);
+        assert_eq!(b.best_bid().unwrap().price, 0.47);
+        b.set(QuoteSide::Bid, 0.49, 20.0);
+        assert_eq!(
+            b.best_bid().unwrap(),
+            Level {
+                price: 0.49,
+                size: 20.0
+            }
+        );
+        assert!(!b.is_crossed());
+        b.set(QuoteSide::Bid, 0.55, 1.0);
+        assert!(b.is_crossed());
+    }
+
+    #[test]
+    fn microprice_leans_to_thin_side() {
+        let bid = Level {
+            price: 0.48,
+            size: 300.0,
+        };
+        let ask = Level {
+            price: 0.52,
+            size: 100.0,
+        };
+        // 买盘厚，微观价格靠近卖价
+        let m = microprice(bid, ask);
+        assert!((m - 0.51).abs() < 1e-12);
+    }
+
+    #[test]
+    fn depth_within_band() {
+        let mut b = L2Book::new();
+        b.replace([(0.48, 100.0), (0.40, 1000.0)], [(0.52, 100.0)], ts(0));
+        // mid 0.50，band 0.03 → 只算 0.48 和 0.52 两档
+        let d = b.depth_notional_within(0.03);
+        assert!((d - (0.48 * 100.0 + 0.52 * 100.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn removing_own_orders() {
+        let mut b = L2Book::new();
+        b.replace([(0.45, 100.0), (0.44, 50.0)], [(0.55, 80.0)], ts(0));
+        let others = b.without(&[(QuoteSide::Bid, 0.45, 100.0), (QuoteSide::Ask, 0.55, 30.0)]);
+        assert_eq!(others.best_bid().unwrap().price, 0.44);
+        assert_eq!(
+            others.best_ask().unwrap(),
+            Level {
+                price: 0.55,
+                size: 50.0
+            }
+        );
+    }
+
+    #[test]
+    fn complement_flips_sides() {
+        let mut b = L2Book::new();
+        b.replace([(0.30, 10.0)], [(0.35, 20.0)], ts(0));
+        let a = b.complement();
+        assert!((a.best_bid().unwrap().price - 0.65).abs() < 1e-9);
+        assert!((a.best_ask().unwrap().price - 0.70).abs() < 1e-9);
+        assert_eq!(a.best_bid().unwrap().size, 20.0);
+    }
+
+    #[test]
+    fn series_lookup() {
+        let mut s = SeriesBuffer::new(Duration::seconds(100));
+        s.push(ts(0), 0.50);
+        s.push(ts(10), 0.52);
+        s.push(ts(20), 0.55);
+        assert_eq!(s.at(ts(-1)), None);
+        assert_eq!(s.at(ts(0)), Some(0.50));
+        assert_eq!(s.at(ts(15)), Some(0.52));
+        assert_eq!(s.at(ts(99)), Some(0.55));
+        // 过期修剪后仍能回答窗口起点的值
+        s.push(ts(200), 0.60);
+        assert_eq!(s.at(ts(150)), Some(0.55));
+        // 乱序丢弃
+        s.push(ts(150), 0.1);
+        assert_eq!(s.last().unwrap().1, 0.60);
+    }
+}

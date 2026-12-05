@@ -1,0 +1,6 @@
+/target
+# 你自己的配置和赔率文件（可能含市场映射、仓位信息）
+/config.toml
+/odds.toml
+.env
+*.log

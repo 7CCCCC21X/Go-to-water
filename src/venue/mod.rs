@@ -1,0 +1,72 @@
+//! 下单通道：引擎发出 [`VenueCommand`]，通道回报 [`ExecReport`]。
+
+pub mod paper;
+pub mod predict;
+
+use crate::risk::Execution;
+use crate::types::{MarketId, QuoteSide};
+use chrono::{DateTime, Utc};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VenueCommand {
+    Place {
+        market: MarketId,
+        client_id: u64,
+        side: QuoteSide,
+        exec: Execution,
+        /// A 计价的报价
+        price: f64,
+        size: f64,
+        expires_at: DateTime<Utc>,
+    },
+    Cancel {
+        market: MarketId,
+        client_id: u64,
+    },
+    /// market = None 表示所有市场。
+    CancelAll {
+        market: Option<MarketId>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExecReport {
+    Accepted {
+        market: MarketId,
+        client_id: u64,
+        venue_id: String,
+    },
+    Rejected {
+        market: MarketId,
+        client_id: u64,
+        reason: String,
+    },
+    /// 已撤（含过期）。
+    Cancelled { market: MarketId, client_id: u64 },
+    CancelRejected {
+        market: MarketId,
+        client_id: u64,
+        reason: String,
+    },
+    Fill {
+        market: MarketId,
+        client_id: u64,
+        /// A 计价的成交价
+        price: f64,
+        shares: f64,
+        fee: f64,
+        ts: DateTime<Utc>,
+    },
+}
+
+impl ExecReport {
+    pub fn market(&self) -> &str {
+        match self {
+            ExecReport::Accepted { market, .. }
+            | ExecReport::Rejected { market, .. }
+            | ExecReport::Cancelled { market, .. }
+            | ExecReport::CancelRejected { market, .. }
+            | ExecReport::Fill { market, .. } => market,
+        }
+    }
+}

@@ -1,0 +1,19 @@
+# 手动赔率文件：从 HLTV / OddsPortal / Esports Insider 等比价网站读“整场胜负（Match Winner）”的十进制赔率。
+# 复制为 odds.toml。每次更新保存即可，引擎会自动重新加载。
+#
+# 规则：
+# - 同一家公司的两个数字写在同一行，不要把不同公司两边的最高价拼成一组；
+# - odds 的顺序 = 配置里的 [outcome_a, outcome_b]（BO2 有平局再加第三个）；
+# - at = 读数时间（UTC）。省略则用文件保存时间。锚太旧引擎会自动撤单。
+
+[[quote]]
+market = "cs2-one6-mouz-2026-12-05"
+bookmaker = "pinnacle"
+odds = [1.24, 4.40]
+at = "2026-12-05T14:05:00Z"
+
+[[quote]]
+market = "cs2-one6-mouz-2026-12-05"
+bookmaker = "bet365"
+odds = [1.22, 4.00]
+at = "2026-12-05T14:05:00Z"
