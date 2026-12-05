@@ -4,7 +4,10 @@
 //! （电竞的 BP/选图、临时替补；NBA 的伤病名单）。所以：
 //! - 越接近开赛，挂单越少、价差越宽、对赔率新鲜度要求越高；
 //! - 最后一段只做减仓；截止后全撤；
-//! - 每张订单的过期时间都不晚于截止时间 —— 机器人宕机，单子也会在开赛前自己失效。
+//! - 每张订单签名时写入的过期时间都不晚于截止时间和下一个新闻窗口 ——
+//!   机器人宕机，单子也会在截止前自己失效。
+//!   开赛时间提前时，已挂单的过期时间可能晚于新的截止时间，引擎会主动撤掉重挂
+//!   （见 [`max_allowed_expiry`] 与 oms 对账）。
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -36,6 +39,7 @@ impl Phase {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduleConfig {
     /// 开赛前多久开始挂单。
     #[serde(with = "dur")]
@@ -103,21 +107,11 @@ impl ScheduleConfig {
     pub fn cutoff_at(&self, start: DateTime<Utc>) -> DateTime<Utc> {
         start - self.cutoff_before
     }
-
-    /// 订单过期时间 = min(现在 + ttl, 截止时刻)。剩余寿命太短（<10s）就不下单。
-    pub fn order_expiry(
-        &self,
-        start: DateTime<Utc>,
-        now: DateTime<Utc>,
-        ttl: Duration,
-    ) -> Option<DateTime<Utc>> {
-        let exp = (now + ttl).min(self.cutoff_at(start));
-        (exp > now + Duration::seconds(10)).then_some(exp)
-    }
 }
 
 /// 新闻/阵容窗口：这段时间内不挂单（例如已知的伤病名单发布时间、BP 时间）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Blackout {
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
@@ -128,13 +122,46 @@ pub fn active_blackout(blackouts: &[Blackout], now: DateTime<Utc>) -> Option<&Bl
     blackouts.iter().find(|b| b.start <= now && now < b.end)
 }
 
-/// 解析 "36h"、"1h30m"、"90s"、"2d" 这类时长；纯数字按秒。
+/// 已挂单允许的最晚过期时间 = min(截止时刻, 下一个新闻窗口开始)。
+/// 已挂单的签名过期时间晚于它（例如开赛时间提前了），就必须撤掉重挂。
+pub fn max_allowed_expiry(
+    schedule: &ScheduleConfig,
+    start: DateTime<Utc>,
+    blackouts: &[Blackout],
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    blackouts
+        .iter()
+        .filter(|b| b.end > now)
+        .map(|b| b.start)
+        .fold(schedule.cutoff_at(start), DateTime::min)
+}
+
+/// 新订单的过期时间 = min(现在 + ttl, [`max_allowed_expiry`])。
+/// 剩余寿命不足 `min_ttl` 时不下单：Predict 要求过期时间至少在 2 分钟之后，
+/// 否则返回 `create_order_expiry_too_soon`（截止前最后两分钟反复下单被拒会打满限流）。
+pub fn order_expiry(
+    schedule: &ScheduleConfig,
+    start: DateTime<Utc>,
+    blackouts: &[Blackout],
+    now: DateTime<Utc>,
+    ttl: Duration,
+    min_ttl: Duration,
+) -> Option<DateTime<Utc>> {
+    let exp = (now + ttl).min(max_allowed_expiry(schedule, start, blackouts, now));
+    (exp - now >= min_ttl).then_some(exp)
+}
+
+/// 解析 "36h"、"1h30m"、"90s"、"2d" 这类时长；纯数字按秒。不接受负数。
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     if s.is_empty() {
         return Err("空时长".into());
     }
     if let Ok(secs) = s.parse::<i64>() {
+        if secs < 0 {
+            return Err(format!("时长不能为负: {s}"));
+        }
         return Ok(Duration::seconds(secs));
     }
     let mut total = Duration::zero();
@@ -182,7 +209,7 @@ pub fn format_duration(d: Duration) -> String {
     out
 }
 
-/// serde：时长用 "1h30m" 这样的字符串（或整数秒）。
+/// serde：时长用 "1h30m" 这样的字符串（或非负整数秒）。
 pub mod dur {
     use super::{format_duration, parse_duration};
     use chrono::Duration;
@@ -200,6 +227,7 @@ pub mod dur {
             Text(String),
         }
         match Raw::deserialize(d)? {
+            Raw::Secs(s) if s < 0 => Err(serde::de::Error::custom(format!("时长不能为负: {s}"))),
             Raw::Secs(s) => Ok(Duration::seconds(s)),
             Raw::Text(t) => parse_duration(&t).map_err(serde::de::Error::custom),
         }
@@ -210,11 +238,14 @@ pub mod dur {
 mod tests {
     use super::*;
 
+    fn start() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
     #[test]
     fn phases_by_time_to_start() {
         let cfg = ScheduleConfig::esports_default();
-        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let at = |mins: i64| cfg.phase(start, start - Duration::minutes(mins));
+        let at = |mins: i64| cfg.phase(start(), start() - Duration::minutes(mins));
         assert_eq!(at(60 * 40), Phase::NotOpen);
         assert_eq!(at(60 * 10), Phase::Normal);
         assert_eq!(at(90), Phase::Caution);
@@ -226,23 +257,51 @@ mod tests {
     }
 
     #[test]
-    fn expiry_never_passes_cutoff() {
+    fn expiry_never_passes_cutoff_and_respects_min_ttl() {
         let cfg = ScheduleConfig::esports_default();
-        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        let now = start - Duration::minutes(25);
-        let exp = cfg.order_expiry(start, now, Duration::minutes(10)).unwrap();
-        assert_eq!(exp, start - Duration::minutes(20));
-        // 离截止只剩 5 秒：不下单
-        let late = start - Duration::minutes(20) - Duration::seconds(5);
-        assert!(
-            cfg.order_expiry(start, late, Duration::minutes(10))
-                .is_none()
+        let min_ttl = Duration::seconds(135);
+        let now = start() - Duration::minutes(25);
+        let exp = order_expiry(&cfg, start(), &[], now, Duration::minutes(10), min_ttl).unwrap();
+        assert_eq!(exp, start() - Duration::minutes(20));
+        // 离截止只剩 90 秒：Predict 要求至少 2 分钟，不再下单
+        let late = start() - Duration::minutes(20) - Duration::seconds(90);
+        assert!(order_expiry(&cfg, start(), &[], late, Duration::minutes(10), min_ttl).is_none());
+    }
+
+    #[test]
+    fn expiry_stops_before_next_blackout() {
+        let cfg = ScheduleConfig::esports_default();
+        let now = start() - Duration::hours(3);
+        let b = vec![Blackout {
+            start: now + Duration::minutes(5),
+            end: now + Duration::minutes(15),
+            reason: "BP".into(),
+        }];
+        let exp = order_expiry(
+            &cfg,
+            start(),
+            &b,
+            now,
+            Duration::minutes(10),
+            Duration::seconds(135),
+        )
+        .unwrap();
+        assert_eq!(exp, now + Duration::minutes(5));
+        assert_eq!(
+            max_allowed_expiry(&cfg, start(), &b, now),
+            now + Duration::minutes(5)
+        );
+        // 窗口过去之后不再受它限制
+        let after = now + Duration::minutes(16);
+        assert_eq!(
+            max_allowed_expiry(&cfg, start(), &b, after),
+            cfg.cutoff_at(start())
         );
     }
 
     #[test]
     fn blackout_window() {
-        let t0 = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let t0 = start();
         let b = vec![Blackout {
             start: t0,
             end: t0 + Duration::minutes(10),
@@ -261,11 +320,25 @@ mod tests {
         assert_eq!(parse_duration("2d 6h").unwrap(), Duration::hours(54));
         assert!(parse_duration("10x").is_err());
         assert!(parse_duration("10h5").is_err());
+        assert!(parse_duration("-10").is_err());
         assert_eq!(format_duration(Duration::minutes(90)), "1h30m");
         let cfg: ScheduleConfig = toml::from_str(
             "open_before = \"36h\"\ncaution_before = \"2h\"\nreduce_only_before = 2700\ncutoff_before = \"20m\"",
         )
         .unwrap();
         assert_eq!(cfg, ScheduleConfig::esports_default());
+        assert!(
+            toml::from_str::<ScheduleConfig>(
+                "open_before = -5\ncaution_before = 1\nreduce_only_before = 1\ncutoff_before = 1"
+            )
+            .is_err()
+        );
+        assert!(
+            toml::from_str::<ScheduleConfig>(
+                "open_before = \"36h\"\ncaution_before = \"2h\"\nreduce_only_before = 2700\ncutoff_before = \"20m\"\ntypo = 1"
+            )
+            .is_err(),
+            "未知字段必须报错"
+        );
     }
 }

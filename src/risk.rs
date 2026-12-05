@@ -4,18 +4,21 @@
 //! - 净仓 = A − B（股）；
 //! - 最坏情况亏损 = −min(A 赢时的盈亏, B 赢时的盈亏)。
 //!
+//! 风控必须把**所有未终结的订单**（待确认、在簿、部分成交余量、撤单中、状态未知）都算进去：
+//! 它们随时可能成交，只看已成交仓位会让多场同时成交时击穿全局上限。见 [`committed_worst_case`]。
+//!
 //! 注意：撤单只能撤掉挂单，撤不掉已经成交的仓位。开赛前的“全撤”之后，
 //! 手里的净仓会原样带进比赛，这部分风险要靠只减仓阶段和最坏亏损上限来控制。
 
 use crate::types::QuoteSide;
 use serde::{Deserialize, Serialize};
 
-/// 一笔报价在链上/撮合层的实际执行方式。
+/// 一笔报价在撮合层的实际执行方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Execution {
     /// Bid：买入 A @ 报价
     BuyA,
-    /// Bid：卖出手上的 B @ (1 − 报价)（释放资金，不需要 merge）
+    /// Bid：卖出手上的 B @ (1 − 报价)
     SellB,
     /// Ask：卖出手上的 A @ 报价
     SellA,
@@ -24,13 +27,15 @@ pub enum Execution {
 }
 
 impl Execution {
-    /// 有对应持仓时优先“卖出平仓”，否则“买入另一边”。
-    /// 买入另一边会让资金被双边占用（A、B 各一份），要 merge 才能释放。
-    pub fn choose(side: QuoteSide, pos: &Position, size: f64) -> Execution {
+    /// 默认（`allow_sell = false`）：买单固定用“买 A”，卖单固定用“买 B”。
+    /// 两侧永远不在同一个 token 上，成交归因和对账最简单，也是 Predict 文档推荐的双边报价方式；
+    /// 代价是会同时持有 A 和 B（成对持有无风险，但资金要等结算或 merge 才释放）。
+    /// `allow_sell = true` 时，有对应持仓就卖出平仓以释放资金。
+    pub fn choose(side: QuoteSide, pos: &Position, size: f64, allow_sell: bool) -> Execution {
         match side {
-            QuoteSide::Bid if pos.b >= size => Execution::SellB,
+            QuoteSide::Bid if allow_sell && pos.b >= size => Execution::SellB,
             QuoteSide::Bid => Execution::BuyA,
-            QuoteSide::Ask if pos.a >= size => Execution::SellA,
+            QuoteSide::Ask if allow_sell && pos.a >= size => Execution::SellA,
             QuoteSide::Ask => Execution::BuyB,
         }
     }
@@ -57,6 +62,15 @@ impl Execution {
             quote_price
         } else {
             1.0 - quote_price
+        }
+    }
+
+    /// 每股占用的 USDT：买入要付 token 价格，卖出不需要 USDT。
+    pub fn collateral_per_share(self, quote_price: f64) -> f64 {
+        if self.is_buy() {
+            self.token_price(quote_price)
+        } else {
+            0.0
         }
     }
 }
@@ -122,27 +136,126 @@ impl Position {
     pub fn mark(&self, p: f64) -> f64 {
         self.cash + p * self.a + (1.0 - p) * self.b
     }
+}
 
-    /// 在“最坏亏损 ≤ limit”的约束下，该方向按价格 p 最多还能成交多少股。
-    ///
-    /// Bid 成交 s 股：B 赢时盈亏减少 p·s；Ask 成交：A 赢时减少 (1−p)·s。
-    /// 减仓方向（例如多 A 时卖出）会先改善最坏情况，所以上限自然更大。
-    pub fn size_cap(&self, side: QuoteSide, p: f64, limit: f64) -> f64 {
-        let p = p.clamp(1e-6, 1.0 - 1e-6);
-        match side {
-            QuoteSide::Bid => ((limit + self.pnl_if_b_wins()) / p).max(0.0),
-            QuoteSide::Ask => ((limit + self.pnl_if_a_wins()) / (1.0 - p)).max(0.0),
+/// 一张未终结订单的风险视图（A 计价）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpenExposure {
+    pub side: QuoteSide,
+    pub price: f64,
+    pub remaining: f64,
+}
+
+/// 含所有未终结订单的最坏亏损。
+///
+/// 买单（Bid）成交只会降低“B 赢”时的盈亏，卖单（Ask）成交只会降低“A 赢”时的盈亏。
+/// 所以最坏情况就是“所有买单都成交”或“所有卖单都成交”，取两者中更差的一个。
+pub fn committed_worst_case(pos: &Position, orders: impl IntoIterator<Item = OpenExposure>) -> f64 {
+    let (mut bid_cost, mut ask_cost) = (0.0, 0.0);
+    for o in orders {
+        let s = o.remaining.max(0.0);
+        match o.side {
+            QuoteSide::Bid => bid_cost += o.price * s,
+            QuoteSide::Ask => ask_cost += (1.0 - o.price) * s,
         }
+    }
+    let if_bids = -(pos.pnl_if_b_wins() - bid_cost);
+    let if_asks = -(pos.pnl_if_a_wins() - ask_cost);
+    if_bids.max(if_asks).max(0.0)
+}
+
+/// 报价时用的风险视图（由引擎按全局状态算好）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RiskView {
+    pub pnl_if_a: f64,
+    pub pnl_if_b: f64,
+    pub net: f64,
+    /// 本市场允许的最坏亏损 = min(单场上限, 全局上限 − 其他市场已承诺的最坏亏损)。
+    pub event_limit: f64,
+    /// 本市场已到/超过自己的额度：只允许减仓，且减仓量不超过净仓（不能反手）。
+    pub over_limit: bool,
+    /// 还能用于新买单的 USDT（实盘 = 链上余额 − 其他买单占用；模拟盘为无穷大）。
+    pub collateral_room: f64,
+}
+
+impl RiskView {
+    pub fn unlimited(pos: &Position) -> Self {
+        Self {
+            pnl_if_a: pos.pnl_if_a_wins(),
+            pnl_if_b: pos.pnl_if_b_wins(),
+            net: pos.net(),
+            event_limit: f64::INFINITY,
+            over_limit: false,
+            collateral_room: f64::INFINITY,
+        }
+    }
+
+    /// 由持仓、限额和“其他市场已承诺”的最坏亏损构造。
+    pub fn new(
+        pos: &Position,
+        max_event_loss: f64,
+        max_total_loss: f64,
+        others_committed: f64,
+        collateral_room: f64,
+    ) -> Self {
+        let event_limit = max_event_loss.min(max_total_loss - others_committed);
+        Self {
+            pnl_if_a: pos.pnl_if_a_wins(),
+            pnl_if_b: pos.pnl_if_b_wins(),
+            net: pos.net(),
+            event_limit,
+            over_limit: pos.worst_case_loss() >= event_limit - 1e-9,
+            collateral_room,
+        }
+    }
+
+    pub fn is_reducing(&self, side: QuoteSide) -> bool {
+        match side {
+            QuoteSide::Bid => self.net < -1e-9,
+            QuoteSide::Ask => self.net > 1e-9,
+        }
+    }
+
+    /// 按实际挂单价格 `price`（A 计价），该方向最多还能挂多少股。
+    /// Bid 每股使“B 赢”亏损增加 price；Ask（买 B @ 1−price）每股使“A 赢”亏损增加 1−price。
+    pub fn cap(&self, side: QuoteSide, price: f64) -> f64 {
+        let cost = match side {
+            QuoteSide::Bid => price,
+            QuoteSide::Ask => 1.0 - price,
+        }
+        .max(1e-6);
+        let other_pnl = match side {
+            QuoteSide::Bid => self.pnl_if_b,
+            QuoteSide::Ask => self.pnl_if_a,
+        };
+        let by_loss = ((self.event_limit + other_pnl) / cost).max(0.0);
+        let by_collateral = (self.collateral_room / cost).max(0.0);
+        let net_abs = self.net.abs();
+        let cap = if self.is_reducing(side) {
+            // 减仓到 0 永远不会增加最坏亏损；超限时只许减到 0，不许反手
+            if self.over_limit {
+                net_abs
+            } else {
+                by_loss.max(net_abs)
+            }
+        } else if self.over_limit {
+            0.0
+        } else {
+            by_loss
+        };
+        cap.min(by_collateral)
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RiskConfig {
-    /// 单场最坏亏损上限（美元）。
+    /// 单场最坏亏损上限（美元），含所有未终结订单。
     pub max_event_loss: f64,
-    /// 所有场次最坏亏损之和的上限（美元）。达到后全局只允许减仓。
+    /// 所有场次最坏亏损之和的上限（美元），含所有未终结订单。
     pub max_total_loss: f64,
+    /// 实盘：新买单占用的 USDT 不超过链上余额 × (1 − collateral_reserve)。
+    pub collateral_reserve: f64,
 }
 
 impl Default for RiskConfig {
@@ -150,6 +263,7 @@ impl Default for RiskConfig {
         Self {
             max_event_loss: 150.0,
             max_total_loss: 500.0,
+            collateral_reserve: 0.02,
         }
     }
 }
@@ -186,29 +300,73 @@ mod tests {
     }
 
     #[test]
-    fn worst_case_and_caps() {
+    fn committed_includes_open_orders() {
         let mut p = Position::default();
-        p.apply(Execution::BuyA, 0.60, 100.0, 0.5);
-        // B 赢：亏 60 + 0.5
-        assert!(close(p.worst_case_loss(), 60.5));
-        // 上限 100：B 赢方向还剩 39.5，按 0.6 还能买 65.83 股
-        assert!(close(p.size_cap(QuoteSide::Bid, 0.6, 100.0), 39.5 / 0.6));
-        // 卖出方向：A 赢时盈亏 = 39.5，上限很宽
-        assert!(p.size_cap(QuoteSide::Ask, 0.6, 100.0) > 300.0);
-        assert!(close(p.mark(0.6), -0.5));
+        p.apply(Execution::BuyA, 0.50, 98.0, 0.0);
+        assert!(close(p.worst_case_loss(), 49.0));
+        let orders = [
+            OpenExposure {
+                side: QuoteSide::Bid,
+                price: 0.46,
+                remaining: 50.0,
+            },
+            OpenExposure {
+                side: QuoteSide::Ask,
+                price: 0.54,
+                remaining: 50.0,
+            },
+        ];
+        // 所有买单都成交：B 赢时再亏 0.46×50 = 23
+        assert!(close(committed_worst_case(&p, orders), 72.0));
+        assert!(close(committed_worst_case(&p, []), 49.0));
+    }
+
+    #[test]
+    fn caps_use_actual_price_and_limits() {
+        let mut p = Position::default();
+        p.apply(Execution::BuyA, 0.60, 100.0, 0.0);
+        // 单场上限 100、其他市场没有占用：B 赢方向还剩 40，按 0.58 挂单最多 68.97 股
+        let rv = RiskView::new(&p, 100.0, 1000.0, 0.0, f64::INFINITY);
+        assert!(!rv.over_limit);
+        assert!(close(rv.cap(QuoteSide::Bid, 0.58), 40.0 / 0.58));
+        // 卖出（减仓）方向至少能减到 0，且在额度内可以反手
+        assert!(rv.cap(QuoteSide::Ask, 0.62) >= 100.0);
+        // 全局只剩 50 的额度 < 本场已有最坏亏损 60 → 只许减仓到 0
+        let rv = RiskView::new(&p, 100.0, 500.0, 450.0, f64::INFINITY);
+        assert!(rv.over_limit);
+        assert_eq!(rv.cap(QuoteSide::Bid, 0.58), 0.0);
+        assert!(close(rv.cap(QuoteSide::Ask, 0.62), 100.0));
+        // 资金约束
+        let rv = RiskView::new(&p, 1000.0, 1000.0, 0.0, 10.0);
+        assert!(close(rv.cap(QuoteSide::Bid, 0.5), 20.0));
     }
 
     #[test]
     fn execution_choice() {
         let mut p = Position::default();
-        assert_eq!(Execution::choose(QuoteSide::Ask, &p, 10.0), Execution::BuyB);
+        assert_eq!(
+            Execution::choose(QuoteSide::Ask, &p, 10.0, true),
+            Execution::BuyB
+        );
         p.apply(Execution::BuyA, 0.5, 20.0, 0.0);
         assert_eq!(
-            Execution::choose(QuoteSide::Ask, &p, 10.0),
+            Execution::choose(QuoteSide::Ask, &p, 10.0, true),
             Execution::SellA
         );
-        assert_eq!(Execution::choose(QuoteSide::Ask, &p, 30.0), Execution::BuyB);
-        assert_eq!(Execution::choose(QuoteSide::Bid, &p, 10.0), Execution::BuyA);
+        assert_eq!(
+            Execution::choose(QuoteSide::Ask, &p, 10.0, false),
+            Execution::BuyB
+        );
+        assert_eq!(
+            Execution::choose(QuoteSide::Ask, &p, 30.0, true),
+            Execution::BuyB
+        );
+        assert_eq!(
+            Execution::choose(QuoteSide::Bid, &p, 10.0, true),
+            Execution::BuyA
+        );
         assert!(close(Execution::BuyB.token_price(0.53), 0.47));
+        assert!(close(Execution::BuyB.collateral_per_share(0.53), 0.47));
+        assert_eq!(Execution::SellA.collateral_per_share(0.53), 0.0);
     }
 }

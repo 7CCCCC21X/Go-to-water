@@ -36,12 +36,20 @@ pub enum ExecReport {
         client_id: u64,
         venue_id: String,
     },
+    /// 明确被拒（订单不存在于交易所）。`reason` 以交易所错误码开头，便于分类退避。
     Rejected {
         market: MarketId,
         client_id: u64,
         reason: String,
     },
-    /// 已撤（含过期）。
+    /// 下单结果未知（超时/断线/5xx）：交易所可能已经接单。通道会自己查清并清理，
+    /// 之后再回报 Accepted / Cancelled / Rejected。
+    PlaceUnknown {
+        market: MarketId,
+        client_id: u64,
+        reason: String,
+    },
+    /// 已撤（含过期、被交易所取消）。之后仍可能收到撤单前已撮合部分的成交。
     Cancelled { market: MarketId, client_id: u64 },
     CancelRejected {
         market: MarketId,
@@ -51,6 +59,8 @@ pub enum ExecReport {
     Fill {
         market: MarketId,
         client_id: u64,
+        /// 去重用的唯一 id（同一 id 只记一次）。
+        fill_id: String,
         /// A 计价的成交价
         price: f64,
         shares: f64,
@@ -64,6 +74,7 @@ impl ExecReport {
         match self {
             ExecReport::Accepted { market, .. }
             | ExecReport::Rejected { market, .. }
+            | ExecReport::PlaceUnknown { market, .. }
             | ExecReport::Cancelled { market, .. }
             | ExecReport::CancelRejected { market, .. }
             | ExecReport::Fill { market, .. } => market,

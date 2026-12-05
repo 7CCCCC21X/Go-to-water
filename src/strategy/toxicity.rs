@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ToxicityConfig {
     pub horizon_secs: i64,
     pub ewma_alpha: f64,
@@ -117,6 +117,10 @@ impl Toxicity {
 
     fn update(&mut self, cfg: &ToxicityConfig, now: DateTime<Utc>, markout: f64) {
         let cur = self.decayed(cfg, now);
+        // 时间衰减已让 EWMA 回到阈值之上：重新武装边沿触发，否则下一次毒单不会再告警
+        if cur >= cfg.alarm_threshold {
+            self.below_alarm = false;
+        }
         self.ewma = cur + cfg.ewma_alpha * (markout - cur);
         self.ewma_at = Some(now);
         self.samples += 1;
@@ -190,6 +194,25 @@ mod tests {
         assert_eq!(tox.samples, 1);
         assert_eq!(tox.penalty(&cfg, t(200)), 0.0);
         assert!(tox.take_alarm().is_none());
+    }
+
+    #[test]
+    fn alarm_rearms_after_decay() {
+        let cfg = ToxicityConfig::default();
+        let mut tox = Toxicity::default();
+        for i in 0..3 {
+            tox.on_fill(&cfg, t(i * 100), QuoteSide::Bid, 0.50);
+        }
+        tox.on_fair(&cfg, t(400), 0.45);
+        assert!(tox.take_alarm().is_some());
+        // 4 小时没有成交，EWMA 衰减回接近 0；随后再次被毒单打穿阈值，必须再告警一次
+        let later = 400 + 4 * 3600;
+        for i in 0..3 {
+            tox.on_fill(&cfg, t(later + i * 100), QuoteSide::Bid, 0.50);
+        }
+        tox.on_fair(&cfg, t(later + 400), 0.43);
+        assert!(tox.markout(&cfg, t(later + 400)) < cfg.alarm_threshold);
+        assert!(tox.take_alarm().is_some(), "衰减后应重新武装告警");
     }
 
     #[test]

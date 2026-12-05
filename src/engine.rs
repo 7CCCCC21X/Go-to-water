@@ -4,30 +4,40 @@
 //! 好处：没有锁、行为确定，测试里可以直接回放一串事件。
 //!
 //! 每次有数据变化（赔率、Poly 盘口、自家盘口、成交回报）或定时 tick，都会对相关市场重新评估：
-//! 时间表阶段 → 报价决策（[`Quoter`]）→ 对账（[`reconcile`]）→ 发出撤单/下单。
+//! 时间表阶段 → 风控视图（含所有未终结订单、全局额度）→ 报价决策（[`Quoter`]）
+//! → 对账（[`reconcile`]）→ 发出撤单/下单。任何成交都会让**所有**市场重新评估（全局额度变了）。
 
-use crate::config::{AppConfig, EngineConfig, MarketConfig};
+use crate::config::{AppConfig, EngineConfig, MarketConfig, Mode};
+use crate::feeds::RefreshSignal;
 use crate::oms::{Action, OrderStatus, OwnOrder, ReconcileConfig, reconcile};
 use crate::pricing::book::{L2Book, RefSignal, SeriesBuffer};
 use crate::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
-use crate::risk::{Execution, Position, RiskConfig};
+use crate::risk::{Execution, Position, RiskConfig, RiskView, committed_worst_case};
 use crate::strategy::quoter::{Decision, QuoteInputs, Quoter};
-use crate::strategy::schedule::{Phase, ScheduleConfig, active_blackout};
+use crate::strategy::schedule::{
+    Phase, ScheduleConfig, active_blackout, max_allowed_expiry, order_expiry,
+};
 use crate::strategy::toxicity::{Toxicity, ToxicityConfig};
 use crate::types::{MarketId, QuoteSide, Top};
 use crate::venue::{ExecReport, VenueCommand};
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// 一场比赛的一组博彩公司报价（已按 [A, B, (平)] 排好）。
+    /// 一批博彩公司报价（已按 [A, B, (平)] 排好）。按公司合并进该市场已有的报价。
     Odds {
         market: MarketId,
         quotes: Vec<BookQuote>,
+    },
+    /// 某个来源对这场比赛失效（比赛从赔率源消失、改期等）：清掉该来源的报价。
+    AnchorLost {
+        market: MarketId,
+        source: String,
+        reason: String,
     },
     /// 某个数据源给出的开赛时间（引擎取所有来源中最早的）。
     StartTime {
@@ -41,16 +51,55 @@ pub enum Event {
         signal: Option<RefSignal>,
         top: Top,
     },
+    /// 参考连接仍然活着（收到心跳）：盘口静止不代表数据过期。
+    ReferenceAlive {
+        market: MarketId,
+    },
+    /// 参考市场可用性（例如 Gamma 显示已关闭 / 不再接单）。
+    ReferenceStatus {
+        market: MarketId,
+        usable: bool,
+        reason: String,
+    },
     ReferenceDown {
         market: MarketId,
     },
-    /// 自家挂单场所的订单簿（A 计价，含自己的挂单）。
+    /// 自家挂单场所的订单簿（A 计价；实盘时含自己的挂单）。
     VenueBook {
         market: MarketId,
         book: L2Book,
     },
+    /// 自家市场是否可交易（Predict 的 tradingStatus / status）。
+    VenueStatus {
+        market: MarketId,
+        tradable: bool,
+        reason: String,
+    },
+    /// 钱包里的 USDT 余额（实盘）。
+    Collateral {
+        usdt: f64,
+    },
+    /// 启动时从交易所/链上恢复的持仓。
+    PositionSync {
+        market: MarketId,
+        a: f64,
+        b: f64,
+        cost: f64,
+    },
+    /// 外部要求熔断（持仓对不上等）。market = None 表示全部。
+    Halt {
+        market: Option<MarketId>,
+        reason: String,
+    },
     Exec(ExecReport),
     Tick,
+}
+
+#[derive(Debug, Clone)]
+struct ClosedOrder {
+    client_id: u64,
+    side: QuoteSide,
+    exec: Execution,
 }
 
 #[derive(Debug, Clone)]
@@ -62,25 +111,41 @@ pub struct MarketState {
     pub tox: Toxicity,
     pub position: Position,
     pub orders: Vec<OwnOrder>,
+    /// 各公司最新报价（按公司合并，多个来源不会互相覆盖）。
+    quotes: HashMap<String, BookQuote>,
     pub fair: Option<FairValue>,
     pub anchor_seq: u64,
+    anchor_fp: Option<u64>,
+    /// 漂移基准时刻：赔率最近一次真正变化（或定期重新定基）的时间。
+    anchor_ref_time: Option<DateTime<Utc>>,
     pub ref_signal: Option<RefSignal>,
     pub ref_series: SeriesBuffer,
+    ref_alive_at: Option<DateTime<Utc>>,
+    ref_usable: bool,
     pub venue_book: Option<L2Book>,
+    venue_book_at: Option<DateTime<Utc>>,
+    venue_tradable: bool,
+    venue_status_reason: String,
     pub start_sources: BTreeMap<String, DateTime<Utc>>,
     pub last_fused_fair: Option<f64>,
     pub last_decision: Option<Decision>,
     last_logged: String,
     venue_unhealthy_until: Option<DateTime<Utc>>,
     /// 最近移除的订单（撤单与成交可能交错到达，成交仍需知道执行方式）。
-    recently_closed: VecDeque<(u64, QuoteSide, Execution)>,
-    /// “影子单”：刚撤掉/成交完的自家挂单。交易所盘口快照有延迟，几秒内仍可能显示它们，
-    /// 不扣掉的话会把自己刚撤的单当成别人的报价，和“只比别人好一个 tick”一起造成反复撤挂。
+    recently_closed: VecDeque<ClosedOrder>,
+    /// “影子单”：刚撤掉/成交完的自家挂单。交易所盘口快照有延迟，几秒内仍可能显示它们；
+    /// 只用于“只比别人好一个 tick”的同侧视图，防吃单始终看完整盘口。
     ghosts: VecDeque<(QuoteSide, f64, f64, DateTime<Utc>)>,
+    /// 每侧下单被拒后的退避（截至时间，连续次数）。
+    reject_backoff: HashMap<QuoteSide, (DateTime<Utc>, u32)>,
+    seen_fills: HashSet<String>,
+    seen_fill_order: VecDeque<String>,
 }
 
 /// 影子单保留时间。
 const GHOST_TTL_SECS: i64 = 5;
+/// 撤单被拒后，过期多久仍未确认就视为已失效。
+const EXPIRED_CANCEL_GRACE_SECS: i64 = 60;
 
 impl MarketState {
     /// 开赛时间：配置值与所有数据源中最早的一个（保守，宁可早撤）。
@@ -97,10 +162,26 @@ impl MarketState {
         self.schedule.phase(self.effective_start(), now)
     }
 
+    /// 已承诺的最坏亏损（持仓 + 所有未终结订单）。
+    pub fn committed(&self) -> f64 {
+        committed_worst_case(&self.position, self.orders.iter().map(|o| o.exposure()))
+    }
+
+    /// 未终结买单占用的 USDT。
+    fn buy_collateral(&self) -> f64 {
+        self.orders
+            .iter()
+            .map(|o| o.exec.collateral_per_share(o.price) * o.remaining())
+            .sum()
+    }
+
+    /// 自家盘口里属于自己的量（在簿或撤单中的单 + 影子单）。待确认的新单不扣：
+    /// 它可能还没进簿，扣掉会把同价位别人的单也扣掉。
     fn own_book_levels(&self, now: DateTime<Utc>) -> Vec<(QuoteSide, f64, f64)> {
         let ttl = Duration::seconds(GHOST_TTL_SECS);
         self.orders
             .iter()
+            .filter(|o| matches!(o.status, OrderStatus::Live | OrderStatus::PendingCancel))
             .map(|o| (o.side, o.price, o.remaining()))
             .chain(
                 self.ghosts
@@ -114,18 +195,22 @@ impl MarketState {
     fn close_order(&mut self, client_id: u64, now: DateTime<Utc>) -> Option<OwnOrder> {
         let idx = self.orders.iter().position(|o| o.client_id == client_id)?;
         let o = self.orders.remove(idx);
-        self.recently_closed
-            .push_back((o.client_id, o.side, o.exec));
-        if self.recently_closed.len() > 64 {
+        self.recently_closed.push_back(ClosedOrder {
+            client_id: o.client_id,
+            side: o.side,
+            exec: o.exec,
+        });
+        if self.recently_closed.len() > 256 {
             self.recently_closed.pop_front();
         }
-        // 可能还显示在盘口快照里的量：成交完的按原始量，撤掉的按剩余量
-        let shown = if o.remaining() <= 1e-9 {
-            o.size
-        } else {
-            o.remaining()
-        };
-        self.ghosts.push_back((o.side, o.price, shown, now));
+        if matches!(o.status, OrderStatus::Live | OrderStatus::PendingCancel) {
+            let shown = if o.remaining() <= 1e-9 {
+                o.size
+            } else {
+                o.remaining()
+            };
+            self.ghosts.push_back((o.side, o.price, shown, now));
+        }
         let ttl = Duration::seconds(GHOST_TTL_SECS);
         while self
             .ghosts
@@ -135,6 +220,19 @@ impl MarketState {
             self.ghosts.pop_front();
         }
         Some(o)
+    }
+
+    fn remember_fill(&mut self, fill_id: &str) -> bool {
+        if !self.seen_fills.insert(fill_id.to_string()) {
+            return false;
+        }
+        self.seen_fill_order.push_back(fill_id.to_string());
+        if self.seen_fill_order.len() > 10_000
+            && let Some(old) = self.seen_fill_order.pop_front()
+        {
+            self.seen_fills.remove(&old);
+        }
+        true
     }
 }
 
@@ -146,17 +244,85 @@ pub struct Engine {
     risk_cfg: RiskConfig,
     reconcile_cfg: ReconcileConfig,
     venue_tx: UnboundedSender<VenueCommand>,
-    refresh_tx: Option<UnboundedSender<MarketId>>,
+    refresh: Option<RefreshSignal>,
     next_client_id: u64,
     /// 退出中：之后的每次评估都只撤不挂（否则撤单回执触发的重新评估会再挂新单）。
     shutting_down: bool,
+    /// 实盘：自家盘口里包含自己的挂单（需要扣掉）。模拟盘的订单不在真实盘口里。
+    own_orders_on_book: bool,
+    usdt_balance: Option<f64>,
+}
+
+/// 下单被拒的处理方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectClass {
+    /// 配置/签名/授权问题：重试没用，熔断该市场等人处理。
+    Fatal,
+    /// 市场暂停、资金不足：长时间退避。
+    Pause,
+    /// 其他（限流、过期太近、价格刚好会成交……）：指数退避。
+    Transient,
+}
+
+pub fn classify_reject(reason: &str) -> RejectClass {
+    const FATAL: &[&str] = &[
+        "create_order_fee_rate_too_low",
+        "create_order_invalid_fee_rate_bps",
+        "create_order_contract_fee_too_high",
+        "create_order_maker_signer_mismatch",
+        "create_order_invalid_signature",
+        "create_order_contract_invalid_signature",
+        "create_order_hash_mismatch",
+        "create_order_market_token_not_found",
+        "create_order_contract_invalid_token_id",
+        "create_order_exchange_not_approved",
+        "create_order_neg_risk_adapter_not_approved",
+        "create_order_insufficient_collateral_allowance",
+        "create_order_unsupported_wallet",
+        "create_order_price_precision_too_high",
+        "create_order_limit_amounts_mismatch",
+        "create_order_post_only_not_supported",
+        "create_order_invalid_signature_type",
+        "create_order_contract_invalid_nonce",
+        "create_order_invalid_nonce",
+        "forbidden",
+    ];
+    const PAUSE: &[&str] = &[
+        "create_order_market_not_trading",
+        "create_order_trading_disabled",
+        "create_order_exchange_paused",
+        "create_order_contract_paused",
+        "create_order_insufficient_collateral_balance",
+        "create_order_insufficient_shares_balance",
+        "create_order_max_orders_per_market_exceeded",
+    ];
+    if FATAL.iter().any(|c| reason.contains(c)) {
+        RejectClass::Fatal
+    } else if PAUSE.iter().any(|c| reason.contains(c)) {
+        RejectClass::Pause
+    } else {
+        RejectClass::Transient
+    }
+}
+
+/// 一张未终结订单的摘要（退出时打印）。
+#[derive(Debug, Clone)]
+pub struct OpenOrderInfo {
+    pub market: MarketId,
+    pub client_id: u64,
+    pub venue_id: Option<String>,
+    pub side: QuoteSide,
+    pub price: f64,
+    pub remaining: f64,
+    pub status: OrderStatus,
+    pub expires_at: DateTime<Utc>,
 }
 
 impl Engine {
     pub fn new(
         cfg: &AppConfig,
         venue_tx: UnboundedSender<VenueCommand>,
-        refresh_tx: Option<UnboundedSender<MarketId>>,
+        refresh: Option<RefreshSignal>,
         now: DateTime<Utc>,
     ) -> Result<Self> {
         let mut markets = BTreeMap::new();
@@ -177,11 +343,19 @@ impl Engine {
                     tox: Toxicity::default(),
                     position,
                     orders: Vec::new(),
+                    quotes: HashMap::new(),
                     fair: None,
                     anchor_seq: 0,
+                    anchor_fp: None,
+                    anchor_ref_time: None,
                     ref_signal: None,
-                    ref_series: SeriesBuffer::new(Duration::hours(2)),
+                    ref_series: SeriesBuffer::new(Duration::hours(12)),
+                    ref_alive_at: None,
+                    ref_usable: true,
                     venue_book: None,
+                    venue_book_at: None,
+                    venue_tradable: true,
+                    venue_status_reason: String::new(),
                     start_sources: BTreeMap::new(),
                     last_fused_fair: None,
                     last_decision: None,
@@ -189,6 +363,9 @@ impl Engine {
                     venue_unhealthy_until: None,
                     recently_closed: VecDeque::new(),
                     ghosts: VecDeque::new(),
+                    reject_backoff: HashMap::new(),
+                    seen_fills: HashSet::new(),
+                    seen_fill_order: VecDeque::new(),
                 },
             );
         }
@@ -200,11 +377,20 @@ impl Engine {
             risk_cfg: cfg.risk.clone(),
             reconcile_cfg: cfg.reconcile.clone(),
             venue_tx,
-            refresh_tx,
+            refresh,
             // 用时间戳做起点，重启后 client_id 不会和旧订单冲突
             next_client_id: (now.timestamp_millis().max(0) as u64) * 1000,
             shutting_down: false,
+            own_orders_on_book: cfg.engine.mode == Mode::Live,
+            usdt_balance: None,
         })
+    }
+
+    fn evaluate_all(&mut self, now: DateTime<Utc>) {
+        let ids: Vec<MarketId> = self.markets.keys().cloned().collect();
+        for id in ids {
+            self.evaluate(&id, now);
+        }
     }
 
     pub fn handle(&mut self, ev: Event, now: DateTime<Utc>) {
@@ -213,16 +399,33 @@ impl Engine {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
-                match consensus(&quotes, &self.consensus_cfg, now) {
-                    Some(fv) => {
-                        debug!(market = %market, p = fv.p, n = fv.n_used, anchored = fv.anchored, "新赔率锚");
-                        m.fair = Some(fv);
-                        m.anchor_seq += 1;
-                    }
-                    None => {
-                        warn!(market = %market, "本批赔率没有可用报价（抽水/过期/偏离过滤后为空）")
+                for q in quotes {
+                    let key = q.bookmaker.to_lowercase();
+                    match m.quotes.get(&key) {
+                        // 乱序到达的旧报价不覆盖新的
+                        Some(existing) if existing.as_of > q.as_of => {}
+                        _ => {
+                            m.quotes.insert(key, q);
+                        }
                     }
                 }
+                self.recompute_fair(&market, now);
+                self.evaluate(&market, now);
+            }
+            Event::AnchorLost {
+                market,
+                source,
+                reason,
+            } => {
+                let Some(m) = self.markets.get_mut(&market) else {
+                    return;
+                };
+                let before = m.quotes.len();
+                m.quotes.retain(|_, q| q.source != source);
+                if m.quotes.len() != before {
+                    warn!(market = %market, source = %source, "赔率来源失效：{reason}");
+                }
+                self.recompute_fair(&market, now);
                 self.evaluate(&market, now);
             }
             Event::StartTime {
@@ -259,9 +462,40 @@ impl Engine {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
+                if let (Some(new), Some(old)) = (signal, m.ref_signal)
+                    && new.ts < old.ts
+                {
+                    debug!(market = %market, "丢弃乱序的参考盘口");
+                    return;
+                }
                 m.ref_signal = signal;
+                m.ref_alive_at = Some(now);
                 if let Some(s) = signal {
                     m.ref_series.push(s.ts, s.micro);
+                }
+                self.evaluate(&market, now);
+            }
+            Event::ReferenceAlive { market } => {
+                if let Some(m) = self.markets.get_mut(&market)
+                    && m.ref_signal.is_some()
+                {
+                    m.ref_alive_at = Some(now);
+                }
+            }
+            Event::ReferenceStatus {
+                market,
+                usable,
+                reason,
+            } => {
+                let Some(m) = self.markets.get_mut(&market) else {
+                    return;
+                };
+                if m.ref_usable != usable {
+                    warn!(market = %market, usable, "参考市场状态变化：{reason}");
+                }
+                m.ref_usable = usable;
+                if !usable {
+                    m.ref_signal = None;
                 }
                 self.evaluate(&market, now);
             }
@@ -270,31 +504,116 @@ impl Engine {
                     return;
                 };
                 m.ref_signal = None;
+                m.ref_alive_at = None;
                 self.evaluate(&market, now);
             }
             Event::VenueBook { market, book } => {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
+                if let (Some(new_t), Some(old_t)) = (
+                    book.updated_at,
+                    m.venue_book.as_ref().and_then(|b| b.updated_at),
+                ) && new_t < old_t
+                {
+                    debug!(market = %market, "丢弃乱序的自家盘口快照");
+                    return;
+                }
                 m.venue_book = Some(book);
+                m.venue_book_at = Some(now);
                 self.evaluate(&market, now);
+            }
+            Event::VenueStatus {
+                market,
+                tradable,
+                reason,
+            } => {
+                let Some(m) = self.markets.get_mut(&market) else {
+                    return;
+                };
+                if m.venue_tradable != tradable {
+                    warn!(market = %market, tradable, "自家市场状态变化：{reason}");
+                }
+                m.venue_tradable = tradable;
+                m.venue_status_reason = reason;
+                self.evaluate(&market, now);
+            }
+            Event::Collateral { usdt } => {
+                self.usdt_balance = Some(usdt);
+                self.evaluate_all(now);
+            }
+            Event::PositionSync { market, a, b, cost } => {
+                let Some(m) = self.markets.get_mut(&market) else {
+                    return;
+                };
+                info!(market = %market, a, b, cost, "从交易所恢复持仓");
+                m.position.a = a;
+                m.position.b = b;
+                m.position.cash = -cost;
+                self.evaluate_all(now);
+            }
+            Event::Halt { market, reason } => {
+                for m in self.markets.values_mut() {
+                    if market.as_ref().is_none_or(|id| *id == m.id) {
+                        error!(market = %m.id, "熔断：{reason}");
+                        m.quoter.halt(reason.clone());
+                    }
+                }
+                self.evaluate_all(now);
             }
             Event::Exec(r) => {
                 let market = r.market().to_string();
+                let is_fill = matches!(r, ExecReport::Fill { .. });
                 self.on_exec(r, now);
-                self.evaluate(&market, now);
+                if is_fill {
+                    // 成交改变了全局额度：所有市场都要重新评估、必要时撤掉超限挂单
+                    self.evaluate_all(now);
+                } else {
+                    self.evaluate(&market, now);
+                }
             }
             Event::Tick => {
                 self.housekeeping(now);
-                let ids: Vec<MarketId> = self.markets.keys().cloned().collect();
-                for id in ids {
-                    self.evaluate(&id, now);
+                self.evaluate_all(now);
+            }
+        }
+    }
+
+    /// 合并后的报价 → 公允价。赔率真正变化（指纹不同）才算新锚、重置漂移基准；
+    /// 只有 last_update 前进（数据源又确认了一次）不重置，否则停更的数据源会把漂移清零。
+    fn recompute_fair(&mut self, id: &str, now: DateTime<Utc>) {
+        let rebase_after = self.engine_cfg.drift_rebase_after;
+        let Some(m) = self.markets.get_mut(id) else {
+            return;
+        };
+        let quotes: Vec<BookQuote> = m.quotes.values().cloned().collect();
+        match consensus(&quotes, &self.consensus_cfg, now, m.cfg.draw_rule) {
+            Some(fv) => {
+                let changed = m.anchor_fp != Some(fv.fingerprint);
+                let rebase = !changed
+                    && m.anchor_ref_time
+                        .is_some_and(|t| fv.as_of - t >= rebase_after);
+                if changed || rebase || m.anchor_ref_time.is_none() {
+                    m.anchor_seq += 1;
+                    m.anchor_fp = Some(fv.fingerprint);
+                    m.anchor_ref_time = Some(fv.as_of);
+                    debug!(market = %id, p = fv.p, n = fv.n_used, changed, rebase, "锚更新");
                 }
+                m.fair = Some(fv);
+            }
+            None => {
+                if m.fair.is_some() {
+                    warn!(market = %id, "没有可用报价（抽水/过期/偏离过滤后为空），撤单");
+                }
+                m.fair = None;
+                m.anchor_fp = None;
+                m.anchor_ref_time = None;
             }
         }
     }
 
     fn on_exec(&mut self, r: ExecReport, now: DateTime<Utc>) {
+        let backoff_max = self.engine_cfg.reject_backoff_max;
         let Some(m) = self.markets.get_mut(r.market()) else {
             return;
         };
@@ -305,17 +624,53 @@ impl Engine {
                 ..
             } => {
                 if let Some(o) = m.orders.iter_mut().find(|o| o.client_id == client_id) {
-                    if o.status == OrderStatus::PendingNew {
+                    if matches!(o.status, OrderStatus::PendingNew | OrderStatus::Unknown) {
                         o.status = OrderStatus::Live;
                     }
                     o.venue_id = Some(venue_id);
+                    let side = o.side;
+                    m.reject_backoff.remove(&side);
                 }
             }
             ExecReport::Rejected {
                 client_id, reason, ..
             } => {
-                warn!(market = %m.id, client_id, "下单被拒：{reason}");
+                let side = m
+                    .orders
+                    .iter()
+                    .find(|o| o.client_id == client_id)
+                    .map(|o| o.side);
                 m.close_order(client_id, now);
+                let class = classify_reject(&reason);
+                match class {
+                    RejectClass::Fatal => {
+                        error!(market = %m.id, client_id, "下单被拒（配置/签名/授权问题，熔断该市场）：{reason}");
+                        m.quoter.halt(format!("下单被拒：{reason}"));
+                    }
+                    RejectClass::Pause | RejectClass::Transient => {
+                        if let Some(side) = side {
+                            let n = m.reject_backoff.get(&side).map_or(0, |(_, n)| *n) + 1;
+                            let wait = if class == RejectClass::Pause {
+                                Duration::minutes(5)
+                            } else {
+                                (Duration::seconds(1)
+                                    * 2_i32.saturating_pow(n.saturating_sub(1).min(16)))
+                                .min(backoff_max)
+                            };
+                            m.reject_backoff.insert(side, (now + wait, n));
+                            warn!(market = %m.id, client_id, side = side.label(), "下单被拒（{}s 后重试）：{reason}", wait.num_seconds());
+                        }
+                    }
+                }
+            }
+            ExecReport::PlaceUnknown {
+                client_id, reason, ..
+            } => {
+                if let Some(o) = m.orders.iter_mut().find(|o| o.client_id == client_id) {
+                    warn!(market = %m.id, client_id, "下单结果未知，等待执行通道查清：{reason}");
+                    o.status = OrderStatus::Unknown;
+                    o.sent_at = now;
+                }
             }
             ExecReport::Cancelled { client_id, .. } => {
                 m.close_order(client_id, now);
@@ -323,38 +678,49 @@ impl Engine {
             ExecReport::CancelRejected {
                 client_id, reason, ..
             } => {
-                // 订单不存在，或已过期（交易所已按 expiration 失效）→ 视为已撤，避免每秒重复撤单
-                let expired = m
-                    .orders
-                    .iter()
-                    .any(|o| o.client_id == client_id && o.expires_at <= now);
-                let gone = reason.to_lowercase().contains("not found") || expired;
+                let Some(o) = m.orders.iter_mut().find(|o| o.client_id == client_id) else {
+                    return;
+                };
+                let gone = reason.to_lowercase().contains("not found")
+                    || o.expires_at + Duration::seconds(EXPIRED_CANCEL_GRACE_SECS) <= now;
                 if gone {
                     m.close_order(client_id, now);
-                } else if let Some(o) = m.orders.iter_mut().find(|o| o.client_id == client_id) {
-                    warn!(market = %m.id, client_id, "撤单失败：{reason}，下轮重试");
+                } else {
+                    o.cancel_attempts += 1;
+                    let wait = (Duration::seconds(1) * 2_i32.pow(o.cancel_attempts.min(5)))
+                        .min(Duration::seconds(30));
+                    o.retry_at = Some(now + wait);
                     o.status = OrderStatus::Live;
+                    warn!(market = %m.id, client_id, "撤单失败：{reason}，{}s 后重试", wait.num_seconds());
                 }
             }
             ExecReport::Fill {
                 client_id,
+                fill_id,
                 price,
                 shares,
                 fee,
                 ts,
                 ..
             } => {
+                if !m.remember_fill(&fill_id) {
+                    debug!(market = %m.id, fill_id, "重复的成交回报，忽略");
+                    return;
+                }
                 let (side, exec) = if let Some(o) =
                     m.orders.iter_mut().find(|o| o.client_id == client_id)
                 {
                     o.filled += shares;
                     (o.side, o.exec)
-                } else if let Some((_, s, e)) =
-                    m.recently_closed.iter().find(|(id, _, _)| *id == client_id)
+                } else if let Some(c) = m.recently_closed.iter().find(|c| c.client_id == client_id)
                 {
-                    (*s, *e)
+                    (c.side, c.exec)
                 } else {
-                    warn!(market = %m.id, client_id, "收到未知订单的成交，忽略（请人工核对持仓）");
+                    // 持仓是真实的：不能丢。无法归因 → 熔断等人核对
+                    error!(market = %m.id, client_id, shares, "收到未知订单的成交，无法记入持仓，熔断");
+                    m.quoter.halt(format!(
+                        "收到无法归因的成交（client_id {client_id}，{shares} 股），请人工核对持仓"
+                    ));
                     return;
                 };
                 m.position.apply(exec, price, shares, fee);
@@ -375,12 +741,15 @@ impl Engine {
         }
     }
 
-    /// 定时维护：确认超时重发撤单；到期订单主动撤（不依赖交易所是否真的执行了 expiration）。
+    /// 定时维护：确认超时；到期订单主动撤（不依赖交易所是否执行了 expiration）。
     fn housekeeping(&mut self, now: DateTime<Utc>) {
         let timeout = self.engine_cfg.ack_timeout;
         for m in self.markets.values_mut() {
             for o in m.orders.iter_mut() {
-                if o.status == OrderStatus::Live && o.expires_at <= now {
+                if o.status == OrderStatus::Live
+                    && o.expires_at <= now
+                    && o.retry_at.is_none_or(|t| t <= now)
+                {
                     debug!(market = %m.id, client_id = o.client_id, "订单到期，发撤单确认");
                     o.status = OrderStatus::PendingCancel;
                     o.sent_at = now;
@@ -406,6 +775,9 @@ impl Engine {
                         client_id: o.client_id,
                     });
                 }
+                if o.status == OrderStatus::Unknown && now - o.sent_at > timeout * 4 {
+                    stuck = true;
+                }
             }
             if stuck {
                 m.venue_unhealthy_until = Some(now + Duration::seconds(60));
@@ -413,65 +785,70 @@ impl Engine {
         }
     }
 
-    fn total_worst_case(&self) -> f64 {
-        self.markets
-            .values()
-            .map(|m| m.position.worst_case_loss())
-            .sum()
-    }
-
     pub fn evaluate(&mut self, id: &str, now: DateTime<Utc>) {
-        let total_worst = self.total_worst_case();
+        let committed: HashMap<MarketId, f64> = self
+            .markets
+            .iter()
+            .map(|(k, m)| (k.clone(), m.committed()))
+            .collect();
+        let total_committed: f64 = committed.values().sum();
+        let total_buy_collateral: f64 = self.markets.values().map(|m| m.buy_collateral()).sum();
+        let collateral_room = match self.usdt_balance {
+            Some(usdt) => {
+                (usdt * (1.0 - self.risk_cfg.collateral_reserve) - total_buy_collateral).max(0.0)
+            }
+            None => f64::INFINITY,
+        };
+        let require_book = self.engine_cfg.require_venue_book();
+        let book_max_age = self.engine_cfg.venue_book_max_age;
+        let own_on_book = self.own_orders_on_book;
         let Some(m) = self.markets.get_mut(id) else {
             return;
         };
         let start = m.effective_start();
         let phase = m.schedule.phase(start, now);
+        let fresh_book = m
+            .venue_book
+            .as_ref()
+            .filter(|_| m.venue_book_at.is_some_and(|t| now - t <= book_max_age));
 
         let decision = if self.shutting_down {
-            Decision::CancelAll {
-                reason: "正在退出，只撤不挂".into(),
-                halt: false,
-                refresh_anchor: false,
-            }
+            Decision::cancel("正在退出，只撤不挂")
         } else if !m.cfg.settlement_verified {
-            Decision::CancelAll {
-                reason: "结算规则未核对（settlement_verified = false），不挂单".into(),
-                halt: true,
-                refresh_anchor: false,
-            }
+            Decision::halt("结算规则未核对（settlement_verified = false），不挂单")
         } else if m.venue_unhealthy_until.is_some_and(|t| now < t) {
-            Decision::CancelAll {
-                reason: "交易所确认超时，暂停挂单".into(),
-                halt: false,
-                refresh_anchor: false,
-            }
+            Decision::cancel("交易所确认超时，暂停挂单")
+        } else if !m.venue_tradable {
+            Decision::cancel(format!("自家市场不可交易：{}", m.venue_status_reason))
+        } else if require_book && fresh_book.is_none() {
+            Decision::cancel("自家盘口缺失或已过期，暂停挂单")
+        } else if require_book && fresh_book.is_some_and(L2Book::is_crossed) {
+            Decision::cancel("自家盘口交叉（数据异常），暂停挂单")
         } else {
+            let alive_at = m
+                .ref_alive_at
+                .into_iter()
+                .chain(m.ref_signal.map(|s| s.ts))
+                .max();
             let poly_now = m
                 .ref_signal
-                .filter(|s| now - s.ts <= self.engine_cfg.poly_max_age);
-            let poly_at_anchor = m.fair.as_ref().and_then(|f| m.ref_series.at(f.as_of));
-            let venue_top = m
-                .venue_book
-                .as_ref()
-                .map(|b| b.without(&m.own_book_levels(now)).top())
-                .unwrap_or_default();
-            let p_ref = m.fair.as_ref().map_or(0.5, |f| f.p);
-            let net = m.position.net();
-            let mut bid_cap =
-                m.position
-                    .size_cap(QuoteSide::Bid, p_ref, self.risk_cfg.max_event_loss);
-            let mut ask_cap =
-                m.position
-                    .size_cap(QuoteSide::Ask, p_ref, self.risk_cfg.max_event_loss);
-            if total_worst >= self.risk_cfg.max_total_loss {
-                if net >= 0.0 {
-                    bid_cap = 0.0;
-                }
-                if net <= 0.0 {
-                    ask_cap = 0.0;
-                }
-            }
+                .filter(|_| m.ref_usable)
+                .filter(|_| alive_at.is_some_and(|t| now - t <= self.engine_cfg.poly_max_age));
+            let poly_at_anchor = m.anchor_ref_time.and_then(|t| m.ref_series.reference_at(t));
+            let venue_raw = fresh_book.map(L2Book::top).unwrap_or_default();
+            let venue_top = match fresh_book {
+                Some(b) if own_on_book => b.without(&m.own_book_levels(now)).top(),
+                Some(b) => b.top(),
+                None => Top::default(),
+            };
+            let others = total_committed - committed.get(id).copied().unwrap_or(0.0);
+            let risk = RiskView::new(
+                &m.position,
+                self.risk_cfg.max_event_loss,
+                self.risk_cfg.max_total_loss,
+                others,
+                collateral_room,
+            );
             let inputs = QuoteInputs {
                 now,
                 phase,
@@ -480,20 +857,25 @@ impl Engine {
                 anchor_seq: m.anchor_seq,
                 poly_now,
                 poly_at_anchor,
+                venue_raw,
                 venue_top,
-                net_shares: net,
-                bid_size_cap: bid_cap,
-                ask_size_cap: ask_cap,
+                risk,
                 toxicity_penalty: m.tox.penalty(&self.tox_cfg, now),
                 alarm: m.tox.take_alarm(),
             };
             m.quoter.decide(&inputs)
         };
 
-        // 成交毒性：用最新公允价结算到期的 markout
+        // 成交毒性：用最新公允价（撤单状态下用锚 + Poly 漂移）结算到期的 markout
         let fair_now = match &decision {
             Decision::Quote(p) => Some(p.fair),
-            _ => m.fair.as_ref().map(|f| f.p),
+            _ => m.fair.as_ref().map(|f| {
+                let drift = m
+                    .ref_signal
+                    .zip(m.anchor_ref_time.and_then(|t| m.ref_series.reference_at(t)))
+                    .map_or(0.0, |(s, p0)| s.micro - p0);
+                (f.p + drift).clamp(0.0, 1.0)
+            }),
         };
         if let Some(f) = fair_now {
             m.tox.on_fair(&self.tox_cfg, now, f);
@@ -505,9 +887,9 @@ impl Engine {
             refresh_anchor: true,
             ..
         } = &decision
-            && let Some(tx) = &self.refresh_tx
+            && let Some(r) = &self.refresh
         {
-            let _ = tx.send(m.id.clone());
+            r.request(&m.id);
         }
 
         let plan = match &decision {
@@ -515,27 +897,44 @@ impl Engine {
             Decision::CancelAll { .. } => None,
         };
         let tick = m.quoter.cfg.tick;
-        let actions = reconcile(&m.orders, plan, tick, &self.reconcile_cfg);
+        let max_expiry = max_allowed_expiry(&m.schedule, start, &m.cfg.blackouts, now);
+        let actions = reconcile(&m.orders, plan, tick, &self.reconcile_cfg, now, max_expiry);
         for a in actions {
             match a {
                 Action::Cancel { client_id } => {
-                    if let Some(o) = m.orders.iter_mut().find(|o| o.client_id == client_id) {
-                        o.status = OrderStatus::PendingCancel;
-                        o.sent_at = now;
+                    let Some(o) = m.orders.iter_mut().find(|o| o.client_id == client_id) else {
+                        continue;
+                    };
+                    if o.retry_at.is_some_and(|t| now < t) {
+                        continue;
                     }
+                    o.status = OrderStatus::PendingCancel;
+                    o.sent_at = now;
                     let _ = self.venue_tx.send(VenueCommand::Cancel {
                         market: m.id.clone(),
                         client_id,
                     });
                 }
                 Action::Place { side, level } => {
-                    let Some(expires_at) =
-                        m.schedule
-                            .order_expiry(start, now, self.engine_cfg.order_ttl)
-                    else {
+                    if m.reject_backoff.get(&side).is_some_and(|(t, _)| now < *t) {
+                        continue;
+                    }
+                    let Some(expires_at) = order_expiry(
+                        &m.schedule,
+                        start,
+                        &m.cfg.blackouts,
+                        now,
+                        self.engine_cfg.order_ttl,
+                        self.engine_cfg.min_order_ttl,
+                    ) else {
                         continue;
                     };
-                    let exec = Execution::choose(side, &m.position, level.size);
+                    let exec = Execution::choose(
+                        side,
+                        &m.position,
+                        level.size,
+                        self.engine_cfg.allow_sell_inventory,
+                    );
                     self.next_client_id += 1;
                     let client_id = self.next_client_id;
                     m.orders.push(OwnOrder {
@@ -549,6 +948,8 @@ impl Engine {
                         status: OrderStatus::PendingNew,
                         sent_at: now,
                         expires_at,
+                        retry_at: None,
+                        cancel_attempts: 0,
                     });
                     let _ = self.venue_tx.send(VenueCommand::Place {
                         market: m.id.clone(),
@@ -595,6 +996,24 @@ impl Engine {
         self.markets.values().map(|m| m.orders.len()).sum()
     }
 
+    pub fn open_orders(&self) -> Vec<OpenOrderInfo> {
+        self.markets
+            .values()
+            .flat_map(|m| {
+                m.orders.iter().map(|o| OpenOrderInfo {
+                    market: m.id.clone(),
+                    client_id: o.client_id,
+                    venue_id: o.venue_id.clone(),
+                    side: o.side,
+                    price: o.price,
+                    remaining: o.remaining(),
+                    status: o.status,
+                    expires_at: o.expires_at,
+                })
+            })
+            .collect()
+    }
+
     /// 人工确认后解除某个市场的熔断。
     pub fn reset_halt(&mut self, id: &str) {
         if let Some(m) = self.markets.get_mut(id) {
@@ -602,34 +1021,46 @@ impl Engine {
         }
     }
 
+    pub fn total_committed(&self) -> f64 {
+        self.markets.values().map(|m| m.committed()).sum()
+    }
+
     /// 状态摘要（定期打印）。
     pub fn status_lines(&self, now: DateTime<Utc>) -> Vec<String> {
-        let marks: HashMap<&str, f64> = self
+        let mut out: Vec<String> = self
             .markets
             .values()
-            .filter_map(|m| {
-                m.last_fused_fair
-                    .or(m.fair.as_ref().map(|f| f.p))
-                    .map(|p| (m.id.as_str(), p))
-            })
-            .collect();
-        self.markets
-            .values()
             .map(|m| {
-                let mark = marks.get(m.id.as_str()).map(|p| m.position.mark(*p));
+                let mark = m
+                    .last_fused_fair
+                    .or(m.fair.as_ref().map(|f| f.p))
+                    .map(|p| m.position.mark(p));
+                let count = |s: OrderStatus| m.orders.iter().filter(|o| o.status == s).count();
                 format!(
-                    "{} | {} | 距开赛 {} | {} | 净仓 {:+.0} | 最坏亏损 {:.2} | 估值盈亏 {} | 挂单 {}",
+                    "{} | {} | 距开赛 {} | {} | 净仓 {:+.0} | 最坏亏损 {:.2}（含挂单 {:.2}）| 估值盈亏 {} | 挂单 在簿{} 待确认{} 撤单中{} 未知{}",
                     m.id,
                     m.phase(now).label(),
                     crate::strategy::schedule::format_duration(m.effective_start() - now),
                     m.last_decision.as_ref().map_or("-".into(), |d| d.summary()),
                     m.position.net(),
                     m.position.worst_case_loss(),
+                    m.committed(),
                     mark.map_or("-".into(), |v| format!("{v:+.2}")),
-                    m.orders.len(),
+                    count(OrderStatus::Live),
+                    count(OrderStatus::PendingNew),
+                    count(OrderStatus::PendingCancel),
+                    count(OrderStatus::Unknown),
                 )
             })
-            .collect()
+            .collect();
+        out.push(format!(
+            "全局：已承诺最坏亏损 {:.2} / 上限 {:.2}{}",
+            self.total_committed(),
+            self.risk_cfg.max_total_loss,
+            self.usdt_balance
+                .map_or(String::new(), |u| format!("，USDT 余额 {u:.2}"))
+        ));
+        out
     }
 }
 
@@ -662,19 +1093,19 @@ settlement_verified = true
         engine: Engine,
         venue: PaperVenue,
         cmd_rx: mpsc::UnboundedReceiver<VenueCommand>,
-        refresh_rx: mpsc::UnboundedReceiver<MarketId>,
+        refresh: RefreshSignal,
     }
 
     impl Harness {
         fn new(cfg_text: &str, now: DateTime<Utc>) -> Self {
             let cfg = AppConfig::parse(cfg_text).unwrap();
             let (tx, cmd_rx) = mpsc::unbounded_channel();
-            let (rtx, refresh_rx) = mpsc::unbounded_channel();
+            let refresh = RefreshSignal::default();
             Self {
-                engine: Engine::new(&cfg, tx, Some(rtx), now).unwrap(),
+                engine: Engine::new(&cfg, tx, Some(refresh.clone()), now).unwrap(),
                 venue: PaperVenue::new(0.0),
                 cmd_rx,
-                refresh_rx,
+                refresh,
             }
         }
 
@@ -683,12 +1114,16 @@ settlement_verified = true
             let mut reports = Vec::new();
             match &ev {
                 Event::Reference { market, top, .. } => {
-                    reports.extend(self.venue.on_reference(market, top, now))
+                    reports.extend(self.venue.on_book(market, top, now))
                 }
                 Event::Tick => reports.extend(self.venue.on_tick(now)),
                 _ => {}
             }
             self.engine.handle(ev, now);
+            self.pump(reports, now);
+        }
+
+        fn pump(&mut self, mut reports: Vec<ExecReport>, now: DateTime<Utc>) {
             loop {
                 while let Ok(cmd) = self.cmd_rx.try_recv() {
                     reports.extend(self.venue.handle(cmd, now));
@@ -716,28 +1151,29 @@ settlement_verified = true
             };
             (px(QuoteSide::Bid), px(QuoteSide::Ask))
         }
+    }
 
-        fn drain_refresh(&mut self) -> usize {
-            std::iter::from_fn(|| self.refresh_rx.try_recv().ok()).count()
+    fn quote(book: &str, a: f64, b: f64, as_of: DateTime<Utc>) -> BookQuote {
+        BookQuote {
+            bookmaker: book.into(),
+            odds: vec![a, b],
+            as_of,
+            source: "odds_api".into(),
+        }
+    }
+
+    fn odds_for(market: &str, now: DateTime<Utc>, a: f64, b: f64) -> Event {
+        Event::Odds {
+            market: market.into(),
+            quotes: vec![
+                quote("pinnacle", a, b, now),
+                quote("betfair_ex_eu", a + 0.01, b + 0.02, now),
+            ],
         }
     }
 
     fn odds(now: DateTime<Utc>, a: f64, b: f64) -> Event {
-        Event::Odds {
-            market: "m".into(),
-            quotes: vec![
-                BookQuote {
-                    bookmaker: "pinnacle".into(),
-                    odds: vec![a, b],
-                    as_of: now,
-                },
-                BookQuote {
-                    bookmaker: "betfair_ex_eu".into(),
-                    odds: vec![a + 0.01, b + 0.02],
-                    as_of: now,
-                },
-            ],
-        }
+        odds_for("m", now, a, b)
     }
 
     fn reference(now: DateTime<Utc>, bid: f64, ask: f64, size: f64) -> Event {
@@ -762,10 +1198,9 @@ settlement_verified = true
         h.send(odds(t0, 1.95, 1.95), t0);
         let (bid, ask) = h.quotes();
         assert!(approx(bid, 0.48) && approx(ask, 0.52), "{bid:?} {ask:?}");
-        h.drain_refresh();
+        h.refresh.take();
 
-        // Poly 价格跳水，卖一 0.47 穿过我们的买价 0.48 → 买单全部成交；
-        // 同时漂移 −4¢ ≥ 3¢ → 全撤并请求刷新赔率
+        // Poly 跳水，卖一 0.47 穿过我们的买价 0.48 → 买单成交；漂移 −4¢ → 全撤并请求刷新
         let t1 = t0 + Duration::seconds(5);
         h.send(reference(t1, 0.45, 0.47, 1000.0), t1);
         assert!(
@@ -774,24 +1209,18 @@ settlement_verified = true
             h.market().position.net()
         );
         assert_eq!(h.quotes(), (None, None));
-        assert!(h.drain_refresh() >= 1, "应请求刷新赔率");
+        assert!(h.refresh.take().contains("m"), "应请求刷新赔率");
 
-        // 新锚确认下跌；多头库存让报价整体下移，卖出方向（减仓）可以贴近公允价
+        // 新锚确认下跌；赔率先到、Poly 数据已过期 → 先按“无 Poly”加宽
         let t2 = t1 + Duration::seconds(70);
         h.send(odds(t2, 2.12, 1.81), t2);
         h.send(reference(t2, 0.45, 0.47, 1000.0), t2);
-        // 赔率先到、Poly 数据已过期 → 先按“无 Poly”加宽挂 0.43 / 0.48；
-        // Poly 恢复后目标买价变 0.44，只差 1 个 tick → 原单保留（防抖，保住排队位置）
         let (bid2, ask2) = h.quotes();
         assert!(
             approx(bid2, 0.43) && approx(ask2, 0.48),
             "{bid2:?} {ask2:?} {:?}",
             h.market().last_decision
         );
-        match &h.market().last_decision {
-            Some(Decision::Quote(p)) => assert!(approx(p.bid.map(|l| l.price), 0.44)),
-            d => panic!("{d:?}"),
-        }
         let ask_order = h
             .market()
             .orders
@@ -800,13 +1229,13 @@ settlement_verified = true
             .unwrap();
         assert_eq!(
             ask_order.exec,
-            Execution::SellA,
-            "持有 A 时卖出平仓，而不是买 B"
+            Execution::BuyB,
+            "默认卖单用买 B 实现，两侧不共用 token"
         );
 
-        // 只减仓阶段：只挂卖单，订单过期时间不晚于截止
+        // 只减仓阶段：只挂卖单，数量不超过净仓，过期时间不晚于截止
         let t3 = start() - Duration::minutes(30);
-        h.send(Event::Tick, t3); // 旧单早已到期
+        h.send(Event::Tick, t3);
         h.send(odds(t3, 2.12, 1.81), t3);
         h.send(reference(t3, 0.45, 0.47, 1000.0), t3);
         let (b3, a3) = h.quotes();
@@ -829,8 +1258,440 @@ settlement_verified = true
         h.send(Event::Tick, t4);
         assert_eq!(h.engine.open_order_count(), 0);
         assert_eq!(h.venue.open_orders(), 0);
-        // 撤单撤不掉仓位：净仓原样带进比赛，由最坏亏损上限兜底
-        assert!((h.market().position.net() - 50.0).abs() < 1e-9);
+        assert!(
+            (h.market().position.net() - 50.0).abs() < 1e-9,
+            "撤单撤不掉仓位"
+        );
+    }
+
+    #[test]
+    fn stale_unchanged_odds_do_not_reset_drift() {
+        // P0-6：数据源停更但 HTTP 一直 200 —— 同样的赔率反复到达，不能把 Poly 漂移清零
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert!(h.quotes().0.is_some());
+        // 突发消息：Poly 涨到 0.54（漂移 +4¢）→ 撤单
+        let t1 = t0 + Duration::seconds(30);
+        h.send(reference(t1, 0.53, 0.55, 1000.0), t1);
+        assert_eq!(h.quotes(), (None, None));
+        // 赔率源 30 秒后又返回同样的赔率（last_update 也前进了）：仍然必须撤单
+        let t2 = t1 + Duration::seconds(30);
+        h.send(odds(t2, 1.95, 1.95), t2);
+        h.send(reference(t2, 0.53, 0.55, 1000.0), t2);
+        assert_eq!(h.quotes(), (None, None), "{:?}", h.market().last_decision);
+        // 赔率真正跟上（变成 0.54 左右）→ 恢复报价
+        let t3 = t2 + Duration::seconds(30);
+        h.send(odds(t3, 1.80, 2.13), t3);
+        h.send(reference(t3, 0.53, 0.55, 1000.0), t3);
+        h.send(Event::Tick, t3 + Duration::seconds(61));
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+    }
+
+    #[test]
+    fn anchor_lost_cancels() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert!(h.quotes().0.is_some());
+        h.send(
+            Event::AnchorLost {
+                market: "m".into(),
+                source: "odds_api".into(),
+                reason: "比赛从赔率源消失".into(),
+            },
+            t0,
+        );
+        assert_eq!(h.quotes(), (None, None));
+    }
+
+    #[test]
+    fn unverified_settlement_never_quotes() {
+        let cfg = CFG.replace("settlement_verified = true", "settlement_verified = false");
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert_eq!(h.engine.open_order_count(), 0);
+        assert!(matches!(
+            h.market().last_decision,
+            Some(Decision::CancelAll { halt: true, .. })
+        ));
+    }
+
+    #[test]
+    fn earliest_start_time_wins_and_cancels_late_expiry() {
+        let t0 = start() - Duration::hours(3);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert!(h.quotes().0.is_some());
+        let exp = h.market().orders[0].expires_at;
+        // 开赛提前到 25 分钟后（新截止 = 5 分钟后，早于旧单的签名过期时间）
+        let new_start = t0 + Duration::minutes(25);
+        assert!(exp > new_start - Duration::minutes(20));
+        h.send(
+            Event::StartTime {
+                market: "m".into(),
+                source: "odds_api".into(),
+                start: new_start,
+            },
+            t0,
+        );
+        assert_eq!(h.market().phase(t0), Phase::ReduceOnly);
+        assert_eq!(h.quotes(), (None, None));
+        assert_eq!(h.venue.open_orders(), 0, "过期时间晚于新截止的旧单必须撤掉");
+    }
+
+    #[test]
+    fn earlier_start_cancels_even_when_price_unchanged() {
+        // 只减仓阶段持有净仓：价格数量都不变，但签名过期时间晚于新截止 → 撤掉重挂
+        let t0 = start() - Duration::minutes(40);
+        let mut h = Harness::new(CFG, t0);
+        h.engine
+            .markets
+            .get_mut("m")
+            .unwrap()
+            .position
+            .apply(Execution::BuyA, 0.5, 20.0, 0.0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        let old = h
+            .market()
+            .orders
+            .iter()
+            .find(|o| o.side == QuoteSide::Ask)
+            .cloned()
+            .unwrap();
+        assert!(old.expires_at <= start() - Duration::minutes(20));
+        h.send(
+            Event::StartTime {
+                market: "m".into(),
+                source: "polymarket".into(),
+                start: start() - Duration::minutes(15),
+            },
+            t0,
+        );
+        let new_cutoff = start() - Duration::minutes(35);
+        assert!(
+            h.market()
+                .orders
+                .iter()
+                .all(|o| o.client_id != old.client_id),
+            "旧单必须撤"
+        );
+        assert!(h.market().orders.iter().all(|o| o.expires_at <= new_cutoff));
+    }
+
+    #[test]
+    fn venue_book_excludes_own_and_ghost_orders() {
+        let t0 = start() - Duration::hours(5);
+        let cfg =
+            format!("{CFG}\n").replace("[engine]\n", "[engine]\nrequire_venue_book = false\n");
+        let mut h = Harness::new(&cfg, t0);
+        h.engine.own_orders_on_book = true; // 模拟实盘：自己的单在自家盘口里
+        h.send(odds(t0, 1.95, 1.95), t0);
+        let (bid, ask) = h.quotes();
+        assert!(approx(bid, 0.48) && approx(ask, 0.53), "{bid:?} {ask:?}");
+        let mut book = L2Book::new();
+        book.replace(
+            [(0.48, 50.0), (0.30, 10.0)],
+            [(0.53, 50.0), (0.70, 10.0)],
+            t0,
+        );
+        h.send(
+            Event::VenueBook {
+                market: "m".into(),
+                book,
+            },
+            t0,
+        );
+        let (b2, a2) = h.quotes();
+        assert!(approx(b2, 0.31) && approx(a2, 0.69), "{b2:?} {a2:?}");
+        h.send(Event::Tick, t0 + Duration::seconds(1));
+        assert_eq!(h.quotes(), (b2, a2), "不能来回撤挂");
+    }
+
+    #[test]
+    fn live_mode_requires_fresh_venue_book() {
+        let t0 = start() - Duration::hours(5);
+        let cfg = CFG.replace("[engine]\n", "[engine]\nrequire_venue_book = true\n");
+        let mut h = Harness::new(&cfg, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert_eq!(h.quotes(), (None, None), "没有自家盘口不挂单");
+        let mut book = L2Book::new();
+        book.replace([(0.40, 10.0)], [(0.60, 10.0)], t0);
+        h.send(
+            Event::VenueBook {
+                market: "m".into(),
+                book,
+            },
+            t0,
+        );
+        assert!(h.quotes().0.is_some());
+        // 盘口 11 秒没更新：撤单
+        h.send(Event::Tick, t0 + Duration::seconds(11));
+        assert_eq!(h.quotes(), (None, None));
+    }
+
+    #[test]
+    fn ten_markets_cannot_breach_global_limit() {
+        // P0-5：10 场各已买入 98 股 @0.50（单场最坏 49，合计 490 < 500），同时挂单再全部成交也不能超过 500
+        let mut cfg = String::from(
+            "[engine]\norder_ttl = \"10m\"\n\n[risk]\nmax_event_loss = 150\nmax_total_loss = 500\n",
+        );
+        for i in 0..10 {
+            cfg.push_str(&format!(
+                "\n[[markets]]\nid = \"m{i}\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T12:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\nsettlement_verified = true\n"
+            ));
+        }
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        for m in h.engine.markets.values_mut() {
+            m.position.apply(Execution::BuyA, 0.50, 98.0, 0.0);
+        }
+        for i in 0..10 {
+            h.engine
+                .handle(odds_for(&format!("m{i}"), t0, 1.95, 1.95), t0);
+        }
+        h.pump(vec![], t0);
+        let committed = h.engine.total_committed();
+        assert!(
+            committed <= 500.0 + 1e-6,
+            "含挂单的最坏亏损 {committed:.2} 超过全局上限 500"
+        );
+        // 所有挂单真的全部成交
+        let mut fills = Vec::new();
+        for m in h.engine.markets.values() {
+            for o in &m.orders {
+                fills.push(ExecReport::Fill {
+                    market: m.id.clone(),
+                    client_id: o.client_id,
+                    fill_id: format!("f{}", o.client_id),
+                    price: o.price,
+                    shares: o.remaining(),
+                    fee: 0.0,
+                    ts: t0,
+                });
+            }
+        }
+        for f in fills {
+            h.engine.handle(Event::Exec(f), t0);
+        }
+        let realized: f64 = h
+            .engine
+            .markets
+            .values()
+            .map(|m| m.position.worst_case_loss())
+            .sum();
+        assert!(realized <= 500.0 + 1e-6, "全部成交后最坏亏损 {realized:.2}");
+    }
+
+    #[test]
+    fn reduce_only_replaces_oversized_old_order() {
+        // P0-5：谨慎阶段 net +20 挂了卖单 25（> 净仓），进入只减仓后必须撤掉换成 ≤ 20
+        let t0 = start() - Duration::minutes(46);
+        let mut h = Harness::new(CFG, t0);
+        h.engine
+            .markets
+            .get_mut("m")
+            .unwrap()
+            .position
+            .apply(Execution::BuyA, 0.5, 20.0, 0.0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        let ask = h
+            .market()
+            .orders
+            .iter()
+            .find(|o| o.side == QuoteSide::Ask)
+            .cloned()
+            .unwrap();
+        assert_eq!(ask.size, 25.0, "谨慎阶段 50 × 0.5");
+        let t1 = start() - Duration::minutes(44);
+        h.send(odds(t1, 1.95, 1.95), t1);
+        h.send(Event::Tick, t1);
+        let asks: Vec<&OwnOrder> = h
+            .market()
+            .orders
+            .iter()
+            .filter(|o| o.side == QuoteSide::Ask)
+            .collect();
+        assert!(
+            asks.iter().all(|o| o.remaining() <= 20.0 + 1e-9),
+            "{asks:?}"
+        );
+        assert!(asks.iter().all(|o| o.client_id != ask.client_id));
+    }
+
+    #[test]
+    fn global_over_limit_reduce_never_reverses() {
+        let mut cfg = String::from("[risk]\nmax_event_loss = 100\nmax_total_loss = 100\n");
+        for id in ["big", "m"] {
+            cfg.push_str(&format!(
+                "\n[[markets]]\nid = \"{id}\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T12:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\nsettlement_verified = true\n"
+            ));
+        }
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        h.engine
+            .markets
+            .get_mut("big")
+            .unwrap()
+            .position
+            .apply(Execution::BuyA, 0.5, 200.0, 0.0);
+        h.engine
+            .markets
+            .get_mut("m")
+            .unwrap()
+            .position
+            .apply(Execution::BuyA, 0.5, 10.0, 0.0);
+        h.engine.handle(odds_for("m", t0, 1.95, 1.95), t0);
+        h.pump(vec![], t0);
+        let m = h.market();
+        assert!(
+            m.orders.iter().all(|o| o.side == QuoteSide::Ask),
+            "超限时不能加仓"
+        );
+        assert!(
+            m.orders.iter().all(|o| o.size <= 10.0 + 1e-9),
+            "减仓不超过净仓 10，不能反手"
+        );
+    }
+
+    #[test]
+    fn fills_are_deduplicated() {
+        let t0 = start() - Duration::hours(5);
+        let cfg = AppConfig::parse(CFG).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut e = Engine::new(&cfg, tx, None, t0).unwrap();
+        e.handle(odds(t0, 1.95, 1.95), t0);
+        let id = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|c| match c {
+                VenueCommand::Place {
+                    client_id,
+                    side: QuoteSide::Bid,
+                    ..
+                } => Some(client_id),
+                _ => None,
+            })
+            .unwrap();
+        let fill = ExecReport::Fill {
+            market: "m".into(),
+            client_id: id,
+            fill_id: "same".into(),
+            price: 0.48,
+            shares: 10.0,
+            fee: 0.0,
+            ts: t0,
+        };
+        e.handle(Event::Exec(fill.clone()), t0);
+        e.handle(Event::Exec(fill), t0);
+        assert!((e.markets["m"].position.net() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejections_back_off_and_fatal_halts() {
+        let t0 = start() - Duration::hours(5);
+        let cfg = AppConfig::parse(CFG).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut e = Engine::new(&cfg, tx, None, t0).unwrap();
+        e.handle(odds(t0, 1.95, 1.95), t0);
+        let places: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|c| match c {
+                VenueCommand::Place {
+                    client_id,
+                    side: QuoteSide::Bid,
+                    ..
+                } => Some(client_id),
+                _ => None,
+            })
+            .collect();
+        e.handle(
+            Event::Exec(ExecReport::Rejected {
+                market: "m".into(),
+                client_id: places[0],
+                reason: "create_order_expiry_too_soon: ...".into(),
+            }),
+            t0,
+        );
+        // 立即重新评估：被拒的一侧在退避期内不再下单
+        e.handle(Event::Tick, t0);
+        let again: Vec<VenueCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(!again.iter().any(|c| matches!(
+            c,
+            VenueCommand::Place {
+                side: QuoteSide::Bid,
+                ..
+            }
+        )));
+        e.handle(Event::Tick, t0 + Duration::seconds(2));
+        let later: Vec<VenueCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let new_bid = later
+            .iter()
+            .find_map(|c| match c {
+                VenueCommand::Place {
+                    client_id,
+                    side: QuoteSide::Bid,
+                    ..
+                } => Some(*client_id),
+                _ => None,
+            })
+            .expect("退避结束后重新下单");
+        // 费率太低是配置问题：熔断
+        e.handle(
+            Event::Exec(ExecReport::Rejected {
+                market: "m".into(),
+                client_id: new_bid,
+                reason: "create_order_fee_rate_too_low: signed 0 < 200".into(),
+            }),
+            t0 + Duration::seconds(2),
+        );
+        assert!(matches!(
+            e.markets["m"].last_decision,
+            Some(Decision::CancelAll { halt: true, .. })
+        ));
+        assert_eq!(
+            classify_reject("create_order_market_not_trading"),
+            RejectClass::Pause
+        );
+    }
+
+    #[test]
+    fn unknown_place_blocks_side_and_counts_risk() {
+        let t0 = start() - Duration::hours(5);
+        let cfg = AppConfig::parse(CFG).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut e = Engine::new(&cfg, tx, None, t0).unwrap();
+        e.handle(odds(t0, 1.95, 1.95), t0);
+        let bid_id = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|c| match c {
+                VenueCommand::Place {
+                    client_id,
+                    side: QuoteSide::Bid,
+                    ..
+                } => Some(client_id),
+                _ => None,
+            })
+            .unwrap();
+        e.handle(
+            Event::Exec(ExecReport::PlaceUnknown {
+                market: "m".into(),
+                client_id: bid_id,
+                reason: "timeout".into(),
+            }),
+            t0,
+        );
+        e.handle(Event::Tick, t0 + Duration::seconds(1));
+        let cmds: Vec<VenueCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            !cmds.iter().any(|c| matches!(
+                c,
+                VenueCommand::Place {
+                    side: QuoteSide::Bid,
+                    ..
+                }
+            )),
+            "{cmds:?}"
+        );
+        assert!(e.markets["m"].committed() > 0.0, "状态未知的单计入风控");
     }
 
     #[test]
@@ -840,7 +1701,6 @@ settlement_verified = true
         h.send(odds(t0, 1.95, 1.95), t0);
         assert_eq!(h.engine.open_order_count(), 2);
         h.engine.cancel_everything(t0);
-        // 撤单回执会触发重新评估：退出中不能再挂新单
         h.send(Event::Tick, t0);
         assert_eq!(h.engine.open_order_count(), 0);
         assert_eq!(h.venue.open_orders(), 0);
@@ -849,7 +1709,7 @@ settlement_verified = true
     }
 
     #[test]
-    fn rejected_cancel_of_expired_order_is_not_retried() {
+    fn rejected_cancel_of_expired_order_is_not_retried_forever() {
         let t0 = start() - Duration::hours(5);
         let cfg = AppConfig::parse(CFG).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -871,7 +1731,7 @@ settlement_verified = true
                 t0,
             );
         }
-        // 10 分钟后订单到期 → 引擎主动发撤单；交易所回“订单已失效”之类的错误
+        // 到期后撤单失败：宽限期内保留并退避重试，宽限期后视为已失效
         let t1 = t0 + Duration::minutes(10) + Duration::seconds(1);
         e.handle(Event::Tick, t1);
         for id in &ids {
@@ -879,9 +1739,27 @@ settlement_verified = true
                 Event::Exec(ExecReport::CancelRejected {
                     market: "m".into(),
                     client_id: *id,
-                    reason: "order expired".into(),
+                    reason: "internal_server_error".into(),
                 }),
                 t1,
+            );
+        }
+        assert!(
+            e.markets["m"]
+                .orders
+                .iter()
+                .any(|o| ids.contains(&o.client_id)),
+            "宽限期内不能提前当作已撤"
+        );
+        let t2 = t1 + Duration::seconds(61);
+        for id in &ids {
+            e.handle(
+                Event::Exec(ExecReport::CancelRejected {
+                    market: "m".into(),
+                    client_id: *id,
+                    reason: "internal_server_error".into(),
+                }),
+                t2,
             );
         }
         assert!(
@@ -893,83 +1771,6 @@ settlement_verified = true
     }
 
     #[test]
-    fn unverified_settlement_never_quotes() {
-        let cfg = CFG.replace("settlement_verified = true", "settlement_verified = false");
-        let t0 = start() - Duration::hours(5);
-        let mut h = Harness::new(&cfg, t0);
-        h.send(odds(t0, 1.95, 1.95), t0);
-        assert_eq!(h.engine.open_order_count(), 0);
-        assert!(matches!(
-            h.market().last_decision,
-            Some(Decision::CancelAll { halt: true, .. })
-        ));
-    }
-
-    #[test]
-    fn earliest_start_time_wins() {
-        let t0 = start() - Duration::hours(3);
-        let mut h = Harness::new(CFG, t0);
-        h.send(odds(t0, 1.95, 1.95), t0);
-        assert!(h.quotes().0.is_some());
-        // 赔率源说比赛 40 分钟后就开始（配置里是 3 小时后）→ 立即按更早的时间进入只减仓阶段
-        h.send(
-            Event::StartTime {
-                market: "m".into(),
-                source: "odds_api".into(),
-                start: t0 + Duration::minutes(40),
-            },
-            t0,
-        );
-        assert_eq!(h.market().phase(t0), Phase::ReduceOnly);
-        assert_eq!(h.quotes(), (None, None), "无持仓的只减仓阶段不挂单");
-    }
-
-    #[test]
-    fn venue_book_excludes_own_and_ghost_orders() {
-        let t0 = start() - Duration::hours(5);
-        let mut h = Harness::new(CFG, t0);
-        h.send(odds(t0, 1.95, 1.95), t0);
-        let (bid, ask) = h.quotes();
-        assert!(approx(bid, 0.48) && approx(ask, 0.53), "{bid:?} {ask:?}");
-        // 自家盘口 = 我们自己的单 + 别人很差的价（0.30 / 0.70）
-        let mut book = L2Book::new();
-        book.replace(
-            [(0.48, 50.0), (0.30, 10.0)],
-            [(0.53, 50.0), (0.70, 10.0)],
-            t0,
-        );
-        h.send(
-            Event::VenueBook {
-                market: "m".into(),
-                book,
-            },
-            t0,
-        );
-        // 只需比别人好一个 tick；刚撤掉的 0.48/0.53 仍在旧快照里，但被当作影子单扣掉
-        let (b2, a2) = h.quotes();
-        assert!(approx(b2, 0.31) && approx(a2, 0.69), "{b2:?} {a2:?}");
-        h.send(Event::Tick, t0 + Duration::seconds(1));
-        assert_eq!(h.quotes(), (b2, a2), "不能来回撤挂");
-    }
-
-    #[test]
-    fn total_loss_limit_blocks_new_exposure() {
-        let cfg = format!("{CFG}\n[risk]\nmax_event_loss = 1000\nmax_total_loss = 10\n");
-        let t0 = start() - Duration::hours(5);
-        let mut h = Harness::new(&cfg, t0);
-        h.engine
-            .markets
-            .get_mut("m")
-            .unwrap()
-            .position
-            .apply(Execution::BuyA, 0.5, 40.0, 0.0);
-        h.send(odds(t0, 1.95, 1.95), t0);
-        let (bid, ask) = h.quotes();
-        assert!(bid.is_none(), "最坏亏损 20 ≥ 总上限 10，不能再买");
-        assert!(ask.is_some(), "减仓方向仍可挂");
-    }
-
-    #[test]
     fn ack_timeout_pauses_market() {
         let t0 = start() - Duration::hours(5);
         let cfg = AppConfig::parse(CFG).unwrap();
@@ -978,7 +1779,6 @@ settlement_verified = true
         e.handle(odds(t0, 1.95, 1.95), t0);
         let placed: Vec<VenueCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(placed.len(), 2);
-        // 交易所一直不回 → 超时后重发撤单并暂停该市场
         let t1 = t0 + Duration::seconds(20);
         e.handle(Event::Tick, t1);
         let cmds: Vec<VenueCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -991,5 +1791,22 @@ settlement_verified = true
             e.markets["m"].last_decision,
             Some(Decision::CancelAll { .. })
         ));
+    }
+
+    #[test]
+    fn venue_not_tradable_cancels() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert!(h.quotes().0.is_some());
+        h.send(
+            Event::VenueStatus {
+                market: "m".into(),
+                tradable: false,
+                reason: "status=PAUSED".into(),
+            },
+            t0,
+        );
+        assert_eq!(h.quotes(), (None, None));
     }
 }

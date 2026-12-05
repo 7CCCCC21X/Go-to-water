@@ -190,6 +190,7 @@ pub fn microprice(bid: Level, ask: Level) -> f64 {
 pub struct SeriesBuffer {
     buf: VecDeque<(DateTime<Utc>, f64)>,
     max_age: Duration,
+    max_points: usize,
 }
 
 impl SeriesBuffer {
@@ -197,20 +198,28 @@ impl SeriesBuffer {
         Self {
             buf: VecDeque::new(),
             max_age,
+            max_points: 50_000,
         }
     }
 
     pub fn push(&mut self, t: DateTime<Utc>, v: f64) {
         // 乱序数据直接丢弃，保证单调
-        if let Some((last_t, _)) = self.buf.back()
-            && t < *last_t
-        {
-            return;
+        if let Some((last_t, last_v)) = self.buf.back() {
+            if t < *last_t {
+                return;
+            }
+            // 与上一个值相同：不存（`at` 返回“t 之前最后一个点”，重复值不增加信息）
+            if (*last_v - v).abs() < 1e-12 {
+                return;
+            }
         }
         self.buf.push_back((t, v));
         let cutoff = t - self.max_age;
         // 至少保留一个早于 cutoff 的点，才能回答 cutoff 时刻的值
         while self.buf.len() > 1 && self.buf[1].0 <= cutoff {
+            self.buf.pop_front();
+        }
+        while self.buf.len() > self.max_points {
             self.buf.pop_front();
         }
     }
@@ -225,8 +234,28 @@ impl SeriesBuffer {
         }
     }
 
+    /// t 之后（含）的第一个点：锚定时刻还没有参考数据时（刚启动、刚重连），
+    /// 用锚定之后第一次看到的参考价作基准，而不是每次都用“当前价”（那样漂移永远是 0）。
+    pub fn first_after(&self, t: DateTime<Utc>) -> Option<f64> {
+        let idx = self.buf.partition_point(|(ts, _)| *ts < t);
+        self.buf.get(idx).map(|(_, v)| *v)
+    }
+
+    /// 锚定时刻的参考价：优先 [`at`](Self::at)，其次 [`first_after`](Self::first_after)。
+    pub fn reference_at(&self, t: DateTime<Utc>) -> Option<f64> {
+        self.at(t).or_else(|| self.first_after(t))
+    }
+
     pub fn last(&self) -> Option<(DateTime<Utc>, f64)> {
         self.buf.back().copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
     }
 }
 
@@ -328,5 +357,20 @@ mod tests {
         // 乱序丢弃
         s.push(ts(150), 0.1);
         assert_eq!(s.last().unwrap().1, 0.60);
+        // 锚定时刻早于全部数据：用锚定之后第一个点
+        assert_eq!(s.first_after(ts(100)), Some(0.60));
+        assert_eq!(s.reference_at(ts(1)), Some(0.55));
+    }
+
+    #[test]
+    fn series_dedupes_repeated_values() {
+        let mut s = SeriesBuffer::new(Duration::hours(12));
+        for i in 0..100_000 {
+            s.push(ts(i), 0.5);
+        }
+        assert_eq!(s.len(), 1, "重复值不占内存");
+        s.push(ts(100_001), 0.51);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.at(ts(50_000)), Some(0.5));
     }
 }

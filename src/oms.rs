@@ -1,13 +1,15 @@
 //! 订单对账：期望报价 vs 自己的在途挂单 → 撤单 / 下单动作。
 //!
-//! 三条规则：
+//! 规则：
 //! 1. **撤单优先**：某一侧本轮发出了撤单，这一侧本轮就不下新单，等撤单确认后下一轮再挂，
-//!    避免新旧单同时在簿上造成双倍敞口。
+//!    避免新旧单同时在簿上造成双倍敞口。某一侧有“撤单中”或“状态未知”的单时也不下新单。
 //! 2. **防抖保队列**：已挂单与目标价差 ≤ `price_tolerance_ticks` 个 tick、剩余量在容差内、
 //!    且仍满足保留边界（`bid_keep_max` / `ask_keep_min`）时，原单不动，保住排队位置。
-//! 3. 每侧最多一张单；多余的撤掉。
+//! 3. **硬约束优先于防抖**：剩余量超过本侧硬上限（风控 / 净仓余量 / 只减仓），
+//!    或签名的过期时间晚于当前允许的最晚时间（开赛提前、新闻窗口），一律撤掉。
+//! 4. 每侧最多一张单；多余的撤掉。
 
-use crate::risk::Execution;
+use crate::risk::{Execution, OpenExposure};
 use crate::strategy::quoter::{QuoteLevel, QuotePlan};
 use crate::types::QuoteSide;
 use chrono::{DateTime, Utc};
@@ -21,6 +23,9 @@ pub enum OrderStatus {
     Live,
     /// 已发出撤单、未确认
     PendingCancel,
+    /// 下单结果未知（超时/断线）：交易所可能已经接单。执行通道负责查明并清理，
+    /// 在此之前这张单计入风控、并阻止同侧再下单。
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -36,6 +41,9 @@ pub struct OwnOrder {
     pub status: OrderStatus,
     pub sent_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// 撤单失败后的下次重试时间（指数退避）。
+    pub retry_at: Option<DateTime<Utc>>,
+    pub cancel_attempts: u32,
 }
 
 impl OwnOrder {
@@ -43,16 +51,26 @@ impl OwnOrder {
         (self.size - self.filled).max(0.0)
     }
 
+    /// 引擎可以直接发撤单的状态。
     pub fn is_active(&self) -> bool {
         matches!(self.status, OrderStatus::PendingNew | OrderStatus::Live)
+    }
+
+    /// 风控视图。引擎账本里的单都未终结（终结的会被移除），全部计入。
+    pub fn exposure(&self) -> OpenExposure {
+        OpenExposure {
+            side: self.side,
+            price: self.price,
+            remaining: self.remaining(),
+        }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ReconcileConfig {
     pub price_tolerance_ticks: f64,
-    /// 剩余量与目标量的相对容差（0.5 = ±50%）
+    /// 剩余量与目标量的相对容差（0.5 = ±50%）；永远不能超过本侧硬上限。
     pub size_tolerance: f64,
 }
 
@@ -71,20 +89,23 @@ pub enum Action {
     Place { side: QuoteSide, level: QuoteLevel },
 }
 
-/// `plan = None` 表示全撤。
+/// `plan = None` 表示全撤。`max_expiry`：已挂单允许的最晚过期时间
+/// （见 [`crate::strategy::schedule::max_allowed_expiry`]）；已经过期的单也不算有效报价。
 pub fn reconcile(
     orders: &[OwnOrder],
     plan: Option<&QuotePlan>,
     tick: f64,
     cfg: &ReconcileConfig,
+    now: DateTime<Utc>,
+    max_expiry: DateTime<Utc>,
 ) -> Vec<Action> {
     let mut cancels = Vec::new();
     let mut places = Vec::new();
     for side in [QuoteSide::Bid, QuoteSide::Ask] {
         let side_orders: Vec<&OwnOrder> = orders.iter().filter(|o| o.side == side).collect();
-        let pending_cancel = side_orders
+        let busy = side_orders
             .iter()
-            .any(|o| o.status == OrderStatus::PendingCancel);
+            .any(|o| matches!(o.status, OrderStatus::PendingCancel | OrderStatus::Unknown));
         let active: Vec<&OwnOrder> = side_orders
             .iter()
             .copied()
@@ -102,18 +123,24 @@ pub fn reconcile(
             continue;
         };
         let plan = plan.expect("target 存在则 plan 存在");
+        let hard_max = match side {
+            QuoteSide::Bid => plan.bid_max_size,
+            QuoteSide::Ask => plan.ask_max_size,
+        };
 
         let keepable = |o: &OwnOrder| {
             let price_ok =
                 (o.price - target.price).abs() <= cfg.price_tolerance_ticks * tick + 1e-9;
             let rem = o.remaining();
             let size_ok = rem >= target.size * (1.0 - cfg.size_tolerance) - 1e-9
-                && rem <= target.size * (1.0 + cfg.size_tolerance) + 1e-9;
+                && rem <= target.size * (1.0 + cfg.size_tolerance) + 1e-9
+                && rem <= hard_max + 1e-9;
             let bound_ok = match side {
                 QuoteSide::Bid => o.price <= plan.bid_keep_max + 1e-9,
                 QuoteSide::Ask => o.price >= plan.ask_keep_min - 1e-9,
             };
-            price_ok && size_ok && bound_ok
+            let expiry_ok = o.expires_at <= max_expiry && o.expires_at > now;
+            price_ok && size_ok && bound_ok && expiry_ok
         };
         let keep = active.iter().find(|o| keepable(o)).map(|o| o.client_id);
         let mut cancelled_now = false;
@@ -125,7 +152,7 @@ pub fn reconcile(
                 cancelled_now = true;
             }
         }
-        if keep.is_none() && !cancelled_now && !pending_cancel {
+        if keep.is_none() && !cancelled_now && !busy {
             places.push(Action::Place {
                 side,
                 level: target,
@@ -139,9 +166,14 @@ pub fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration;
 
     fn now() -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    fn far() -> DateTime<Utc> {
+        now() + Duration::hours(1)
     }
 
     fn order(id: u64, side: QuoteSide, price: f64, size: f64, status: OrderStatus) -> OwnOrder {
@@ -159,7 +191,9 @@ mod tests {
             filled: 0.0,
             status,
             sent_at: now(),
-            expires_at: now(),
+            expires_at: now() + Duration::minutes(10),
+            retry_at: None,
+            cancel_attempts: 0,
         }
     }
 
@@ -172,16 +206,22 @@ mod tests {
             ask: ask.map(|(price, size)| QuoteLevel { price, size }),
             bid_keep_max: 0.495,
             ask_keep_min: 0.505,
+            bid_max_size: 1e9,
+            ask_max_size: 1e9,
             notes: vec![],
         }
     }
 
     const T: f64 = 0.01;
 
+    fn rc(orders: &[OwnOrder], p: Option<&QuotePlan>) -> Vec<Action> {
+        reconcile(orders, p, T, &ReconcileConfig::default(), now(), far())
+    }
+
     #[test]
     fn places_when_empty() {
         let p = plan(Some((0.47, 50.0)), Some((0.53, 50.0)));
-        let a = reconcile(&[], Some(&p), T, &ReconcileConfig::default());
+        let a = rc(&[], Some(&p));
         assert_eq!(a.len(), 2);
         assert!(a.iter().all(|x| matches!(x, Action::Place { .. })));
     }
@@ -190,16 +230,14 @@ mod tests {
     fn keeps_order_within_tolerance() {
         let p = plan(Some((0.47, 50.0)), None);
         let orders = [order(1, QuoteSide::Bid, 0.46, 40.0, OrderStatus::Live)];
-        assert!(reconcile(&orders, Some(&p), T, &ReconcileConfig::default()).is_empty());
+        assert!(rc(&orders, Some(&p)).is_empty());
     }
 
     #[test]
     fn cancel_first_then_place_next_round() {
         let p = plan(Some((0.44, 50.0)), None);
         let orders = [order(1, QuoteSide::Bid, 0.47, 50.0, OrderStatus::Live)];
-        let a = reconcile(&orders, Some(&p), T, &ReconcileConfig::default());
-        assert_eq!(a, vec![Action::Cancel { client_id: 1 }]);
-        // 撤单未确认：仍然不下单
+        assert_eq!(rc(&orders, Some(&p)), vec![Action::Cancel { client_id: 1 }]);
         let orders = [order(
             1,
             QuoteSide::Bid,
@@ -207,18 +245,62 @@ mod tests {
             50.0,
             OrderStatus::PendingCancel,
         )];
-        assert!(reconcile(&orders, Some(&p), T, &ReconcileConfig::default()).is_empty());
-        // 撤单已确认（订单移除后）：下新单
-        let a = reconcile(&[], Some(&p), T, &ReconcileConfig::default());
-        assert_eq!(a.len(), 1);
+        assert!(rc(&orders, Some(&p)).is_empty());
+        assert_eq!(rc(&[], Some(&p)).len(), 1);
+    }
+
+    #[test]
+    fn unknown_order_blocks_side() {
+        let p = plan(Some((0.47, 50.0)), None);
+        let orders = [order(1, QuoteSide::Bid, 0.47, 50.0, OrderStatus::Unknown)];
+        assert!(
+            rc(&orders, Some(&p)).is_empty(),
+            "状态未知的单可能在簿上，不能再挂一张"
+        );
     }
 
     #[test]
     fn keep_bound_overrides_tolerance() {
-        // 目标 0.49，已挂 0.50：只差 1 tick，但已越过保留边界 0.495 → 必须撤
         let p = plan(Some((0.49, 50.0)), None);
         let orders = [order(1, QuoteSide::Bid, 0.50, 50.0, OrderStatus::Live)];
-        let a = reconcile(&orders, Some(&p), T, &ReconcileConfig::default());
+        assert_eq!(rc(&orders, Some(&p)), vec![Action::Cancel { client_id: 1 }]);
+    }
+
+    #[test]
+    fn reduce_only_hard_cap_overrides_size_tolerance() {
+        // 谨慎阶段挂了 25 股卖单；进入只减仓，净仓只有 20：25 在 ±50% 容差内，但超过硬上限 → 必须撤
+        let mut p = plan(None, Some((0.54, 20.0)));
+        p.ask_max_size = 20.0;
+        let orders = [order(1, QuoteSide::Ask, 0.54, 25.0, OrderStatus::Live)];
+        assert_eq!(rc(&orders, Some(&p)), vec![Action::Cancel { client_id: 1 }]);
+        // 20 股以内的旧单可以保留
+        let orders = [order(1, QuoteSide::Ask, 0.54, 20.0, OrderStatus::Live)];
+        assert!(rc(&orders, Some(&p)).is_empty());
+    }
+
+    #[test]
+    fn expiry_after_new_cutoff_forces_cancel() {
+        // 开赛提前：旧单签名过期 now+10m，但新的截止在 now+5m —— 价格数量都没变也要撤
+        let p = plan(Some((0.47, 50.0)), None);
+        let orders = [order(1, QuoteSide::Bid, 0.47, 50.0, OrderStatus::Live)];
+        let a = reconcile(
+            &orders,
+            Some(&p),
+            T,
+            &ReconcileConfig::default(),
+            now(),
+            now() + Duration::minutes(5),
+        );
+        assert_eq!(a, vec![Action::Cancel { client_id: 1 }]);
+        // 已经过期的单不算有效报价
+        let a = reconcile(
+            &orders,
+            Some(&p),
+            T,
+            &ReconcileConfig::default(),
+            now() + Duration::minutes(11),
+            far(),
+        );
         assert_eq!(a, vec![Action::Cancel { client_id: 1 }]);
     }
 
@@ -230,10 +312,8 @@ mod tests {
             order(2, QuoteSide::Bid, 0.47, 50.0, OrderStatus::PendingNew),
             order(3, QuoteSide::Ask, 0.53, 50.0, OrderStatus::Live),
         ];
-        let a = reconcile(&orders, Some(&p), T, &ReconcileConfig::default());
-        assert_eq!(a, vec![Action::Cancel { client_id: 2 }]);
-        let a = reconcile(&orders, None, T, &ReconcileConfig::default());
-        assert_eq!(a.len(), 3);
+        assert_eq!(rc(&orders, Some(&p)), vec![Action::Cancel { client_id: 2 }]);
+        assert_eq!(rc(&orders, None).len(), 3);
     }
 
     #[test]
@@ -246,7 +326,7 @@ mod tests {
             50.0,
             OrderStatus::PendingNew,
         )];
-        assert!(reconcile(&orders, Some(&p), T, &ReconcileConfig::default()).is_empty());
+        assert!(rc(&orders, Some(&p)).is_empty());
     }
 
     #[test]
@@ -254,7 +334,6 @@ mod tests {
         let p = plan(Some((0.47, 50.0)), None);
         let mut o = order(1, QuoteSide::Bid, 0.47, 50.0, OrderStatus::Live);
         o.filled = 40.0; // 剩 10 < 25
-        let a = reconcile(&[o], Some(&p), T, &ReconcileConfig::default());
-        assert_eq!(a, vec![Action::Cancel { client_id: 1 }]);
+        assert_eq!(rc(&[o], Some(&p)), vec![Action::Cancel { client_id: 1 }]);
     }
 }

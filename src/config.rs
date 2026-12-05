@@ -7,9 +7,12 @@
 //! quoter = { base_size = 20, max_net_shares = 100 }
 //! ```
 //! 未写的字段沿用全局 `[quoter]`。
+//!
+//! 所有配置段都拒绝未知字段：把 `max_total_loss` 拼成 `max_total_los` 会直接报错，
+//! 而不是悄悄回退到默认值。数值、时长都做范围校验（0 秒的轮询间隔会让 tokio 直接 panic）。
 
 use crate::oms::ReconcileConfig;
-use crate::pricing::consensus::ConsensusConfig;
+use crate::pricing::consensus::{ConsensusConfig, DrawRule};
 use crate::risk::RiskConfig;
 use crate::strategy::quoter::QuoterConfig;
 use crate::strategy::schedule::{Blackout, ScheduleConfig, dur};
@@ -28,16 +31,30 @@ pub enum Mode {
     Live,
 }
 
+/// 模拟盘按哪个盘口撮合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperFillSource {
+    /// Polymarket 参考盘口（默认，不需要 Predict 行情）
+    #[default]
+    Reference,
+    /// Predict 真实盘口（需要配置 predict 行情）
+    Venue,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
     pub mode: Mode,
     /// 定时重新评估的间隔（毫秒）。数据更新也会触发评估。
     pub tick_ms: u64,
-    /// 订单寿命（同时不晚于开赛前截止时间）。
+    /// 订单寿命（同时不晚于开赛前截止时间和下一个新闻窗口）。
     #[serde(with = "dur")]
     pub order_ttl: Duration,
-    /// Poly 数据超过这么久没更新，视为不可用。
+    /// 新订单至少要剩这么久才下（Predict 要求过期时间至少在 2 分钟之后）。
+    #[serde(with = "dur")]
+    pub min_order_ttl: Duration,
+    /// Poly 数据超过这么久没更新（且连接也没有心跳），视为不可用。
     #[serde(with = "dur")]
     pub poly_max_age: Duration,
     /// 挂单/撤单超过这么久没确认，视为交易所异常。
@@ -46,8 +63,29 @@ pub struct EngineConfig {
     /// 多个来源给出的开赛时间相差超过此值时告警（引擎始终取最早的）。
     #[serde(with = "dur")]
     pub start_time_tolerance: Duration,
-    /// paper 模式手续费：fee = paper_fee_rate × min(p, 1−p) × 股数
+    /// 自家盘口快照最长可用时间。
+    #[serde(with = "dur")]
+    pub venue_book_max_age: Duration,
+    /// 没有新鲜的自家盘口时是否禁止挂单。不填：实盘为 true，模拟盘为 false。
+    pub require_venue_book: Option<bool>,
+    /// 有持仓时用“卖出”而不是“买另一边”来减仓（释放资金，但两侧会共用一个 token）。
+    pub allow_sell_inventory: bool,
+    /// 下单被拒后的退避上限。
+    #[serde(with = "dur")]
+    pub reject_backoff_max: Duration,
+    /// 锚的赔率持续不变、且一直被数据源确认时，多久之后把 Poly 漂移的基准移到当前。
+    #[serde(with = "dur")]
+    pub drift_rebase_after: Duration,
+    /// 状态摘要打印间隔。
+    #[serde(with = "dur")]
+    pub status_every: Duration,
+    /// 模拟盘手续费：fee = paper_fee_rate × min(p, 1−p) × 股数。Predict 挂单方不收手续费，默认 0。
     pub paper_fee_rate: f64,
+    /// 模拟盘下单/撤单生效延迟（毫秒）。撤单在途期间仍可能成交。
+    pub paper_latency_ms: u64,
+    /// 模拟盘：对手价正好等于挂单价时是否算成交（false = 必须穿价，更保守）。
+    pub paper_fill_on_touch: bool,
+    pub paper_fill_source: PaperFillSource,
 }
 
 impl Default for EngineConfig {
@@ -56,16 +94,33 @@ impl Default for EngineConfig {
             mode: Mode::Paper,
             tick_ms: 1000,
             order_ttl: Duration::minutes(10),
+            min_order_ttl: Duration::seconds(135),
             poly_max_age: Duration::seconds(30),
             ack_timeout: Duration::seconds(15),
             start_time_tolerance: Duration::minutes(30),
+            venue_book_max_age: Duration::seconds(10),
+            require_venue_book: None,
+            allow_sell_inventory: false,
+            reject_backoff_max: Duration::seconds(60),
+            drift_rebase_after: Duration::minutes(15),
+            status_every: Duration::seconds(30),
             paper_fee_rate: 0.0,
+            paper_latency_ms: 0,
+            paper_fill_on_touch: false,
+            paper_fill_source: PaperFillSource::Reference,
         }
+    }
+}
+
+impl EngineConfig {
+    pub fn require_venue_book(&self) -> bool {
+        self.require_venue_book.unwrap_or(self.mode == Mode::Live)
     }
 }
 
 /// The Odds API 轮询档位：距开赛 ≤ within 时，每 every 拉一次。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PollTier {
     #[serde(with = "dur")]
     pub within: Duration,
@@ -74,27 +129,32 @@ pub struct PollTier {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OddsApiConfig {
     pub enabled: bool,
-    /// 存放 API Key 的环境变量名（不要把 key 写进配置文件）。
+    /// 存放 API Key 的环境变量名（不要把 key 写进配置文件）。key 通过 `x-api-key` 请求头发送。
     pub api_key_env: String,
     pub base_url: String,
     pub regions: String,
     /// 非空时用 bookmakers 参数代替 regions（每 10 家公司计 1 个 region 的额度）。
     pub bookmakers: Vec<String>,
-    /// 套餐每月额度，用于预算。
+    /// 套餐每月额度：拿到第一个响应头之前按它估算预算。额度在每月 1 日重置。
     pub monthly_credits: u32,
     /// 保留额度，不用于常规轮询。
     pub reserve_credits: u32,
-    /// as_of = 抓取时间 − source_lag（数据源自身的刷新延迟）。
-    #[serde(with = "dur")]
-    pub source_lag: Duration,
     /// 同一个 sport 两次请求的最小间隔（含“漂移触发刷新”）。
     #[serde(with = "dur")]
     pub min_interval: Duration,
     /// 按距开赛时间的轮询档位（取最紧的一档）。
     pub tiers: Vec<PollTier>,
+    /// 不指定 event_id 时，按队名匹配比赛允许的开赛时间偏差；匹配到多场直接报错跳过。
+    #[serde(with = "dur")]
+    pub match_window: Duration,
+    /// 额度用完后，多久用免费的 /v4/sports 探测一次额度是否恢复。
+    #[serde(with = "dur")]
+    pub probe_every: Duration,
+    /// 连续多少次在响应里找不到这场比赛，就判定锚失效（比赛下架/改期）。
+    pub misses_before_lost: u32,
 }
 
 impl Default for OddsApiConfig {
@@ -107,7 +167,6 @@ impl Default for OddsApiConfig {
             bookmakers: vec![],
             monthly_credits: 500,
             reserve_credits: 20,
-            source_lag: Duration::seconds(30),
             min_interval: Duration::seconds(60),
             tiers: vec![
                 PollTier {
@@ -123,12 +182,15 @@ impl Default for OddsApiConfig {
                     every: Duration::minutes(30),
                 },
             ],
+            match_window: Duration::hours(3),
+            probe_every: Duration::minutes(15),
+            misses_before_lost: 2,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ManualOddsConfig {
     pub enabled: bool,
     pub path: String,
@@ -147,7 +209,7 @@ impl Default for ManualOddsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PolymarketConfig {
     pub enabled: bool,
     pub ws_url: String,
@@ -156,6 +218,9 @@ pub struct PolymarketConfig {
     pub depth_band: f64,
     #[serde(with = "dur")]
     pub ping_every: Duration,
+    /// 多久重新查一次 Gamma（开赛时间、是否关闭/停止接单）。
+    #[serde(with = "dur")]
+    pub gamma_recheck_every: Duration,
 }
 
 impl Default for PolymarketConfig {
@@ -166,37 +231,66 @@ impl Default for PolymarketConfig {
             gamma_url: "https://gamma-api.polymarket.com".into(),
             depth_band: 0.03,
             ping_every: Duration::seconds(5),
+            gamma_recheck_every: Duration::minutes(10),
         }
     }
 }
 
-/// Predict.fun 接口。合约地址、EIP-712 域、订单结构和金额算法来自官方 SDK；
-/// REST 路径和响应格式未能在本环境核对官方文档，默认值需要你对照 dev.predict.fun 确认，
-/// 确认后把 `endpoints_verified` 设为 true，live 模式才会启动。
+/// Predict.fun 接口。路径、请求/响应格式、鉴权、限流均已对照官方文档（dev.predict.fun）核对；
+/// 实盘仍需你在测试网或用 `--dry-run` 跑通后，把 `endpoints_verified` 设为 true 才会真正下单。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PredictConfig {
+    /// 主网 https://api.predict.fun ；测试网 https://api-testnet.predict.fun （不需要 API key）
     pub base_url: String,
     pub api_key_env: String,
     pub private_key_env: String,
     /// 56 = BNB 主网，97 = 测试网
     pub chain_id: u64,
-    /// 持仓所在地址；为空则用私钥对应的 EOA。
+    /// 持仓所在地址；为空则用私钥对应的 EOA（目前只支持 EOA 签名）。
     pub maker_address: String,
     pub endpoints_verified: bool,
     pub use_jwt: bool,
     pub api_key_header: String,
     pub auth_message_path: String,
     pub auth_path: String,
+    pub market_path: String,
     pub orderbook_path: String,
     pub create_order_path: String,
     pub cancel_orders_path: String,
-    /// 用于读链上 ERC-1155 余额（检测成交）的 BNB RPC。
+    pub cancel_by_hash_path: String,
+    pub orders_path: String,
+    pub order_by_hash_path: String,
+    pub positions_path: String,
+    /// 读链上余额（持仓核对、USDT 余额）的 BNB RPC。
     pub rpc_url: String,
+    /// USDT 合约地址；为空则按 chain_id 用官方地址。
+    pub usdt_address: String,
+    /// 签名进订单的 nonce：除非你在交易所合约上提高过 nonce，否则是 0。
+    pub nonce: u64,
+    /// 挂单只做 maker：会立即成交的单不会进簿（`rejectedPostOnly`）。强烈建议保持 true。
+    pub post_only: bool,
+    /// 自成交保护：CANCEL_TAKER / CANCEL_MAKER / CANCEL_BOTH；空字符串表示不设置。
+    pub self_trade_prevention: String,
     #[serde(with = "dur")]
     pub book_poll_every: Duration,
+    /// 拉取自己的 OPEN 订单（成交量 amountFilled、被拒/取消检测）的间隔。
+    #[serde(with = "dur")]
+    pub orders_poll_every: Duration,
+    /// 拉取市场状态（tradingStatus / status）的间隔。
+    #[serde(with = "dur")]
+    pub market_poll_every: Duration,
+    /// 链上余额核对间隔。
     #[serde(with = "dur")]
     pub balance_poll_every: Duration,
+    /// JWT 有效期 24 小时，提前刷新。
+    #[serde(with = "dur")]
+    pub jwt_refresh_every: Duration,
+    /// 订单终结后继续跟踪多久（撤单前已撮合、等待链上结算的成交可能稍后才计入 amountFilled）。
+    #[serde(with = "dur")]
+    pub settle_watch: Duration,
+    pub place_concurrency: usize,
+    pub cancel_concurrency: usize,
 }
 
 impl Default for PredictConfig {
@@ -212,22 +306,38 @@ impl Default for PredictConfig {
             api_key_header: "x-api-key".into(),
             auth_message_path: "/v1/auth/message".into(),
             auth_path: "/v1/auth".into(),
+            market_path: "/v1/markets/{market_id}".into(),
             orderbook_path: "/v1/markets/{market_id}/orderbook".into(),
             create_order_path: "/v1/orders".into(),
             cancel_orders_path: "/v1/orders/remove".into(),
+            cancel_by_hash_path: "/v1/orders/remove-by-hash".into(),
+            orders_path: "/v1/orders".into(),
+            order_by_hash_path: "/v1/orders/{hash}".into(),
+            positions_path: "/v1/positions".into(),
             rpc_url: "https://bsc-dataseed.bnbchain.org/".into(),
+            usdt_address: String::new(),
+            nonce: 0,
+            post_only: true,
+            self_trade_prevention: "CANCEL_TAKER".into(),
             book_poll_every: Duration::seconds(2),
-            balance_poll_every: Duration::seconds(2),
+            orders_poll_every: Duration::seconds(2),
+            market_poll_every: Duration::seconds(30),
+            balance_poll_every: Duration::seconds(10),
+            jwt_refresh_every: Duration::hours(20),
+            settle_watch: Duration::seconds(60),
+            place_concurrency: 4,
+            cancel_concurrency: 8,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MarketPolymarket {
     /// A 结果对应的 CLOB token id（必须和 A 是同一个结果！）
     #[serde(default)]
     pub token_a: Option<String>,
-    /// 可选：Gamma 市场 slug，用来自动查 token id 和开赛时间。
+    /// 可选：Gamma 市场 slug，用来自动查 token id、开赛时间和市场是否还在接单。
     #[serde(default)]
     pub slug: Option<String>,
     /// Poly 上 A 结果的名字（默认用 outcome_a）。
@@ -236,40 +346,49 @@ pub struct MarketPolymarket {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MarketOddsApi {
     pub sport_key: String,
     #[serde(default)]
     pub event_id: Option<String>,
-    /// 数据源里 A、B（以及可选的平局）的名字，顺序 = [A, B, (Draw)]。
+    /// 数据源里 A、B（以及可选的平局）的名字，顺序 = [A, B, (Draw)]。三路需要市场的 draw_rule。
     pub names: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BookOutcome {
-    #[default]
     A,
     B,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct MarketPredict {
+    /// Predict 市场 id（整数）。
     pub market_id: String,
-    /// A / B 结果的链上 token id（十进制字符串）。
+    /// A / B 结果的链上 token id（十进制字符串，= 市场 outcomes[].onChainId）。
     pub token_a: String,
     pub token_b: String,
+    /// Predict 上 A / B 结果的名字（与 outcome_a/outcome_b 写法不同时填）。
     #[serde(default)]
-    pub neg_risk: bool,
+    pub outcome_a_name: Option<String>,
     #[serde(default)]
-    pub yield_bearing: bool,
+    pub outcome_b_name: Option<String>,
+    /// 以下字段可省略：实盘启动时从 GET /v1/markets/{id} 读取并核对。
     #[serde(default)]
-    pub fee_rate_bps: u32,
-    /// Predict 订单簿以哪个结果计价。
+    pub neg_risk: Option<bool>,
     #[serde(default)]
-    pub book_outcome: BookOutcome,
+    pub yield_bearing: Option<bool>,
+    #[serde(default)]
+    pub fee_rate_bps: Option<u32>,
+    /// 订单簿以哪个结果计价（官方：indexSet = 1 的结果）。
+    #[serde(default)]
+    pub book_outcome: Option<BookOutcome>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct InitialPosition {
     #[serde(default)]
     pub a: f64,
@@ -281,6 +400,7 @@ pub struct InitialPosition {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MarketConfig {
     pub id: String,
     pub sport: String,
@@ -292,6 +412,9 @@ pub struct MarketConfig {
     /// 三地（Predict / Poly / 博彩）的盘口类型和弃赛、改期、加时、平局规则都核对过才设为 true。
     #[serde(default)]
     pub settlement_verified: bool,
+    /// 三路赔率（含平局）时必填：平局时我们挂单的市场怎么结算。
+    #[serde(default)]
+    pub draw_rule: Option<DrawRule>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -309,7 +432,7 @@ pub struct MarketConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub engine: EngineConfig,
     pub risk: RiskConfig,
@@ -323,6 +446,18 @@ pub struct AppConfig {
     pub polymarket: PolymarketConfig,
     pub predict: PredictConfig,
     pub markets: Vec<MarketConfig>,
+}
+
+/// 看起来像没填的占位符。
+pub fn is_placeholder(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.contains("填写") || t.contains("TODO") || t.contains("YOUR_")
+}
+
+/// 合法的十进制 uint256（不超过 78 位）。
+pub fn is_uint256_dec(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.len() <= 78 && t.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl AppConfig {
@@ -365,9 +500,104 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let e = &self.engine;
+        positive("engine.order_ttl", e.order_ttl)?;
+        positive("engine.min_order_ttl", e.min_order_ttl)?;
+        positive("engine.poly_max_age", e.poly_max_age)?;
+        positive("engine.ack_timeout", e.ack_timeout)?;
+        positive("engine.venue_book_max_age", e.venue_book_max_age)?;
+        positive("engine.reject_backoff_max", e.reject_backoff_max)?;
+        positive("engine.drift_rebase_after", e.drift_rebase_after)?;
+        positive("engine.status_every", e.status_every)?;
+        if e.tick_ms == 0 {
+            bail!("engine.tick_ms 必须大于 0");
+        }
+        if e.min_order_ttl > e.order_ttl {
+            bail!("engine.min_order_ttl 不能大于 order_ttl");
+        }
+        if e.mode == Mode::Live && e.min_order_ttl < Duration::seconds(120) {
+            bail!("实盘 engine.min_order_ttl 至少 120 秒（Predict 拒绝 2 分钟内过期的订单）");
+        }
+        finite_range("engine.paper_fee_rate", e.paper_fee_rate, 0.0, 0.1)?;
+
+        let r = &self.risk;
+        if !(r.max_event_loss.is_finite() && r.max_event_loss > 0.0) {
+            bail!("risk.max_event_loss 必须是正数");
+        }
+        if !(r.max_total_loss.is_finite() && r.max_total_loss >= r.max_event_loss) {
+            bail!("risk.max_total_loss 必须 ≥ max_event_loss");
+        }
+        finite_range("risk.collateral_reserve", r.collateral_reserve, 0.0, 0.99)?;
+
+        let c = &self.consensus;
+        if !(c.max_margin.is_finite() && c.min_margin.is_finite() && c.max_margin > c.min_margin) {
+            bail!("consensus.max_margin 必须大于 min_margin");
+        }
+        if !(c.half_life_secs > 0.0 && c.max_age_secs > 0.0 && c.outlier_threshold > 0.0) {
+            bail!("consensus.half_life_secs / max_age_secs / outlier_threshold 必须为正");
+        }
+        if c.weights.values().any(|w| !w.is_finite() || *w < 0.0)
+            || !c.default_weight.is_finite()
+            || c.default_weight < 0.0
+        {
+            bail!("consensus 权重必须是非负数");
+        }
+
+        let t = &self.toxicity;
+        if !(t.horizon_secs > 0 && t.ewma_alpha > 0.0 && t.ewma_alpha <= 1.0 && t.burst_fills >= 1)
+        {
+            bail!("toxicity: horizon_secs > 0, 0 < ewma_alpha ≤ 1, burst_fills ≥ 1");
+        }
+        let rc = &self.reconcile;
+        if !(rc.size_tolerance >= 0.0 && rc.size_tolerance < 1.0 && rc.price_tolerance_ticks >= 0.0)
+        {
+            bail!("reconcile: 0 ≤ size_tolerance < 1, price_tolerance_ticks ≥ 0");
+        }
+
         for (name, s) in &self.schedules {
             s.validate().map_err(|e| anyhow!("时间表 {name}: {e}"))?;
         }
+
+        let o = &self.odds_api;
+        positive("odds_api.min_interval", o.min_interval)?;
+        positive("odds_api.match_window", o.match_window)?;
+        positive("odds_api.probe_every", o.probe_every)?;
+        for tier in &o.tiers {
+            positive("odds_api.tiers.every", tier.every)?;
+            positive("odds_api.tiers.within", tier.within)?;
+        }
+        positive("manual_odds.reload_every", self.manual_odds.reload_every)?;
+        positive("polymarket.ping_every", self.polymarket.ping_every)?;
+        positive(
+            "polymarket.gamma_recheck_every",
+            self.polymarket.gamma_recheck_every,
+        )?;
+        let p = &self.predict;
+        for (name, d) in [
+            ("predict.book_poll_every", p.book_poll_every),
+            ("predict.orders_poll_every", p.orders_poll_every),
+            ("predict.market_poll_every", p.market_poll_every),
+            ("predict.balance_poll_every", p.balance_poll_every),
+            ("predict.jwt_refresh_every", p.jwt_refresh_every),
+            ("predict.settle_watch", p.settle_watch),
+        ] {
+            positive(name, d)?;
+        }
+        if p.jwt_refresh_every >= Duration::hours(24) {
+            bail!("predict.jwt_refresh_every 必须小于 24 小时（JWT 只有 24 小时有效期）");
+        }
+        if p.place_concurrency == 0 || p.cancel_concurrency == 0 {
+            bail!("predict.place_concurrency / cancel_concurrency 必须 ≥ 1");
+        }
+        if !p.self_trade_prevention.is_empty()
+            && !["CANCEL_TAKER", "CANCEL_MAKER", "CANCEL_BOTH"]
+                .contains(&p.self_trade_prevention.as_str())
+        {
+            bail!(
+                "predict.self_trade_prevention 只能是 CANCEL_TAKER / CANCEL_MAKER / CANCEL_BOTH 或空"
+            );
+        }
+
         let mut ids = HashSet::new();
         for m in &self.markets {
             if !ids.insert(&m.id) {
@@ -375,23 +605,197 @@ impl AppConfig {
             }
             self.schedule_for(m)?;
             let q = self.quoter_for(m)?;
-            if !(q.tick > 0.0 && q.tick < 0.5) {
-                bail!("市场 {}: tick 非法 {}", m.id, q.tick);
+            validate_quoter(&q).with_context(|| format!("市场 {}", m.id))?;
+            for b in &m.blackouts {
+                if b.start >= b.end {
+                    bail!(
+                        "市场 {}: blackout '{}' 的 start 必须早于 end",
+                        m.id,
+                        b.reason
+                    );
+                }
             }
-            if !(q.min_price > 0.0 && q.min_price < q.max_price && q.max_price < 1.0) {
-                bail!("市场 {}: min_price/max_price 非法", m.id);
+            if let Some(oa) = &m.odds_api {
+                match oa.names.len() {
+                    2 => {}
+                    3 if m.draw_rule.is_some() => {}
+                    3 => bail!(
+                        "市场 {}: odds_api.names 有平局（3 个名字），必须指定 draw_rule",
+                        m.id
+                    ),
+                    _ => bail!(
+                        "市场 {}: odds_api.names 必须是 [A, B] 或 [A, B, 平局]",
+                        m.id
+                    ),
+                }
             }
-            if q.max_net_shares <= 0.0 || q.base_size <= 0.0 {
-                bail!("市场 {}: max_net_shares/base_size 必须为正", m.id);
-            }
-            if let Some(o) = &m.odds_api
-                && o.names.len() < 2
-            {
-                bail!("市场 {}: odds_api.names 至少要有 [A, B] 两个名字", m.id);
+            if e.mode == Mode::Live && m.enabled.unwrap_or(true) {
+                let pm = m
+                    .predict
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("实盘：市场 {} 缺少 [markets.predict]", m.id))?;
+                if pm.market_id.trim().parse::<u64>().is_err() {
+                    bail!(
+                        "实盘：市场 {} 的 predict.market_id 必须是整数（当前 '{}'）",
+                        m.id,
+                        pm.market_id
+                    );
+                }
+                for (k, v) in [("token_a", &pm.token_a), ("token_b", &pm.token_b)] {
+                    if !is_uint256_dec(v) {
+                        bail!(
+                            "实盘：市场 {} 的 predict.{k} 不是合法的十进制 token id（占位符？）",
+                            m.id
+                        );
+                    }
+                }
+                if pm.token_a.trim() == pm.token_b.trim() {
+                    bail!("实盘：市场 {} 的 token_a 与 token_b 相同", m.id);
+                }
             }
         }
         Ok(())
     }
+
+    /// 不阻止运行、但需要人看一眼的问题（`check` 命令会打印）。
+    pub fn lint(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.engine.mode == Mode::Live && !self.predict.endpoints_verified {
+            w.push("live 模式：predict.endpoints_verified = false，实盘不会真正下单（先用测试网或 --dry-run 验证）".into());
+        }
+        if self.markets.is_empty() {
+            w.push("没有配置任何市场".into());
+        }
+        for m in self.active_markets() {
+            if !m.settlement_verified {
+                w.push(format!(
+                    "{}: settlement_verified = false，这场不会挂单",
+                    m.id
+                ));
+            }
+            if let Some(p) = &m.polymarket {
+                let slug_bad = p.slug.as_deref().is_some_and(is_placeholder);
+                let token_bad = p.token_a.as_deref().is_some_and(|t| !is_uint256_dec(t));
+                if slug_bad || token_bad || (p.slug.is_none() && p.token_a.is_none()) {
+                    w.push(format!(
+                        "{}: polymarket 的 slug/token_a 未填或是占位符，不会有 Poly 参考价",
+                        m.id
+                    ));
+                }
+            } else if self.polymarket.enabled {
+                w.push(format!(
+                    "{}: 没有 [markets.polymarket]，这场没有 Poly 参考价（报价会加宽）",
+                    m.id
+                ));
+            }
+            if let Some(pm) = &m.predict
+                && (!is_uint256_dec(&pm.token_a)
+                    || !is_uint256_dec(&pm.token_b)
+                    || pm.market_id.trim().parse::<u64>().is_err())
+            {
+                w.push(format!("{}: predict 的 market_id/token 仍是占位符", m.id));
+            }
+            if m.odds_api.is_none() && !self.manual_odds.enabled {
+                w.push(format!(
+                    "{}: 没有赔率来源（odds_api 未配置且 manual_odds 未开启）",
+                    m.id
+                ));
+            }
+        }
+        w
+    }
+}
+
+fn positive(name: &str, d: Duration) -> Result<()> {
+    if d <= Duration::zero() {
+        bail!("{name} 必须大于 0");
+    }
+    Ok(())
+}
+
+fn finite_range(name: &str, v: f64, lo: f64, hi: f64) -> Result<()> {
+    if !(v.is_finite() && v >= lo && v <= hi) {
+        bail!("{name} 必须在 [{lo}, {hi}] 之间（当前 {v}）");
+    }
+    Ok(())
+}
+
+pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
+    let all_finite = [
+        q.tick,
+        q.min_price,
+        q.max_price,
+        q.base_half_spread,
+        q.min_half_spread,
+        q.max_half_spread,
+        q.min_edge,
+        q.reduce_min_edge,
+        q.keep_edge_frac,
+        q.k_dispersion,
+        q.k_drift,
+        q.k_basis,
+        q.stale_grace_secs,
+        q.stale_per_min,
+        q.unanchored_extra,
+        q.no_poly_extra,
+        q.caution_spread_mult,
+        q.reduce_spread_mult,
+        q.poly_beta,
+        q.poly_max_adjust,
+        q.poly_min_depth,
+        q.poly_max_spread,
+        q.drift_cancel,
+        q.basis_jump,
+        q.basis_halt,
+        q.basis_ewma_alpha,
+        q.venue_check_max_spread,
+        q.max_anchor_age_normal_secs,
+        q.max_anchor_age_caution_secs,
+        q.max_anchor_age_reduce_secs,
+        q.max_net_shares,
+        q.max_skew,
+        q.base_size,
+        q.min_size,
+        q.size_step,
+        q.caution_size_mult,
+        q.min_notional,
+    ]
+    .iter()
+    .all(|v| v.is_finite());
+    if !all_finite {
+        bail!("quoter 参数必须是有限数");
+    }
+    if !(q.tick > 0.0 && q.tick < 0.5) {
+        bail!("quoter.tick 非法 {}", q.tick);
+    }
+    if !(q.min_price > 0.0 && q.min_price < q.max_price && q.max_price < 1.0) {
+        bail!("quoter: 需要 0 < min_price < max_price < 1");
+    }
+    if !(q.min_half_spread > 0.0
+        && q.min_half_spread <= q.base_half_spread
+        && q.base_half_spread <= q.max_half_spread)
+    {
+        bail!("quoter: 需要 0 < min_half_spread ≤ base_half_spread ≤ max_half_spread");
+    }
+    if q.min_edge < 0.0 || q.reduce_min_edge < 0.0 {
+        bail!("quoter: min_edge / reduce_min_edge 不能为负");
+    }
+    if !(0.0..=1.0).contains(&q.keep_edge_frac) || !(0.0..=1.0).contains(&q.poly_beta) {
+        bail!("quoter: keep_edge_frac 和 poly_beta 必须在 [0, 1]");
+    }
+    if !(q.drift_cancel > 0.0 && q.basis_jump > 0.0 && q.basis_halt > q.basis_jump) {
+        bail!("quoter: 需要 drift_cancel > 0 且 basis_halt > basis_jump > 0");
+    }
+    if !(q.max_net_shares > 0.0 && q.base_size > 0.0 && q.size_step > 0.0 && q.min_size >= 0.0) {
+        bail!("quoter: max_net_shares / base_size / size_step 必须为正");
+    }
+    if !(q.caution_size_mult > 0.0 && q.caution_size_mult <= 1.0) {
+        bail!("quoter.caution_size_mult 必须在 (0, 1]");
+    }
+    if q.min_notional < 0.0 || q.max_skew < 0.0 {
+        bail!("quoter: min_notional / max_skew 不能为负");
+    }
+    Ok(())
 }
 
 /// 把 `base` 序列化成 TOML 表，用 `over` 覆盖同名字段，再反序列化回来。
@@ -460,6 +864,101 @@ outcome_b = "Celtics"
         assert_eq!(q1.base_size, 40.0);
         assert!(cfg.schedule_for(m0).is_ok());
         assert!(!cfg.markets[1].settlement_verified);
+        assert!(!cfg.engine.require_venue_book(), "模拟盘默认不要求自家盘口");
+    }
+
+    #[test]
+    fn rejects_typos_everywhere() {
+        let bad = SAMPLE.replace("max_net_shares = 100", "max_net_sharez = 100");
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = SAMPLE.replace("schedule = \"nba\"", "schedule = \"nope\"");
+        assert!(AppConfig::parse(&bad).is_err());
+        // 风控字段拼错：以前会悄悄回退到默认的 500
+        let bad = format!("{SAMPLE}\n[risk]\nmax_total_los = 10\n");
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = SAMPLE.replace(
+            "[quoter]\nbase_size = 40",
+            "[quoter]\nbase_size = 40\nmax_net_sharez = 10",
+        );
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = SAMPLE.replace("sport_key = \"x\"", "sport_key = \"x\"\nsportkey = \"y\"");
+        assert!(AppConfig::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_numbers_and_durations() {
+        let bad = format!("{SAMPLE}\n[manual_odds]\nreload_every = \"0s\"\n");
+        assert!(
+            AppConfig::parse(&bad).is_err(),
+            "0 秒间隔会让 tokio::time::interval panic"
+        );
+        let bad = format!("{SAMPLE}\n[polymarket]\nping_every = 0\n");
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = format!("{SAMPLE}\n[risk]\nmax_event_loss = -100\n");
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = format!("{SAMPLE}\n[risk]\nmax_event_loss = 600\nmax_total_loss = 500\n");
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = SAMPLE.replace("order_ttl = \"5m\"", "order_ttl = -10");
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = SAMPLE.replace(
+            "[quoter]\nbase_size = 40",
+            "[quoter]\nbase_size = 40\nmin_half_spread = 0.2",
+        );
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = format!(
+            "{SAMPLE}\n[[markets.blackouts]]\nstart = \"2026-12-06T00:00:00Z\"\nend = \"2026-12-05T23:00:00Z\"\nreason = \"x\"\n"
+        );
+        assert!(AppConfig::parse(&bad).is_err());
+        let bad = SAMPLE.replace(
+            "names = [\"MOUZ\", \"THE ONE\"]",
+            "names = [\"MOUZ\", \"THE ONE\", \"Draw\"]",
+        );
+        assert!(
+            AppConfig::parse(&bad).is_err(),
+            "三路赔率必须指定 draw_rule"
+        );
+        let ok = bad.replace(
+            "settlement_verified = true\nquoter",
+            "settlement_verified = true\ndraw_rule = \"not_a\"\nquoter",
+        );
+        assert!(AppConfig::parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn live_mode_rejects_placeholders() {
+        let live = SAMPLE.replace("mode = \"paper\"", "mode = \"live\"");
+        assert!(AppConfig::parse(&live).is_err(), "实盘缺少 predict 段");
+        let with_predict = live.replace(
+            "[markets.odds_api]\nsport_key = \"x\"",
+            "[markets.predict]\nmarket_id = \"填写\"\ntoken_a = \"填写\"\ntoken_b = \"2\"\n\n[markets.odds_api]\nsport_key = \"x\"",
+        );
+        assert!(AppConfig::parse(&with_predict).is_err());
+        let same = with_predict.replace(
+            "market_id = \"填写\"\ntoken_a = \"填写\"",
+            "market_id = \"7\"\ntoken_a = \"2\"",
+        );
+        assert!(AppConfig::parse(&same).is_err(), "token_a == token_b");
+        let good = same.replace("token_a = \"2\"", "token_a = \"1\"").replace(
+            "[[markets]]\nid = \"nba-test\"",
+            "[[markets]]\nid = \"nba-test\"\nenabled = false",
+        );
+        let cfg = AppConfig::parse(&good).unwrap();
+        assert!(
+            cfg.engine.require_venue_book(),
+            "实盘默认要求新鲜的自家盘口"
+        );
+        assert!(cfg.lint().iter().any(|w| w.contains("endpoints_verified")));
+    }
+
+    #[test]
+    fn lint_flags_placeholders() {
+        let cfg = AppConfig::parse(include_str!("../config/example.toml")).unwrap();
+        let lint = cfg.lint();
+        assert!(lint.iter().any(|w| w.contains("占位符")), "{lint:?}");
+        assert!(
+            lint.iter().any(|w| w.contains("settlement_verified")),
+            "{lint:?}"
+        );
     }
 
     #[test]
@@ -470,14 +969,7 @@ outcome_b = "Celtics"
         let q = cfg.quoter_for(&cfg.markets[0]).unwrap();
         assert_eq!(q.base_size, 30.0);
         assert!(!cfg.predict.endpoints_verified);
+        assert!(cfg.predict.post_only);
         assert_eq!(cfg.active_markets().count(), 1);
-    }
-
-    #[test]
-    fn rejects_unknown_override_and_bad_schedule() {
-        let bad = SAMPLE.replace("max_net_shares = 100", "max_net_sharez = 100");
-        assert!(AppConfig::parse(&bad).is_err());
-        let bad = SAMPLE.replace("schedule = \"nba\"", "schedule = \"nope\"");
-        assert!(AppConfig::parse(&bad).is_err());
     }
 }

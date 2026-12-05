@@ -5,15 +5,26 @@
 [engine]
 mode = "paper"                 # paper = 模拟盘；live = 实盘（还需命令行 --live）
 tick_ms = 1000                 # 定时重新评估间隔
-order_ttl = "10m"              # 订单寿命；同时永远不晚于开赛前截止时间（机器人宕机也不会带单进滚球）
-poly_max_age = "30s"           # Poly 数据超过这么久没更新视为不可用
+order_ttl = "10m"              # 订单寿命；同时永远不晚于开赛前截止时间和下一个新闻窗口（宕机也不会带单进滚球）
+min_order_ttl = "135s"         # 剩余寿命不足就不下新单（Predict 拒绝 2 分钟内过期的订单）
+poly_max_age = "30s"           # Poly 数据（含连接心跳）超过这么久没更新视为不可用
 ack_timeout = "15s"            # 下单/撤单超过这么久没确认 → 暂停该市场
 start_time_tolerance = "30m"   # 多个来源的开赛时间相差超过此值时告警（始终按最早的截止）
-paper_fee_rate = 0.0           # 模拟盘手续费：费率 × min(p, 1−p) × 股数
+venue_book_max_age = "10s"     # 自家盘口快照最长可用时间
+# require_venue_book = true    # 没有新鲜的自家盘口就不挂单；不填：实盘 true、模拟盘 false
+allow_sell_inventory = false   # true：有持仓时卖出平仓（省资金，但两侧共用 token）；默认买另一边
+reject_backoff_max = "60s"     # 下单被拒后的指数退避上限
+drift_rebase_after = "15m"     # 赔率一直没变（但持续被确认）多久后，把 Poly 漂移基准移到当前
+status_every = "30s"
+paper_fee_rate = 0.0           # 模拟盘手续费；Predict 挂单方（maker）不收手续费
+paper_latency_ms = 300         # 模拟下单/撤单延迟：撤单在途时仍可能被成交
+paper_fill_on_touch = false    # false：对手价必须穿过挂单价才算成交（更保守）
+paper_fill_source = "reference" # reference = Polymarket 参考盘口；venue = Predict 真实盘口
 
 [risk]
 max_event_loss = 150           # 单场最坏亏损上限（USDT），达到后只允许减仓
-max_total_loss = 500           # 所有场次最坏亏损之和上限
+max_total_loss = 500           # 所有场次最坏亏损之和上限（含所有未终结挂单）
+collateral_reserve = 0.02      # 实盘：买单占用的 USDT 不超过余额的 98%
 
 [consensus]
 method = "power"               # multiplicative / additive / shin / odds_ratio / power
@@ -60,6 +71,7 @@ basis_halt = 0.10              # 锚与 Poly 偏差 ≥ 10¢ → 熔断（映射
 basis_ewma_alpha = 0.3
 require_poly = false
 cooldown_secs = 60
+venue_check_max_spread = 0.10  # Predict 盘口价差 ≤ 10¢ 时，用它的中间价校验方向（配反会熔断）
 max_anchor_age_normal_secs = 1800
 max_anchor_age_caution_secs = 300
 max_anchor_age_reduce_secs = 300
@@ -69,6 +81,7 @@ base_size = 50
 min_size = 5
 size_step = 1
 caution_size_mult = 0.5
+min_notional = 1.0             # 买单至少 1 USDT（Predict 规则），不够就补量或不挂
 improve_one_tick_only = true   # 别人报价很差时只比他们好一个 tick，不白送优势
 
 [toxicity]
@@ -100,13 +113,15 @@ cutoff_before = "15m"          # 伤病名单最终确认在开赛前 30~60 分�
 
 [odds_api]                     # 传统体育（NBA）用 The Odds API
 enabled = false
-api_key_env = "ODDS_API_KEY"   # key 放环境变量，不要写进文件
+api_key_env = "ODDS_API_KEY"   # key 放环境变量，通过 x-api-key 请求头发送，不会出现在 URL/日志里
 regions = "eu"                 # pinnacle、betfair_ex_eu 在 eu 区
 bookmakers = []                # 非空时代替 regions，例如 ["pinnacle", "betfair_ex_eu"]
-monthly_credits = 500
+monthly_credits = 500          # 额度每月 1 日重置
 reserve_credits = 20
-source_lag = "30s"
 min_interval = "60s"
+match_window = "3h"            # 不填 event_id 时按队名匹配允许的开赛时间偏差；匹配到多场会报错跳过
+probe_every = "15m"            # 额度用完后，用免费的 /v4/sports 探测额度是否恢复
+misses_before_lost = 2         # 连续几次找不到这场比赛就判定锚失效
 
 [[odds_api.tiers]]
 within = "1h"
@@ -131,24 +146,26 @@ ws_url = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 gamma_url = "https://gamma-api.polymarket.com"
 depth_band = 0.03
 ping_every = "5s"
+gamma_recheck_every = "10m"    # 定期复查开赛时间、市场是否关闭/停止接单
 
-[predict]                      # 实盘才需要
-base_url = "https://api.predict.fun"
+[predict]                      # 实盘才需要。路径、格式均已对照 dev.predict.fun 官方文档核对
+base_url = "https://api.predict.fun"   # 测试网：https://api-testnet.predict.fun（chain_id = 97，不需要 API key）
 api_key_env = "PREDICT_API_KEY"
 private_key_env = "PREDICT_PRIVATE_KEY"
 chain_id = 56
 maker_address = ""             # 留空 = 私钥对应的 EOA（目前只支持 EOA 签名）
-endpoints_verified = false     # 对照 dev.predict.fun 核对下面的路径和响应格式后改为 true
+endpoints_verified = false     # 在测试网或用 --dry-run 跑通后改为 true，才会真正下单
 use_jwt = true
-api_key_header = "x-api-key"
-auth_message_path = "/v1/auth/message"
-auth_path = "/v1/auth"
-orderbook_path = "/v1/markets/{market_id}/orderbook"
-create_order_path = "/v1/orders"
-cancel_orders_path = "/v1/orders/remove"
-rpc_url = "https://bsc-dataseed.bnbchain.org/"
+post_only = true               # 只做 maker：会立即成交的单不进簿（rejectedPostOnly）
+self_trade_prevention = "CANCEL_TAKER"
+nonce = 0                      # 除非在交易所合约上提高过 nonce
 book_poll_every = "2s"
-balance_poll_every = "2s"
+orders_poll_every = "2s"       # 拉自己的 OPEN 订单：成交量（amountFilled）、被交易所取消、账本外挂单
+market_poll_every = "30s"      # 市场状态（tradingStatus / status）
+balance_poll_every = "10s"     # 链上持仓核对 + USDT 余额
+jwt_refresh_every = "20h"      # JWT 有效期 24 小时
+settle_watch = "60s"           # 订单终结后继续跟踪多久（撤单前已撮合部分的链上结算）
+rpc_url = "https://bsc-dataseed.bnbchain.org/"
 
 # ───────────────────────── 比赛 ─────────────────────────
 
@@ -161,6 +178,7 @@ outcome_a = "MOUZ"
 outcome_b = "THE ONE"
 # 三地（Predict / Poly / 博彩）都是“整场 BO3 胜负”，且弃赛、改期、换人规则一致后才改为 true
 settlement_verified = false
+# draw_rule = "not_a"          # 赔率有平局（三路）时必填：not_a / split / void
 quoter = { base_size = 30, max_net_shares = 150 }
 
 [markets.polymarket]
@@ -168,13 +186,15 @@ slug = "填写 Polymarket 市场 slug"     # 或直接写 token_a = "..."
 outcome_a_name = "MOUZ"
 
 [markets.predict]
-market_id = "填写"
-token_a = "填写 MOUZ 结果的链上 token id"
+market_id = "填写"             # Predict 市场 id（整数）
+token_a = "填写 MOUZ 结果的链上 token id"      # = GET /v1/markets/{id} 里 outcomes[].onChainId
 token_b = "填写 THE ONE 结果的链上 token id"
-neg_risk = false
-yield_bearing = false
-fee_rate_bps = 0
-book_outcome = "a"             # Predict 订单簿以哪个结果计价
+# 以下可省略：实盘启动时从 GET /v1/markets/{id} 读取并核对（不一致直接拒绝启动）
+# outcome_a_name = "MOUZ"      # Predict 上的结果名字与 outcome_a 写法不同时填
+# neg_risk = false
+# yield_bearing = false
+# fee_rate_bps = 200           # 签名的费率，不得低于市场 feeRateBps（挂单方实际不收费）
+# book_outcome = "a"           # 订单簿以 indexSet = 1 的结果计价
 
 # [[markets.blackouts]]        # 已知的新闻窗口（例如 BP 公布、伤病名单）期间不挂单
 # start = "2026-12-05T16:30:00Z"

@@ -1,32 +1,39 @@
 //! The Odds API v4（传统体育，例如 NBA 整场胜负 h2h，含加时）。
 //!
-//! 请求：`GET /v4/sports/{sport}/odds?apiKey=…&regions=eu&markets=h2h&oddsFormat=decimal&dateFormat=iso`
-//! 响应（v4 公开格式；本环境无法访问官方文档逐字核对，接入前请用你的 key 实际请求一次确认）：
+//! 已对照官方文档（the-odds-api.com，2026-12-05）核对：
+//! - API key 用 `x-api-key` 请求头发送（不放进 URL，日志和错误信息里不会出现 key）；支持 gzip
+//! - 盘口级 `last_update` = 最后一次看到该公司这个盘口报价的时间；盘口暂停/关闭后不再前进，
+//!   约 15 分钟后从响应里消失。公司级 `last_update` 已废弃。所以 `as_of` 直接用盘口级 `last_update`
+//! - `GET /v4/sports` 不消耗额度，同样返回 `x-requests-remaining` 等响应头 → 额度用完后用它探测恢复
+//! - 额度每月 1 日重置
+//! - 错误码：`MISSING_KEY`、`INVALID_KEY`、`DEACTIVATED_KEY`、`EXCEEDED_FREQ_LIMIT`（429）、`OUT_OF_USAGE_CREDITS`
+//!
+//! 响应：
 //! ```json
 //! [{ "id": "...", "sport_key": "basketball_nba", "commence_time": "2026-12-06T00:30:00Z",
 //!    "home_team": "...", "away_team": "...",
-//!    "bookmakers": [{ "key": "pinnacle", "title": "Pinnacle", "last_update": "...",
+//!    "bookmakers": [{ "key": "pinnacle", "title": "Pinnacle",
 //!       "markets": [{ "key": "h2h", "last_update": "...",
 //!          "outcomes": [{ "name": "...", "price": 1.91 }] }] }] }]
 //! ```
-//! 额度：响应头 `x-requests-remaining` / `x-requests-used` / `x-requests-last`。
 //!
 //! 额度预算：免费档每月 500 次，平均每天十几次。按“每分钟拉一次”不到 9 小时就会用光，
 //! 之后整个月都没有锚。这里按剩余额度 / 本月剩余时间自动拉长间隔，离开赛越近拉得越勤。
 
-use super::normalize_name;
+use super::{RefreshSignal, normalize_name};
 use crate::config::{MarketOddsApi, OddsApiConfig};
 use crate::engine::Event;
 use crate::pricing::consensus::BookQuote;
 use crate::types::MarketId;
-use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, info, warn};
 
-#[derive(Debug, Clone, Deserialize)]
+pub const SOURCE: &str = "odds_api";
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct OddsEvent {
     pub id: String,
     #[serde(default)]
@@ -40,16 +47,14 @@ pub struct OddsEvent {
     pub bookmakers: Vec<Bookmaker>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Bookmaker {
     pub key: String,
-    #[serde(default)]
-    pub last_update: Option<DateTime<Utc>>,
     #[serde(default)]
     pub markets: Vec<OddsMarket>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct OddsMarket {
     pub key: String,
     #[serde(default)]
@@ -58,42 +63,69 @@ pub struct OddsMarket {
     pub outcomes: Vec<Outcome>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Outcome {
     pub name: String,
     pub price: f64,
 }
 
-/// 找到对应的比赛：优先 event_id；否则两队名字都匹配且开赛时间相差 ≤ 12 小时。
+#[derive(Debug, PartialEq)]
+pub enum MatchResult<'a> {
+    Found(&'a OddsEvent),
+    NotFound,
+    /// 同名两队在时间窗口内有多场（例如同日双赛）：不能猜。
+    Ambiguous(usize),
+}
+
+/// 找到对应的比赛：优先 event_id；否则两队名字都匹配且开赛时间相差 ≤ window，且必须唯一。
 pub fn find_event<'a>(
     events: &'a [OddsEvent],
     m: &MarketOddsApi,
     start: DateTime<Utc>,
-) -> Option<&'a OddsEvent> {
+    window: Duration,
+) -> MatchResult<'a> {
     if let Some(id) = &m.event_id {
-        return events.iter().find(|e| &e.id == id);
+        return events
+            .iter()
+            .find(|e| &e.id == id)
+            .map_or(MatchResult::NotFound, MatchResult::Found);
     }
     let want: Vec<String> = m.names.iter().take(2).map(|n| normalize_name(n)).collect();
-    events.iter().find(|e| {
-        let teams: Vec<String> = [&e.home_team, &e.away_team]
-            .iter()
-            .filter_map(|t| t.as_deref().map(normalize_name))
-            .collect();
-        want.iter().all(|w| teams.contains(w)) && (e.commence_time - start).num_hours().abs() <= 12
-    })
+    let hits: Vec<&OddsEvent> = events
+        .iter()
+        .filter(|e| {
+            let teams: Vec<String> = [&e.home_team, &e.away_team]
+                .iter()
+                .filter_map(|t| t.as_deref().map(normalize_name))
+                .collect();
+            want.iter().all(|w| teams.contains(w)) && (e.commence_time - start).abs() <= window
+        })
+        .collect();
+    match hits.len() {
+        0 => MatchResult::NotFound,
+        1 => MatchResult::Found(hits[0]),
+        n => MatchResult::Ambiguous(n),
+    }
 }
 
-/// 把一场比赛转成按 [A, B, (平)] 排好的各家报价。缺任何一个结果的公司直接跳过。
-/// `as_of` = 抓取时间 − 数据源刷新延迟；公司自己的 last_update 超过 6 小时的视为已停更。
-pub fn quotes_for(event: &OddsEvent, names: &[String], as_of: DateTime<Utc>) -> Vec<BookQuote> {
+/// 把一场比赛转成按 [A, B, (平)] 排好的各家报价。
+/// - 没有盘口级 `last_update` 的报价视为不可信，丢弃；
+/// - `as_of` = 盘口级 `last_update`（不早于 6 小时、不晚于现在）；
+/// - 缺任何一个结果、或结果数和我们配置的不一致（盘口类型不同）的公司跳过。
+pub fn quotes_for(event: &OddsEvent, names: &[String], now: DateTime<Utc>) -> Vec<BookQuote> {
     let want: Vec<String> = names.iter().map(|n| normalize_name(n)).collect();
     let mut out = Vec::new();
     for bm in &event.bookmakers {
         let Some(mkt) = bm.markets.iter().find(|mk| mk.key == "h2h") else {
             continue;
         };
-        let updated = mkt.last_update.or(bm.last_update);
-        if updated.is_some_and(|u| as_of - u > Duration::hours(6)) {
+        let Some(updated) = mkt.last_update else {
+            continue;
+        };
+        if now - updated > Duration::hours(6) {
+            continue;
+        }
+        if mkt.outcomes.len() != want.len() {
             continue;
         }
         let odds: Option<Vec<f64>> = want
@@ -105,12 +137,12 @@ pub fn quotes_for(event: &OddsEvent, names: &[String], as_of: DateTime<Utc>) -> 
                     .map(|o| o.price)
             })
             .collect();
-        // 多出来的结果（例如有平局但我们只配了两个名字）说明盘口类型不一致，跳过
-        if let Some(odds) = odds.filter(|_| mkt.outcomes.len() == want.len()) {
+        if let Some(odds) = odds {
             out.push(BookQuote {
                 bookmaker: bm.key.to_lowercase(),
                 odds,
-                as_of,
+                as_of: updated.min(now),
+                source: SOURCE.into(),
             });
         }
     }
@@ -142,6 +174,11 @@ impl Budget {
         }
     }
 
+    pub fn exhausted(&self, cfg: &OddsApiConfig) -> bool {
+        self.remaining
+            .is_some_and(|r| r <= cfg.reserve_credits as f64)
+    }
+
     /// 在预算约束下的最小间隔；额度耗尽返回 None。`streams` = 同时轮询的 sport 数。
     pub fn min_interval(
         &self,
@@ -164,7 +201,7 @@ impl Budget {
     }
 }
 
-/// 下个月 1 号 00:00 UTC（额度按自然月重置；若你的套餐按订阅日重置，这里会略保守）。
+/// 下个月 1 号 00:00 UTC（官方：额度每月 1 日重置）。
 pub fn month_end(now: DateTime<Utc>) -> DateTime<Utc> {
     let (y, m) = if now.month() == 12 {
         (now.year() + 1, 1)
@@ -193,18 +230,47 @@ pub fn tier_interval(
         .min()
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApiError {
+    /// 本月额度用完：等额度恢复（用免费接口探测），任务不退出
+    OutOfCredits,
+    /// key 缺失/无效/停用：重试没用，停止轮询
+    BadKey(String),
+    /// 429：稍后重试
+    RateLimited,
+    Other(String),
+}
+
+pub fn classify_error(status: u16, body: &str) -> ApiError {
+    if body.contains("OUT_OF_USAGE_CREDITS") {
+        ApiError::OutOfCredits
+    } else if let Some(code) = ["INVALID_KEY", "MISSING_KEY", "DEACTIVATED_KEY"]
+        .iter()
+        .find(|c| body.contains(**c))
+    {
+        ApiError::BadKey((*code).to_string())
+    } else if status == 429 || body.contains("EXCEEDED_FREQ_LIMIT") {
+        ApiError::RateLimited
+    } else {
+        ApiError::Other(format!(
+            "HTTP {status}: {}",
+            body.chars().take(200).collect::<String>()
+        ))
+    }
+}
+
 pub struct OddsApiMarket {
     pub id: MarketId,
     pub cfg: MarketOddsApi,
     pub start: DateTime<Utc>,
 }
 
-pub fn build_url(cfg: &OddsApiConfig, sport: &str, key: &str, event_ids: &[String]) -> String {
+/// 请求 URL（不含 key：key 走请求头）。
+pub fn build_url(cfg: &OddsApiConfig, sport: &str, event_ids: &[String]) -> String {
     let mut url = format!(
-        "{}/v4/sports/{}/odds?apiKey={}&markets=h2h&oddsFormat=decimal&dateFormat=iso",
+        "{}/v4/sports/{}/odds?markets=h2h&oddsFormat=decimal&dateFormat=iso",
         cfg.base_url.trim_end_matches('/'),
-        sport,
-        key
+        sport
     );
     if cfg.bookmakers.is_empty() {
         url.push_str(&format!("&regions={}", cfg.regions));
@@ -217,26 +283,58 @@ pub fn build_url(cfg: &OddsApiConfig, sport: &str, key: &str, event_ids: &[Strin
     url
 }
 
-async fn fetch(http: &reqwest::Client, url: &str, budget: &mut Budget) -> Result<Vec<OddsEvent>> {
-    let resp = http.get(url).send().await.context("请求 The Odds API")?;
+async fn get(
+    http: &reqwest::Client,
+    url: &str,
+    key: &str,
+    budget: &mut Budget,
+) -> Result<String, ApiError> {
+    let resp = http
+        .get(url)
+        .header("x-api-key", key)
+        .send()
+        .await
+        // without_url：错误信息里不带 URL
+        .map_err(|e| ApiError::Other(e.without_url().to_string()))?;
     budget.update_from_headers(resp.headers());
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| ApiError::Other(e.without_url().to_string()))?;
     if !status.is_success() {
-        bail!(
-            "HTTP {status}: {}",
-            text.chars().take(300).collect::<String>()
-        );
+        return Err(classify_error(status.as_u16(), &text));
     }
-    serde_json::from_str(&text).context("解析 The Odds API 响应")
+    Ok(text)
 }
 
-/// 轮询任务。`refresh_rx` 收到市场 id 时（例如 Poly 大幅漂移），在额度允许下提前刷新该 sport。
+async fn fetch_odds(
+    http: &reqwest::Client,
+    url: &str,
+    key: &str,
+    budget: &mut Budget,
+) -> Result<Vec<OddsEvent>, ApiError> {
+    let text = get(http, url, key, budget).await?;
+    serde_json::from_str(&text).map_err(|e| ApiError::Other(format!("解析响应失败: {e}")))
+}
+
+/// 用不消耗额度的 /v4/sports 刷新额度信息。
+async fn probe(
+    http: &reqwest::Client,
+    cfg: &OddsApiConfig,
+    key: &str,
+    budget: &mut Budget,
+) -> Result<(), ApiError> {
+    let url = format!("{}/v4/sports", cfg.base_url.trim_end_matches('/'));
+    get(http, &url, key, budget).await.map(|_| ())
+}
+
+/// 轮询任务。`refresh` 里出现的市场（例如 Poly 大幅漂移）会在额度允许下提前刷新。
 pub async fn run(
     cfg: OddsApiConfig,
     markets: Vec<OddsApiMarket>,
     ev_tx: UnboundedSender<Event>,
-    mut refresh_rx: UnboundedReceiver<MarketId>,
+    refresh: RefreshSignal,
 ) {
     let Ok(key) = std::env::var(&cfg.api_key_env) else {
         error!("环境变量 {} 未设置，The Odds API 不启用", cfg.api_key_env);
@@ -261,29 +359,52 @@ pub async fn run(
         .flat_map(|(s, ms)| ms.iter().map(move |m| (m.id.clone(), s.clone())))
         .collect();
     let mut last_fetch: HashMap<String, DateTime<Utc>> = HashMap::new();
-    let mut forced: HashMap<String, bool> = HashMap::new();
+    let mut forced: HashSet<String> = HashSet::new();
+    let mut misses: HashMap<MarketId, u32> = HashMap::new();
+    let mut lost: HashSet<MarketId> = HashSet::new();
     let mut budget = Budget::default();
-    let mut exhausted_logged = false;
+    let mut last_probe: Option<DateTime<Utc>> = None;
 
     loop {
         let now = Utc::now();
+        for id in refresh.take() {
+            if let Some(s) = sport_of.get(&id) {
+                forced.insert(s.clone());
+            }
+        }
         let streams = by_sport.len();
         let Some(budget_min) = budget.min_interval(&cfg, now, streams) else {
-            if !exhausted_logged {
-                error!("The Odds API 额度已用到保留线，停止轮询（锚会过期，引擎将自动撤单）");
-                exhausted_logged = true;
+            // 额度用完：低频用免费接口探测是否恢复（每月 1 日重置），期间引擎会因锚过期自动撤单
+            if last_probe.is_none_or(|t| now - t >= cfg.probe_every) {
+                last_probe = Some(now);
+                match probe(&http, &cfg, &key, &mut budget).await {
+                    Ok(()) if !budget.exhausted(&cfg) => {
+                        info!(remaining = ?budget.remaining, "The Odds API 额度已恢复")
+                    }
+                    Ok(()) => {
+                        warn!(remaining = ?budget.remaining, "The Odds API 额度仍不足，暂停轮询")
+                    }
+                    Err(ApiError::BadKey(code)) => {
+                        error!("The Odds API key 无效（{code}），停止轮询");
+                        return;
+                    }
+                    Err(e) => warn!("探测 The Odds API 额度失败：{e:?}"),
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+                _ = refresh.notified() => {}
+            }
             continue;
         };
         let mut next_wake = now + Duration::seconds(60);
-        for (sport, ms) in &by_sport {
+        for (sport, ms) in by_sport.iter_mut() {
             let desired = ms
                 .iter()
                 .filter_map(|m| tier_interval(&cfg, m.start, now))
                 .min();
             let Some(desired) = desired else { continue };
-            let force = forced.get(sport).copied().unwrap_or(false);
+            let force = forced.contains(sport);
             let interval = if force {
                 budget_min
             } else {
@@ -297,38 +418,76 @@ pub async fn run(
             forced.remove(sport);
             let ids: Vec<String> = ms.iter().filter_map(|m| m.cfg.event_id.clone()).collect();
             let ids = if ids.len() == ms.len() { ids } else { vec![] };
-            let url = build_url(&cfg, sport, &key, &ids);
+            let url = build_url(&cfg, sport, &ids);
             last_fetch.insert(sport.clone(), now);
-            match fetch(&http, &url, &mut budget).await {
+            match fetch_odds(&http, &url, &key, &mut budget).await {
                 Ok(events) => {
-                    let as_of = now - cfg.source_lag;
-                    for m in ms {
-                        let Some(ev) = find_event(&events, &m.cfg, m.start) else {
-                            warn!(market = %m.id, sport = %sport, "The Odds API 里找不到这场比赛（名字/时间/event_id 不匹配，或已开赛下架）");
-                            continue;
+                    for m in ms.iter_mut() {
+                        let lost_reason = match find_event(
+                            &events,
+                            &m.cfg,
+                            m.start,
+                            cfg.match_window,
+                        ) {
+                            MatchResult::Found(ev) => {
+                                misses.remove(&m.id);
+                                lost.remove(&m.id);
+                                if ev.commence_time != m.start {
+                                    // 让轮询档位跟着真实开赛时间走
+                                    m.start = ev.commence_time;
+                                }
+                                let _ = ev_tx.send(Event::StartTime {
+                                    market: m.id.clone(),
+                                    source: SOURCE.into(),
+                                    start: ev.commence_time,
+                                });
+                                let quotes = quotes_for(ev, &m.cfg.names, Utc::now());
+                                debug!(market = %m.id, n = quotes.len(), "The Odds API 报价");
+                                if !quotes.is_empty() {
+                                    let _ = ev_tx.send(Event::Odds {
+                                        market: m.id.clone(),
+                                        quotes,
+                                    });
+                                }
+                                None
+                            }
+                            MatchResult::Ambiguous(n) => Some(format!(
+                                "按队名和时间匹配到 {n} 场比赛（同日多场？），请在配置里填 event_id"
+                            )),
+                            MatchResult::NotFound => {
+                                let n = misses.entry(m.id.clone()).or_insert(0);
+                                *n += 1;
+                                (*n >= cfg.misses_before_lost).then(|| {
+                                    format!("连续 {n} 次在 The Odds API 里找不到这场比赛（已开赛下架、改期或名字不匹配）")
+                                })
+                            }
                         };
-                        let _ = ev_tx.send(Event::StartTime {
-                            market: m.id.clone(),
-                            source: "odds_api".into(),
-                            start: ev.commence_time,
-                        });
-                        let quotes = quotes_for(ev, &m.cfg.names, as_of);
-                        debug!(market = %m.id, n = quotes.len(), "The Odds API 报价");
-                        let _ = ev_tx.send(Event::Odds {
-                            market: m.id.clone(),
-                            quotes,
-                        });
+                        if let Some(reason) = lost_reason
+                            && lost.insert(m.id.clone())
+                        {
+                            warn!(market = %m.id, "{reason}");
+                            let _ = ev_tx.send(Event::AnchorLost {
+                                market: m.id.clone(),
+                                source: SOURCE.into(),
+                                reason,
+                            });
+                        }
                     }
                     info!(sport = %sport, remaining = ?budget.remaining, cost = ?budget.last_cost,
                         "The Odds API 已刷新，下次间隔约 {} 秒", desired.max(budget_min).num_seconds());
                 }
-                Err(e) => {
-                    warn!(sport = %sport, "The Odds API 请求失败: {e:#}");
-                    if e.to_string().contains("401") {
-                        error!("API key 无效，停止 The Odds API 轮询");
-                        return;
-                    }
+                Err(ApiError::OutOfCredits) => {
+                    error!("The Odds API 本月额度已用完，暂停轮询并定期探测恢复");
+                    budget.remaining = Some(0.0);
                 }
+                Err(ApiError::BadKey(code)) => {
+                    error!("The Odds API key 无效（{code}），停止轮询");
+                    return;
+                }
+                Err(ApiError::RateLimited) => {
+                    warn!(sport = %sport, "The Odds API 限流（429），稍后重试")
+                }
+                Err(ApiError::Other(e)) => warn!(sport = %sport, "The Odds API 请求失败：{e}"),
             }
         }
         let sleep = (next_wake - Utc::now())
@@ -337,11 +496,7 @@ pub async fn run(
             .max(std::time::Duration::from_millis(200));
         tokio::select! {
             _ = tokio::time::sleep(sleep) => {}
-            Some(id) = refresh_rx.recv() => {
-                if let Some(s) = sport_of.get(&id) {
-                    forced.insert(s.clone(), true);
-                }
-            }
+            _ = refresh.notified() => {}
         }
     }
 }
@@ -358,12 +513,17 @@ mod tests {
          {"key":"pinnacle","title":"Pinnacle","last_update":"2026-12-05T20:00:00Z",
           "markets":[{"key":"h2h","last_update":"2026-12-05T20:00:00Z",
             "outcomes":[{"name":"Boston Celtics","price":1.80},{"name":"Los Angeles Lakers","price":2.10}]}]},
-         {"key":"stalebook","title":"Stale","last_update":"2026-12-05T08:00:00Z",
+         {"key":"stalebook","title":"Stale",
           "markets":[{"key":"h2h","last_update":"2026-12-05T08:00:00Z",
             "outcomes":[{"name":"Boston Celtics","price":1.70},{"name":"Los Angeles Lakers","price":2.20}]}]},
-         {"key":"spreadonly","title":"X","last_update":"2026-12-05T20:00:00Z",
-          "markets":[{"key":"spreads","outcomes":[{"name":"Boston Celtics","price":1.9}]}]}
-       ]}
+         {"key":"nolastupdate","title":"X","last_update":"2026-12-05T20:00:00Z",
+          "markets":[{"key":"h2h",
+            "outcomes":[{"name":"Boston Celtics","price":1.70},{"name":"Los Angeles Lakers","price":2.20}]}]},
+         {"key":"spreadonly","title":"X",
+          "markets":[{"key":"spreads","last_update":"2026-12-05T20:00:00Z","outcomes":[{"name":"Boston Celtics","price":1.9}]}]}
+       ]},
+      {"id":"e2","sport_key":"basketball_nba","commence_time":"2026-12-06T05:00:00Z",
+       "home_team":"Los Angeles Lakers","away_team":"Boston Celtics","bookmakers":[]}
     ]"#;
 
     fn mcfg(event_id: Option<&str>) -> MarketOddsApi {
@@ -378,21 +538,80 @@ mod tests {
     fn parse_match_and_orient() {
         let events: Vec<OddsEvent> = serde_json::from_str(SAMPLE).unwrap();
         let start: DateTime<Utc> = "2026-12-06T00:30:00Z".parse().unwrap();
-        let ev = find_event(&events, &mcfg(None), start).unwrap();
+        let ev = match find_event(&events, &mcfg(None), start, Duration::hours(3)) {
+            MatchResult::Found(e) => e,
+            other => panic!("{other:?}"),
+        };
         assert_eq!(ev.id, "e1");
-        assert!(find_event(&events, &mcfg(Some("nope")), start).is_none());
-        assert!(find_event(&events, &mcfg(None), start + Duration::days(2)).is_none());
-        let as_of: DateTime<Utc> = "2026-12-05T20:01:00Z".parse().unwrap();
-        let q = quotes_for(ev, &mcfg(None).names, as_of);
-        // 停更 12 小时的公司被丢弃；只有 spreads 盘口的公司被跳过
+        assert_eq!(
+            find_event(&events, &mcfg(Some("nope")), start, Duration::hours(3)),
+            MatchResult::NotFound
+        );
+        let now: DateTime<Utc> = "2026-12-05T20:01:00Z".parse().unwrap();
+        let q = quotes_for(ev, &mcfg(None).names, now);
+        // 停更 12 小时的、没有盘口级 last_update 的、只有 spreads 的都被丢弃
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].bookmaker, "pinnacle");
         // 顺序按我们的 [A=Lakers, B=Celtics]，而不是数据源里的顺序
         assert_eq!(q[0].odds, vec![2.10, 1.80]);
+        // as_of = 盘口级 last_update（最后一次看到报价），不是抓取时间
+        assert_eq!(
+            q[0].as_of,
+            "2026-12-05T20:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(q[0].source, SOURCE);
     }
 
     #[test]
-    fn budget_stretches_interval() {
+    fn same_day_double_header_is_ambiguous() {
+        let events: Vec<OddsEvent> = serde_json::from_str(SAMPLE).unwrap();
+        // 两场相隔 4.5 小时，配置的开赛时间 01:00：窗口 6 小时内两场都匹配 → 不能猜
+        let start: DateTime<Utc> = "2026-12-06T01:00:00Z".parse().unwrap();
+        assert_eq!(
+            find_event(&events, &mcfg(None), start, Duration::hours(6)),
+            MatchResult::Ambiguous(2)
+        );
+        // 窗口 3 小时：只有 00:30 那一场
+        assert!(
+            matches!(find_event(&events, &mcfg(None), start, Duration::hours(3)), MatchResult::Found(e) if e.id == "e1")
+        );
+        // 指定 event_id 永远精确
+        assert!(
+            matches!(find_event(&events, &mcfg(Some("e2")), start, Duration::hours(6)), MatchResult::Found(e) if e.id == "e2")
+        );
+    }
+
+    #[test]
+    fn errors_are_classified() {
+        assert_eq!(
+            classify_error(
+                401,
+                r#"{"message":"Usage quota has been reached","error_code":"OUT_OF_USAGE_CREDITS"}"#
+            ),
+            ApiError::OutOfCredits
+        );
+        assert_eq!(
+            classify_error(401, r#"{"error_code":"INVALID_KEY"}"#),
+            ApiError::BadKey("INVALID_KEY".into())
+        );
+        assert_eq!(classify_error(429, "{}"), ApiError::RateLimited);
+        assert!(matches!(classify_error(500, "oops"), ApiError::Other(_)));
+    }
+
+    #[test]
+    fn url_never_contains_key() {
+        let cfg = OddsApiConfig::default();
+        let url = build_url(&cfg, "basketball_nba", &[]);
+        assert!(!url.contains("apiKey"));
+        assert!(
+            url.contains("regions=eu")
+                && url.contains("markets=h2h")
+                && url.contains("oddsFormat=decimal")
+        );
+    }
+
+    #[test]
+    fn budget_stretches_interval_and_detects_exhaustion() {
         let cfg = OddsApiConfig::default();
         let now: DateTime<Utc> = "2026-12-05T00:00:00Z".parse().unwrap();
         let mut b = Budget::default();
@@ -402,11 +621,18 @@ mod tests {
         b.last_cost = Some(1.0);
         let iv = b.min_interval(&cfg, now, 1).unwrap();
         assert!(iv > Duration::hours(6) && iv < Duration::hours(7), "{iv}");
-        // 两个 sport 共用额度 → 间隔翻倍
         let iv2 = b.min_interval(&cfg, now, 2).unwrap();
         assert!(iv2 > iv + Duration::hours(6));
         b.remaining = Some(15.0);
         assert_eq!(b.min_interval(&cfg, now, 1), None);
+        assert!(b.exhausted(&cfg));
+        // 跨月后探测拿到新额度 → 恢复
+        b.remaining = Some(500.0);
+        assert!(!b.exhausted(&cfg));
+        assert!(
+            b.min_interval(&cfg, "2027-01-01T00:05:00Z".parse().unwrap(), 1)
+                .is_some()
+        );
         assert_eq!(
             month_end(now),
             "2027-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
@@ -439,11 +665,5 @@ mod tests {
         );
         assert_eq!(tier_interval(&cfg, now + Duration::hours(50), now), None);
         assert_eq!(tier_interval(&cfg, now - Duration::minutes(1), now), None);
-        let url = build_url(&cfg, "basketball_nba", "KEY", &[]);
-        assert!(
-            url.contains("regions=eu")
-                && url.contains("markets=h2h")
-                && url.contains("oddsFormat=decimal")
-        );
     }
 }

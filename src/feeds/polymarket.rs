@@ -8,8 +8,9 @@
 //!   `tick_size_change`、`last_trade_price`、`best_bid_ask` 等；价格/数量为字符串，时间戳为毫秒字符串
 //! - Gamma：`GET /markets/slug/{slug}`，`outcomes`、`clobTokenIds` 是 JSON 编码的字符串，`gameStartTime` 是字符串
 //!
-//! `price_change` 里的 `size` 按“该价位新的总量（0 = 删除）”处理；若带了 `best_bid`/`best_ask`
-//! 且与本地簿不一致，说明增量丢失，断开重连拿新快照。
+//! `price_change` 里的 `size` 按“该价位新的总量（0 = 删除）”处理。同一条消息里的所有变动先全部应用，
+//! 再用每个 asset 最后一条变动附带的 `best_bid`/`best_ask` 校验本地簿：不一致（包括服务端说某一侧
+//! 已空而本地还有档位）说明增量丢失，断开重连拿新快照。
 
 use super::normalize_name;
 use crate::config::PolymarketConfig;
@@ -52,6 +53,16 @@ fn levels(v: Option<&Value>) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// 服务端给的某一侧最优价是否与本地一致。服务端值 ≤0 或 ≥1（或缺失但明确给了另一侧）视为“该侧已空”。
+fn side_consistent(server: Option<f64>, local: Option<f64>) -> bool {
+    match (server, local) {
+        (None, _) => true, // 没给就不校验
+        (Some(s), Some(l)) if s > 0.0 && s < 1.0 => (s - l).abs() < 1e-9,
+        (Some(s), None) => !(s > 0.0 && s < 1.0),
+        (Some(_), Some(_)) => false, // 服务端说该侧为空，本地还有档位
+    }
+}
+
 /// 把一条 WS 文本应用到本地订单簿，返回被更新的 asset id。
 /// 返回 Err 表示需要重新同步（增量与服务端最优价不一致）。
 pub fn apply_message(
@@ -84,6 +95,8 @@ pub fn apply_message(
                 let Some(Value::Array(changes)) = m.get("price_changes") else {
                     continue;
                 };
+                // 每个 asset 最后一条变动附带的服务端最优价
+                let mut server_best: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
                 for c in changes {
                     let Some(asset) = c.get("asset_id").and_then(Value::as_str) else {
                         continue;
@@ -96,29 +109,32 @@ pub fn apply_message(
                         Some("SELL") => QuoteSide::Ask,
                         _ => continue,
                     };
-                    let (Some(price), Some(size)) =
+                    if let (Some(price), Some(size)) =
                         (c.get("price").and_then(num), c.get("size").and_then(num))
-                    else {
-                        continue;
-                    };
-                    book.set(side, price, size);
-                    book.updated_at = Some(ts);
-                    // 校验：服务端附带的最优价应与本地簿一致（只在两边都有有效价格时比较，
-                    // 服务端用什么值表示“空”未核对，避免误判导致反复重连）
-                    let check = |server: Option<f64>, local: Option<f64>| match (server, local) {
-                        (Some(s), Some(l)) if s > 0.0 && s < 1.0 => (s - l).abs() < 1e-9,
-                        _ => true,
-                    };
+                    {
+                        book.set(side, price, size);
+                        book.updated_at = Some(ts);
+                        touched.insert(asset.to_string());
+                    }
+                    // 每条都覆盖：只有某个 asset 的“最后一条”变动附带的最优价才对应最终状态
                     let sb = c.get("best_bid").and_then(num);
                     let sa = c.get("best_ask").and_then(num);
+                    server_best.insert(asset.to_string(), (sb, sa));
+                }
+                for (asset, (sb, sa)) in server_best {
+                    if sb.is_none() && sa.is_none() {
+                        continue; // 最后一条没带最优价：无法校验最终状态
+                    }
+                    let Some(book) = books.get(&asset) else {
+                        continue;
+                    };
                     let lb = book.best_bid().map(|l| l.price);
                     let la = book.best_ask().map(|l| l.price);
-                    if !check(sb, lb) || !check(sa, la) {
+                    if !side_consistent(sb, lb) || !side_consistent(sa, la) {
                         bail!(
                             "{asset} 本地簿与服务端最优价不一致（本地 {lb:?}/{la:?}，服务端 {sb:?}/{sa:?}），重新同步"
                         );
                     }
-                    touched.insert(asset.to_string());
                 }
             }
             _ => {}
@@ -150,23 +166,23 @@ pub struct GammaMarket {
     pub token_ids: Vec<String>,
     pub game_start: Option<DateTime<Utc>>,
     pub accepting_orders: Option<bool>,
+    pub closed: Option<bool>,
+    pub active: Option<bool>,
 }
 
 fn json_string_list(v: Option<&Value>) -> Vec<String> {
+    let to_s = |x: &Value| match x {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
     match v {
         Some(Value::String(s)) => serde_json::from_str::<Vec<Value>>(s)
             .unwrap_or_default()
             .iter()
-            .filter_map(|x| match x {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
+            .filter_map(to_s)
             .collect(),
-        Some(Value::Array(a)) => a
-            .iter()
-            .filter_map(|x| x.as_str().map(String::from))
-            .collect(),
+        Some(Value::Array(a)) => a.iter().filter_map(to_s).collect(),
         _ => vec![],
     }
 }
@@ -195,14 +211,20 @@ pub fn parse_start_time(s: &str) -> Option<DateTime<Utc>> {
 }
 
 pub fn parse_gamma_market(v: &Value) -> GammaMarket {
+    let mut token_ids = json_string_list(v.get("clobTokenIds"));
+    if token_ids.is_empty() {
+        token_ids = json_string_list(v.get("positionIds"));
+    }
     GammaMarket {
         outcomes: json_string_list(v.get("outcomes")),
-        token_ids: json_string_list(v.get("clobTokenIds")),
+        token_ids,
         game_start: v
             .get("gameStartTime")
             .and_then(Value::as_str)
             .and_then(parse_start_time),
         accepting_orders: v.get("acceptingOrders").and_then(Value::as_bool),
+        closed: v.get("closed").and_then(Value::as_bool),
+        active: v.get("active").and_then(Value::as_bool),
     }
 }
 
@@ -215,6 +237,20 @@ impl GammaMarket {
             .iter()
             .position(|o| normalize_name(o) == want)?;
         self.token_ids.get(idx).cloned()
+    }
+
+    /// 能否当参考价用：已关闭、未激活、不再接单的市场价格没有意义。
+    pub fn usable(&self) -> Result<(), String> {
+        if self.closed == Some(true) {
+            return Err("Polymarket 市场已关闭（closed）".into());
+        }
+        if self.active == Some(false) {
+            return Err("Polymarket 市场未激活（active = false）".into());
+        }
+        if self.accepting_orders == Some(false) {
+            return Err("Polymarket 市场不再接单（acceptingOrders = false）".into());
+        }
+        Ok(())
     }
 }
 
@@ -281,14 +317,17 @@ async fn session(
     let (mut ws, _) = tokio_tungstenite::connect_async(cfg.ws_url.as_str())
         .await
         .context("连接 Polymarket WS")?;
-    let assets: Vec<String> = subs.iter().map(|s| s.token_a.clone()).collect();
+    let mut market_of: HashMap<String, Vec<MarketId>> = HashMap::new();
+    for s in subs {
+        market_of
+            .entry(s.token_a.clone())
+            .or_default()
+            .push(s.market.clone());
+    }
+    let assets: Vec<String> = market_of.keys().cloned().collect();
     ws.send(Message::Text(subscribe_message(&assets).into()))
         .await?;
     info!(n = assets.len(), "Polymarket WS 已订阅");
-    let market_of: HashMap<String, MarketId> = subs
-        .iter()
-        .map(|s| (s.token_a.clone(), s.market.clone()))
-        .collect();
     let mut books: HashMap<String, L2Book> =
         assets.iter().map(|a| (a.clone(), L2Book::new())).collect();
     let mut ping = tokio::time::interval(
@@ -296,6 +335,7 @@ async fn session(
             .to_std()
             .unwrap_or(std::time::Duration::from_secs(5)),
     );
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_msg = std::time::Instant::now();
     loop {
         tokio::select! {
@@ -311,19 +351,30 @@ async fn session(
                     Message::Text(t) => {
                         last_msg = std::time::Instant::now();
                         let text = t.as_str();
-                        if text == "PONG" || text.is_empty() {
+                        if text == "PONG" {
+                            // 连接健康：盘口静止不代表数据过期
+                            for ms in market_of.values() {
+                                for m in ms {
+                                    let _ = ev_tx.send(Event::ReferenceAlive { market: m.clone() });
+                                }
+                            }
+                            continue;
+                        }
+                        if text.is_empty() {
                             continue;
                         }
                         let touched = apply_message(text, &mut books, Utc::now())?;
                         for asset in touched {
-                            let (Some(book), Some(market)) = (books.get(&asset), market_of.get(&asset)) else { continue };
-                            let ev = Event::Reference {
-                                market: market.clone(),
-                                signal: book.signal(cfg.depth_band),
-                                top: book.top(),
-                            };
-                            if ev_tx.send(ev).is_err() {
-                                return Ok(());
+                            let (Some(book), Some(markets)) = (books.get(&asset), market_of.get(&asset)) else { continue };
+                            for market in markets {
+                                let ev = Event::Reference {
+                                    market: market.clone(),
+                                    signal: book.signal(cfg.depth_band),
+                                    top: book.top(),
+                                };
+                                if ev_tx.send(ev).is_err() {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -336,12 +387,19 @@ async fn session(
     }
 }
 
-/// 启动前用 Gamma 补全 token 和开赛时间。
+/// 启动前用 Gamma 补全 token、开赛时间和可用性。
+#[derive(Debug, Clone)]
+pub struct Resolved {
+    pub token: String,
+    pub game_start: Option<DateTime<Utc>>,
+    pub usable: Result<(), String>,
+}
+
 pub async fn resolve_token(
     cfg: &PolymarketConfig,
     slug: &str,
     outcome_a: &str,
-) -> Result<(String, Option<DateTime<Utc>>)> {
+) -> Result<Resolved> {
     let g = fetch_gamma_market(cfg, slug).await?;
     let token = g.token_for(outcome_a).ok_or_else(|| {
         anyhow!(
@@ -349,13 +407,60 @@ pub async fn resolve_token(
             g.outcomes
         )
     })?;
-    if g.accepting_orders == Some(false) {
-        warn!(
-            slug,
-            "Polymarket 该市场当前不接受订单（acceptingOrders=false）"
-        );
+    Ok(Resolved {
+        token,
+        game_start: g.game_start,
+        usable: g.usable(),
+    })
+}
+
+/// 定期复查 Gamma：开赛时间改了、市场关闭/停止接单时通知引擎。
+pub async fn gamma_watch(
+    cfg: PolymarketConfig,
+    slugs: Vec<(MarketId, String)>,
+    ev_tx: UnboundedSender<Event>,
+) {
+    if slugs.is_empty() {
+        return;
     }
-    Ok((token, g.game_start))
+    let every = cfg
+        .gamma_recheck_every
+        .to_std()
+        .unwrap_or(std::time::Duration::from_secs(600));
+    let mut tick = tokio::time::interval(every.max(std::time::Duration::from_secs(10)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await; // 第一次在启动时已经查过
+    loop {
+        tick.tick().await;
+        for (market, slug) in &slugs {
+            match fetch_gamma_market(&cfg, slug).await {
+                Ok(g) => {
+                    if let Some(start) = g.game_start {
+                        let _ = ev_tx.send(Event::StartTime {
+                            market: market.clone(),
+                            source: "polymarket".into(),
+                            start,
+                        });
+                    }
+                    let (usable, reason) = match g.usable() {
+                        Ok(()) => (true, "Gamma 显示正常".to_string()),
+                        Err(r) => (false, r),
+                    };
+                    if ev_tx
+                        .send(Event::ReferenceStatus {
+                            market: market.clone(),
+                            usable,
+                            reason,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                Err(e) => debug!(market = %market, "复查 Gamma 失败：{e:#}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -369,17 +474,18 @@ mod tests {
         HashMap::from([(ASSET.to_string(), L2Book::new())])
     }
 
-    #[test]
-    fn book_then_price_change() {
-        let mut b = books();
-        let now = Utc::now();
-        // 与官方 SDK 测试用例同格式
+    fn snapshot(b: &mut HashMap<String, L2Book>) {
         let snap = format!(
             r#"{{"event_type":"book","asset_id":"{ASSET}","market":"0x01","timestamp":"1234567890",
                "bids":[{{"price":"0.5","size":"100"}}],"asks":[{{"price":"0.52","size":"50"}}]}}"#
         );
-        let t = apply_message(&snap, &mut b, now).unwrap();
-        assert!(t.contains(ASSET));
+        apply_message(&snap, b, Utc::now()).unwrap();
+    }
+
+    #[test]
+    fn book_then_price_change() {
+        let mut b = books();
+        snapshot(&mut b);
         let book = &b[ASSET];
         assert_eq!(book.best_bid().unwrap().price, 0.5);
         assert_eq!(book.updated_at.unwrap().timestamp_millis(), 1_234_567_890);
@@ -390,27 +496,43 @@ mod tests {
                                  {{"asset_id":"{ASSET}","price":"0.52","size":"0","side":"SELL"}}]}},
                {{"event_type":"last_trade_price","asset_id":"{ASSET}","market":"0x01","price":"0.6","timestamp":"1234567892"}}]"#
         );
-        apply_message(&delta, &mut b, now).unwrap();
+        apply_message(&delta, &mut b, Utc::now()).unwrap();
         let book = &b[ASSET];
         assert_eq!(book.best_bid().unwrap().price, 0.51);
         assert!(book.best_ask().is_none(), "size 0 删除该价位");
     }
 
     #[test]
-    fn mismatch_triggers_resync() {
+    fn batch_validated_after_all_changes() {
         let mut b = books();
-        let now = Utc::now();
-        let snap = format!(
-            r#"{{"event_type":"book","asset_id":"{ASSET}","timestamp":"1","bids":[{{"price":"0.5","size":"100"}}],"asks":[{{"price":"0.52","size":"50"}}]}}"#
+        snapshot(&mut b);
+        // 同一条消息里同一 asset 两条变动；最后一条附带的是整批之后的最优价
+        let delta = format!(
+            r#"{{"event_type":"price_change","timestamp":"2","price_changes":[
+                {{"asset_id":"{ASSET}","price":"0.505","size":"5","side":"BUY","best_bid":"0.51","best_ask":"0.52"}},
+                {{"asset_id":"{ASSET}","price":"0.51","size":"5","side":"BUY","best_bid":"0.51","best_ask":"0.52"}}]}}"#
         );
-        apply_message(&snap, &mut b, now).unwrap();
+        assert!(apply_message(&delta, &mut b, Utc::now()).is_ok());
+    }
+
+    #[test]
+    fn mismatch_and_empty_side_trigger_resync() {
+        let mut b = books();
+        snapshot(&mut b);
         let bad = format!(
             r#"{{"event_type":"price_change","timestamp":"2","price_changes":[{{"asset_id":"{ASSET}","price":"0.49","size":"5","side":"BUY","best_bid":"0.51","best_ask":"0.52"}}]}}"#
         );
-        assert!(apply_message(&bad, &mut b, now).is_err());
+        assert!(apply_message(&bad, &mut b, Utc::now()).is_err());
+        // 服务端说买盘已空（0），本地还有 0.5 → 不一致
+        let mut b = books();
+        snapshot(&mut b);
+        let empty = format!(
+            r#"{{"event_type":"price_change","timestamp":"2","price_changes":[{{"asset_id":"{ASSET}","price":"0.53","size":"5","side":"SELL","best_bid":"0","best_ask":"0.52"}}]}}"#
+        );
+        assert!(apply_message(&empty, &mut b, Utc::now()).is_err());
         // 不认识的 asset 忽略
         let other = r#"{"event_type":"book","asset_id":"999","timestamp":"1","bids":[],"asks":[]}"#;
-        assert!(apply_message(other, &mut b, now).unwrap().is_empty());
+        assert!(apply_message(other, &mut b, Utc::now()).unwrap().is_empty());
     }
 
     #[test]
@@ -422,10 +544,10 @@ mod tests {
     }
 
     #[test]
-    fn gamma_parsing() {
+    fn gamma_parsing_and_usability() {
         let v: Value = serde_json::from_str(
             r#"{"outcomes":"[\"MOUZ\", \"THE ONE\"]","clobTokenIds":"[\"111\", \"222\"]",
-                "gameStartTime":"2026-12-05 17:00:00+00","acceptingOrders":true}"#,
+                "gameStartTime":"2026-12-05 17:00:00+00","acceptingOrders":true,"closed":false,"active":true}"#,
         )
         .unwrap();
         let g = parse_gamma_market(&v);
@@ -433,6 +555,18 @@ mod tests {
         assert_eq!(g.token_for("The One"), Some("222".into()));
         assert_eq!(g.token_for("NAVI"), None);
         assert_eq!(g.game_start, Some("2026-12-05T17:00:00Z".parse().unwrap()));
+        assert!(g.usable().is_ok());
+        let closed: Value = serde_json::from_str(
+            r#"{"outcomes":"[\"A\",\"B\"]","positionIds":"[\"1\",\"2\"]","acceptingOrders":false}"#,
+        )
+        .unwrap();
+        let g = parse_gamma_market(&closed);
+        assert_eq!(
+            g.token_for("B"),
+            Some("2".into()),
+            "没有 clobTokenIds 时用 positionIds"
+        );
+        assert!(g.usable().is_err());
         assert_eq!(
             parse_start_time("2026-12-05T17:00:00Z"),
             Some("2026-12-05T17:00:00Z".parse().unwrap())

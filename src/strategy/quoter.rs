@@ -1,33 +1,37 @@
 //! 报价决策：输入（锚、Poly、自家盘口、持仓、阶段……）→ 全撤 / 报价方案。
 //!
 //! 决策顺序（任何一步不满足就全撤，撤单永远优先于挂单）：
-//! 1. 熔断（粘滞，需人工确认后重启）→ 阶段（未开盘 / 已截止）→ 新闻窗口
+//! 1. 熔断（粘滞，需人工确认后重启）→ 一次性告警（先启动冷却，任何提前返回都不会吞掉它）
+//!    → 阶段（未开盘 / 已截止）→ 新闻窗口
 //! 2. 外部赔率锚是否存在、是否过期（过期上限随阶段收紧）
 //! 3. Poly 校验：
 //!    - 锚与 Poly 偏差 ≥ `basis_halt` → 熔断（疑似映射/结算规则错配，或 A/B 方向搞反）
-//!    - 新锚到来时，偏差相对历史均值突变 ≥ `basis_jump` → 冷却
+//!    - 新锚到来时，偏差相对历史均值突变 ≥ `basis_jump` → 冷却（Poly 暂不可用时延后到可用再检查）
 //!    - Poly 自锚定时刻以来漂移 ≥ `drift_cancel` → 全撤，等赔率刷新
 //!    - 漂移较小时：公允价 += β × 漂移（锚低频、Poly 实时，补上锚的延迟）
-//! 4. 冷却 / 毒性告警（短时连续成交、markout 为负）
-//! 5. 半价差 = 基础 + 离散度 + 漂移 + 偏差 + 过期 + 无锚 + 无 Poly + 毒性，再乘阶段系数；
-//!    超过 `max_half_spread` 说明不确定性太大，不挂
+//! 4. 自家盘口（Predict）校验：中间价与公允价偏差 ≥ `basis_halt` → 撤单；
+//!    若与 1 − 公允价 接近 → 熔断（token / 订单簿方向疑似配反）
+//! 5. 半价差 = 基础 + 离散度 + 漂移 + 偏差 + 过期 + 无锚 + 无 Poly + 毒性，再乘阶段系数
 //! 6. 库存偏斜：中心价 = 公允 − max_skew × (净仓 / 上限)
 //! 7. 优势保护：加仓方向离公允至少 `min_edge`；减仓方向至少 `reduce_min_edge`
-//! 8. 取整（买向下、卖向上）→ 防吃单（不碰别人的对手价）→ 只比别人好一个 tick
-//! 9. 数量：阶段系数、净仓余量、风控上限；只减仓阶段只挂减仓方向
+//! 8. 取整（买向下、卖向上）→ 防吃单（用**完整**盘口，不扣自己的单）→ 只比别人好一个 tick
+//!    （用扣掉自己单后的盘口）
+//! 9. 数量：阶段系数、净仓余量、风控上限（按实际挂单价）、最小下单额；只减仓阶段只挂减仓方向。
+//!    方案里带每侧的硬上限，对账时旧单剩余量超过它也必须撤
 
 use super::schedule::Phase;
 use crate::pricing::book::RefSignal;
 use crate::pricing::consensus::FairValue;
+use crate::risk::RiskView;
 use crate::types::{Top, ceil_tick, floor_tick};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct QuoterConfig {
     // —— 价格网格与范围 ——
-    /// 挂单场所的最小价格变动。
+    /// 挂单场所的最小价格变动（Predict 市场的 decimalPrecision：2 → 0.01，3 → 0.001）。
     pub tick: f64,
     /// 不在极端尾部挂单。
     pub min_price: f64,
@@ -38,7 +42,7 @@ pub struct QuoterConfig {
     pub min_half_spread: f64,
     /// 需要的半价差超过这个值就不挂（不确定性太大）。
     pub max_half_spread: f64,
-    /// 加仓方向距离公允价的最小优势（应覆盖手续费 + 模型误差）。
+    /// 加仓方向距离公允价的最小优势（应覆盖模型误差；Predict 挂单方不收手续费）。
     pub min_edge: f64,
     /// 减仓方向的最小优势（可为 0：平价平仓也可以接受）。
     pub reduce_min_edge: f64,
@@ -71,6 +75,10 @@ pub struct QuoterConfig {
     pub require_poly: bool,
     pub cooldown_secs: i64,
 
+    // —— 自家盘口校验 ——
+    /// 自家盘口（别人的单）买卖价差不超过这个值时，才用它的中间价做方向/偏差校验。
+    pub venue_check_max_spread: f64,
+
     // —— 锚的新鲜度上限（秒，按阶段）——
     pub max_anchor_age_normal_secs: f64,
     pub max_anchor_age_caution_secs: f64,
@@ -84,6 +92,8 @@ pub struct QuoterConfig {
     pub min_size: f64,
     pub size_step: f64,
     pub caution_size_mult: f64,
+    /// 单笔买单最少花多少 USDT（Predict：买单价值至少 1 USDT，否则 `create_order_min_order_value_not_met`）。
+    pub min_notional: f64,
 
     /// 别人的最优价比我们的极限价差很多时，只比别人好一个 tick，不白送优势。
     pub improve_one_tick_only: bool,
@@ -120,6 +130,7 @@ impl Default for QuoterConfig {
             basis_ewma_alpha: 0.3,
             require_poly: false,
             cooldown_secs: 60,
+            venue_check_max_spread: 0.10,
             max_anchor_age_normal_secs: 1800.0,
             max_anchor_age_caution_secs: 300.0,
             max_anchor_age_reduce_secs: 300.0,
@@ -129,6 +140,7 @@ impl Default for QuoterConfig {
             min_size: 5.0,
             size_step: 1.0,
             caution_size_mult: 0.5,
+            min_notional: 1.0,
             improve_one_tick_only: true,
         }
     }
@@ -141,19 +153,17 @@ pub struct QuoteInputs {
     pub phase: Phase,
     pub blackout: Option<String>,
     pub fair: Option<FairValue>,
-    /// 锚的序号：每来一个新锚 +1（用于只在新锚到来时更新 basis 均值）。
+    /// 锚的序号：赔率真正变化（或按期重新定基）时 +1。
     pub anchor_seq: u64,
-    /// 当前 Poly 信号（引擎已剔除过期的）。
+    /// 当前 Poly 信号（引擎已剔除过期/不可用的）。
     pub poly_now: Option<RefSignal>,
-    /// 锚 as-of 时刻的 Poly 微观价格。
+    /// 锚定时刻的 Poly 微观价格（漂移基准）。
     pub poly_at_anchor: Option<f64>,
-    /// 我们挂单场所上“别人”的最优价（已扣掉自己的挂单，A 计价）。
+    /// 自家盘口完整视图（含自己的挂单）：用于防吃单。宁可多看到流动性，也不能漏看。
+    pub venue_raw: Top,
+    /// 自家盘口里“别人”的最优价（扣掉自己的挂单和刚撤掉的影子单）：用于只让一个 tick、方向校验。
     pub venue_top: Top,
-    /// A 的净持仓（股），正数 = 多 A。
-    pub net_shares: f64,
-    /// 风控给出的各方向最大可成交量（股）。
-    pub bid_size_cap: f64,
-    pub ask_size_cap: f64,
+    pub risk: RiskView,
     /// 毒性带来的半价差加宽。
     pub toxicity_penalty: f64,
     /// 一次性告警（扫单、markout 跌破阈值）→ 触发冷却。
@@ -178,6 +188,9 @@ pub struct QuotePlan {
     /// 已挂买单价格 ≤ 此值才保留；已挂卖单 ≥ ask_keep_min 才保留。
     pub bid_keep_max: f64,
     pub ask_keep_min: f64,
+    /// 每侧硬上限（风控、净仓余量、只减仓）：已挂单剩余量超过它也必须撤。
+    pub bid_max_size: f64,
+    pub ask_max_size: f64,
     pub notes: Vec<String>,
 }
 
@@ -194,7 +207,7 @@ pub enum Decision {
 }
 
 impl Decision {
-    fn cancel(reason: impl Into<String>) -> Self {
+    pub fn cancel(reason: impl Into<String>) -> Self {
         Decision::CancelAll {
             reason: reason.into(),
             halt: false,
@@ -210,7 +223,7 @@ impl Decision {
         }
     }
 
-    fn halt(reason: impl Into<String>) -> Self {
+    pub fn halt(reason: impl Into<String>) -> Self {
         Decision::CancelAll {
             reason: reason.into(),
             halt: true,
@@ -240,7 +253,8 @@ impl Decision {
 pub struct Quoter {
     pub cfg: QuoterConfig,
     basis_ewma: Option<f64>,
-    last_anchor_seq: u64,
+    /// 已完成 basis 检查的锚序号（Poly 不可用时不推进，等可用时补做检查）。
+    checked_anchor_seq: u64,
     cooldown_until: Option<DateTime<Utc>>,
     cooldown_reason: String,
     halted: Option<String>,
@@ -255,7 +269,7 @@ impl Quoter {
         Self {
             cfg,
             basis_ewma: None,
-            last_anchor_seq: 0,
+            checked_anchor_seq: 0,
             cooldown_until: None,
             cooldown_reason: String::new(),
             halted: None,
@@ -277,13 +291,21 @@ impl Quoter {
     }
 
     fn start_cooldown(&mut self, now: DateTime<Utc>, reason: String) {
-        self.cooldown_until = Some(now + Duration::seconds(self.cfg.cooldown_secs));
-        self.cooldown_reason = reason;
+        let until = now + Duration::seconds(self.cfg.cooldown_secs);
+        // 已在更长的冷却里：不缩短
+        if self.cooldown_until.is_none_or(|u| u < until) {
+            self.cooldown_until = Some(until);
+            self.cooldown_reason = reason;
+        }
     }
 
     pub fn decide(&mut self, x: &QuoteInputs) -> Decision {
         if let Some(r) = &self.halted {
             return Decision::halt(r.clone());
+        }
+        // 一次性告警最先处理：后面任何提前返回（漂移撤单、无锚……）都不能把它吞掉
+        if let Some(alarm) = &x.alarm {
+            self.start_cooldown(x.now, alarm.clone());
         }
         match x.phase {
             Phase::NotOpen => return Decision::cancel("离开赛还太远，未到挂单时间"),
@@ -309,9 +331,6 @@ impl Quoter {
                 "赔率锚 {age:.0}s 未更新（本阶段上限 {max_age:.0}s）"
             ));
         }
-
-        let new_anchor = x.anchor_seq != self.last_anchor_seq;
-        self.last_anchor_seq = x.anchor_seq;
 
         let mut fair = fv.p;
         let mut extra = 0.0;
@@ -345,7 +364,8 @@ impl Quoter {
                     self.halted = Some(reason.clone());
                     return Decision::halt(reason);
                 }
-                if new_anchor {
+                // 只有在 Poly 可用、真正做了检查之后才把这个锚标记为“已检查”
+                if x.anchor_seq != self.checked_anchor_seq {
                     if let Some(b) = self.basis_ewma
                         && (basis - b).abs() >= c.basis_jump
                     {
@@ -362,6 +382,7 @@ impl Quoter {
                         None => basis,
                         Some(b) => b + c.basis_ewma_alpha * (basis - b),
                     });
+                    self.checked_anchor_seq = x.anchor_seq;
                 }
                 let drift = sig.micro - p0;
                 if drift.abs() >= c.drift_cancel {
@@ -386,9 +407,34 @@ impl Quoter {
             }
         }
 
-        if let Some(alarm) = &x.alarm {
-            self.start_cooldown(x.now, alarm.clone());
+        // 自家盘口方向/偏差校验（只用别人的单，且盘口不能太宽）
+        if let (Some(b), Some(a)) = (x.venue_top.bid, x.venue_top.ask)
+            && a.price > b.price
+            && a.price - b.price <= c.venue_check_max_spread
+        {
+            let mid = 0.5 * (a.price + b.price);
+            let dev = fv.p - mid;
+            if dev.abs() >= c.basis_halt {
+                let flipped = ((1.0 - fv.p) - mid).abs();
+                if flipped < c.basis_jump {
+                    let reason = format!(
+                        "Predict 盘口中间价 {mid:.3} 与公允价 {:.3} 相差 {:+.1}¢，而与 1−公允价 只差 {:.1}¢：\
+                         token_a/token_b 或 book_outcome 疑似配反，熔断",
+                        fv.p,
+                        dev * 100.0,
+                        flipped * 100.0
+                    );
+                    self.halted = Some(reason.clone());
+                    return Decision::halt(reason);
+                }
+                return Decision::cancel(format!(
+                    "Predict 盘口中间价 {mid:.3} 与公允价 {:.3} 相差 {:+.1}¢，暂不挂单",
+                    fv.p,
+                    dev * 100.0
+                ));
+            }
         }
+
         if let Some(until) = self.cooldown_until {
             if x.now < until {
                 return Decision::cancel(format!("冷却中（{}）", self.cooldown_reason));
@@ -419,12 +465,13 @@ impl Quoter {
         }
 
         // —— 库存偏斜 ——
-        let inv = (x.net_shares / c.max_net_shares.max(1e-9)).clamp(-1.0, 1.0);
+        let net = x.risk.net;
+        let inv = (net / c.max_net_shares.max(1e-9)).clamp(-1.0, 1.0);
         let reservation = fair - c.max_skew * inv;
 
         // —— 优势保护 ——
-        let bid_increases = x.net_shares >= 0.0;
-        let ask_increases = x.net_shares <= 0.0;
+        let bid_increases = net >= 0.0;
+        let ask_increases = net <= 0.0;
         let bid_edge = if bid_increases {
             c.min_edge
         } else {
@@ -441,11 +488,11 @@ impl Quoter {
         // —— 盘口感知 ——
         let mut bid = bid_limit;
         let mut ask = ask_limit;
-        if let Some(oa) = x.venue_top.ask {
-            // 防吃单：买价必须低于别人的最低卖价
+        // 防吃单：用完整盘口（含自己的单）。扣掉自己的单可能把同价位的别人的单也扣掉，从而误以为可以穿价
+        if let Some(oa) = x.venue_raw.ask {
             bid = bid.min(floor_tick(oa.price - c.tick, c.tick));
         }
-        if let Some(ob) = x.venue_top.bid {
+        if let Some(ob) = x.venue_raw.bid {
             ask = ask.max(ceil_tick(ob.price + c.tick, c.tick));
         }
         if c.improve_one_tick_only {
@@ -469,43 +516,61 @@ impl Quoter {
         let ask_ok = ask >= c.min_price - eps && ask <= c.max_price + eps && ask > bid + eps;
 
         // —— 数量 ——
+        let step = c.size_step.max(0.01);
+        let floor_step = |s: f64| ((s / step) + 1e-9).floor() * step;
+        let ceil_step = |s: f64| ((s / step) - 1e-9).ceil() * step;
         let mult = if x.phase == Phase::Caution {
             c.caution_size_mult
         } else {
             1.0
         };
         let base = c.base_size * mult;
-        let mut bid_size = base
-            .min((c.max_net_shares - x.net_shares).max(0.0))
-            .min(x.bid_size_cap.max(0.0));
-        let mut ask_size = base
-            .min((c.max_net_shares + x.net_shares).max(0.0))
-            .min(x.ask_size_cap.max(0.0));
+        // 硬上限：净仓余量 + 风控（按实际挂单价）+ 只减仓
+        let mut bid_max = (c.max_net_shares - net)
+            .max(0.0)
+            .min(x.risk.cap(crate::types::QuoteSide::Bid, bid));
+        let mut ask_max = (c.max_net_shares + net)
+            .max(0.0)
+            .min(x.risk.cap(crate::types::QuoteSide::Ask, ask));
         if x.phase == Phase::ReduceOnly {
-            if x.net_shares > 0.0 {
-                bid_size = 0.0;
-                ask_size = ask_size.min(x.net_shares);
-            } else if x.net_shares < 0.0 {
-                ask_size = 0.0;
-                bid_size = bid_size.min(-x.net_shares);
+            if net > 0.0 {
+                bid_max = 0.0;
+                ask_max = ask_max.min(net);
+            } else if net < 0.0 {
+                ask_max = 0.0;
+                bid_max = bid_max.min(-net);
             } else {
                 return Decision::cancel("只减仓阶段，且没有持仓");
             }
         }
-        let step = c.size_step.max(0.01);
-        let round = |s: f64| ((s / step) + 1e-9).floor() * step;
-        let (bid_size, ask_size) = (round(bid_size), round(ask_size));
-
-        let bid_level = (bid_ok && bid_size >= c.min_size).then_some(QuoteLevel {
-            price: bid,
-            size: bid_size,
-        });
-        let ask_level = (ask_ok && ask_size >= c.min_size).then_some(QuoteLevel {
-            price: ask,
-            size: ask_size,
-        });
+        let mut size_for =
+            |side_ok: bool, cost: f64, max: f64, label: &str| -> Option<QuoteLevel> {
+                if !side_ok {
+                    return None;
+                }
+                let mut size = floor_step(base.min(max));
+                // 最小下单额：不够就在硬上限内补足，补不足就不挂
+                let need = ceil_step(c.min_notional / cost.max(1e-6));
+                if size < need {
+                    if need <= max + 1e-9 {
+                        size = need;
+                    } else {
+                        notes.push(format!(
+                            "{label} 达不到最小下单额 {:.2} USDT，不挂",
+                            c.min_notional
+                        ));
+                        return None;
+                    }
+                }
+                (size >= c.min_size - 1e-9 && size <= max + 1e-9)
+                    .then_some(QuoteLevel { price: 0.0, size })
+            };
+        let bid_level =
+            size_for(bid_ok, bid, bid_max, "买单").map(|l| QuoteLevel { price: bid, ..l });
+        let ask_level =
+            size_for(ask_ok, 1.0 - ask, ask_max, "卖单").map(|l| QuoteLevel { price: ask, ..l });
         if bid_level.is_none() && ask_level.is_none() {
-            notes.push("两边都不满足挂单条件（价格范围/数量/仓位上限）".into());
+            notes.push("两边都不满足挂单条件（价格范围/数量/仓位上限/风控）".into());
         }
 
         let keep = c.min_edge * c.keep_edge_frac;
@@ -527,6 +592,8 @@ impl Quoter {
                 } else {
                     c.reduce_min_edge
                 },
+            bid_max_size: bid_max,
+            ask_max_size: ask_max,
             notes,
         })
     }
@@ -535,6 +602,7 @@ impl Quoter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::risk::{Execution, Position};
     use crate::types::Level;
 
     fn now() -> DateTime<Utc> {
@@ -548,8 +616,19 @@ mod tests {
             n_used: 2,
             dispersion: 0.005,
             as_of: now() - Duration::seconds(age_secs),
+            fingerprint: 0,
             books: vec![],
         }
+    }
+
+    fn pos_net(net: f64) -> Position {
+        let mut p = Position::default();
+        if net > 0.0 {
+            p.apply(Execution::BuyA, 0.5, net, 0.0);
+        } else if net < 0.0 {
+            p.apply(Execution::BuyB, 0.5, -net, 0.0);
+        }
+        p
     }
 
     fn inputs(p: f64) -> QuoteInputs {
@@ -561,13 +640,17 @@ mod tests {
             anchor_seq: 1,
             poly_now: None,
             poly_at_anchor: None,
+            venue_raw: Top::default(),
             venue_top: Top::default(),
-            net_shares: 0.0,
-            bid_size_cap: f64::INFINITY,
-            ask_size_cap: f64::INFINITY,
+            risk: RiskView::unlimited(&Position::default()),
             toxicity_penalty: 0.0,
             alarm: None,
         }
+    }
+
+    fn with_net(mut x: QuoteInputs, net: f64) -> QuoteInputs {
+        x.risk = RiskView::unlimited(&pos_net(net));
+        x
     }
 
     fn poly(micro: f64) -> RefSignal {
@@ -609,22 +692,44 @@ mod tests {
     #[test]
     fn inventory_skew_and_limits() {
         let mut q = Quoter::new(QuoterConfig::default());
-        let mut x = inputs(0.50);
-        x.net_shares = 150.0; // 半仓多头 → 中心价下移 1¢
+        let x = with_net(inputs(0.50), 150.0); // 半仓多头 → 中心价下移 1¢
         let p = plan(q.decide(&x));
         assert!(approx(p.reservation, 0.49));
         assert!(approx(p.bid.unwrap().price, 0.46));
         assert!(approx(p.ask.unwrap().price, 0.52));
         // 满仓：不再加仓
-        x.net_shares = 300.0;
+        let p = plan(q.decide(&with_net(inputs(0.50), 300.0)));
+        assert!(p.bid.is_none());
+        assert_eq!(p.bid_max_size, 0.0);
+        assert_eq!(p.ask.unwrap().size, 50.0);
+    }
+
+    #[test]
+    fn risk_caps_use_actual_prices() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.50);
+        // 单场只剩 3 美元额度：0.47 的买单最多 6 股
+        x.risk = RiskView::new(&Position::default(), 3.0, 1000.0, 0.0, f64::INFINITY);
+        let p = plan(q.decide(&x));
+        assert!(approx(p.bid_max_size, 3.0 / 0.47));
+        assert_eq!(p.bid.unwrap().size, 6.0);
+        // 额度耗尽：0 股
+        x.risk = RiskView::new(&Position::default(), 0.0, 1000.0, 0.0, f64::INFINITY);
+        let p = plan(q.decide(&x));
+        assert!(p.bid.is_none() && p.ask.is_none());
+    }
+
+    #[test]
+    fn global_over_limit_reduces_without_reversing() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.50);
+        let pos = pos_net(10.0);
+        // 其他市场已占满全局额度 → 本场只能减仓，且不超过净仓
+        x.risk = RiskView::new(&pos, 150.0, 100.0, 105.0, f64::INFINITY);
         let p = plan(q.decide(&x));
         assert!(p.bid.is_none());
-        assert_eq!(p.ask.unwrap().size, 50.0);
-        // 风控上限
-        x.net_shares = 0.0;
-        x.bid_size_cap = 3.0;
-        let p = plan(q.decide(&x));
-        assert!(p.bid.is_none(), "低于 min_size");
+        assert_eq!(p.ask.unwrap().size, 10.0);
+        assert!(approx(p.ask_max_size, 10.0));
     }
 
     #[test]
@@ -634,10 +739,8 @@ mod tests {
             ..Default::default()
         };
         let mut q = Quoter::new(cfg);
-        let mut x = inputs(0.50);
-        x.net_shares = 300.0; // 满仓多头 → 中心价 0.45，卖价 0.475 低于公允
+        let x = with_net(inputs(0.50), 300.0); // 满仓多头 → 中心价 0.45，卖价 0.475 低于公允
         let p = plan(q.decide(&x));
-        // 卖出是减仓方向，下限是 fair + reduce_min_edge = 0.50
         assert!(approx(p.ask.unwrap().price, 0.50));
     }
 
@@ -653,7 +756,6 @@ mod tests {
                 ..
             }
         ));
-        // 谨慎阶段对新鲜度要求更高
         x.fair = Some(fv(0.5, 400));
         x.phase = Phase::Caution;
         assert!(matches!(q.decide(&x), Decision::CancelAll { .. }));
@@ -672,15 +774,18 @@ mod tests {
     }
 
     #[test]
-    fn reduce_only_phase() {
+    fn reduce_only_phase_hard_caps() {
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.5);
         x.phase = Phase::ReduceOnly;
         assert!(matches!(q.decide(&x), Decision::CancelAll { .. }));
-        x.net_shares = 40.0;
+        let mut x = with_net(x, 20.0);
+        x.phase = Phase::ReduceOnly;
         let p = plan(q.decide(&x));
         assert!(p.bid.is_none());
-        assert_eq!(p.ask.unwrap().size, 40.0);
+        assert_eq!(p.ask.unwrap().size, 20.0);
+        assert_eq!(p.ask_max_size, 20.0, "对账时旧卖单剩余量 > 20 必须撤");
+        assert_eq!(p.bid_max_size, 0.0);
     }
 
     #[test]
@@ -728,7 +833,6 @@ mod tests {
             } => assert!(reason.contains("方向搞反"), "{reason}"),
             d => panic!("{d:?}"),
         }
-        // 熔断是粘滞的
         let mut y = inputs(0.70);
         y.poly_now = Some(poly(0.70));
         assert!(matches!(
@@ -746,17 +850,52 @@ mod tests {
         x.poly_at_anchor = Some(0.60);
         x.poly_now = Some(poly(0.60));
         assert!(matches!(q.decide(&x), Decision::Quote(_)));
-        // 新锚：书商跳到 0.64，Poly 没动 → 偏差 +4¢ 突变
         x.anchor_seq = 2;
         x.fair = Some(fv(0.64, 5));
         assert!(matches!(q.decide(&x), Decision::CancelAll { .. }));
-        // 冷却 60 秒内仍然撤单
         x.now = now() + Duration::seconds(30);
         x.fair = Some(fv(0.64, -25));
         assert!(matches!(q.decide(&x), Decision::CancelAll { .. }));
         x.now = now() + Duration::seconds(61);
         x.fair = Some(fv(0.64, -55));
         assert!(matches!(q.decide(&x), Decision::Quote(_)));
+    }
+
+    #[test]
+    fn basis_check_is_deferred_until_poly_is_available() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.60);
+        x.poly_at_anchor = Some(0.60);
+        x.poly_now = Some(poly(0.60));
+        assert!(matches!(q.decide(&x), Decision::Quote(_)));
+        // 新锚到达时 Poly 恰好断线：不能跳过这个锚的突变检查
+        x.anchor_seq = 2;
+        x.fair = Some(fv(0.64, 5));
+        x.poly_now = None;
+        assert!(matches!(q.decide(&x), Decision::Quote(_)));
+        // Poly 恢复：补做检查，发现突变 → 冷却
+        x.poly_now = Some(poly(0.60));
+        assert!(matches!(q.decide(&x), Decision::CancelAll { .. }));
+    }
+
+    #[test]
+    fn alarm_is_not_swallowed_by_early_cancel() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.60);
+        x.poly_at_anchor = Some(0.60);
+        // 同一时刻：扫单告警 + Poly 漂移 4¢（提前返回）
+        x.alarm = Some("扫单".into());
+        x.poly_now = Some(poly(0.64));
+        assert!(matches!(q.decide(&x), Decision::CancelAll { .. }));
+        // 2 秒后 Poly 回到 2.8¢ 以内：仍在 60 秒冷却里
+        x.alarm = None;
+        x.now = now() + Duration::seconds(2);
+        x.fair = Some(fv(0.60, 8));
+        x.poly_now = Some(poly(0.628));
+        match q.decide(&x) {
+            Decision::CancelAll { reason, .. } => assert!(reason.contains("冷却"), "{reason}"),
+            d => panic!("{d:?}"),
+        }
     }
 
     #[test]
@@ -776,44 +915,102 @@ mod tests {
     fn venue_aware_pricing() {
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.50);
-        // 别人最优买 0.40、最优卖 0.60：我们只需要 0.41 / 0.59 就是最优价
-        x.venue_top = Top {
-            bid: Some(Level {
-                price: 0.40,
-                size: 100.0,
-            }),
-            ask: Some(Level {
-                price: 0.60,
-                size: 100.0,
-            }),
+        let top = |b: Option<f64>, a: Option<f64>| Top {
+            bid: b.map(|price| Level { price, size: 100.0 }),
+            ask: a.map(|price| Level { price, size: 100.0 }),
         };
+        // 别人最优买 0.40、最优卖 0.60：我们只需要 0.41 / 0.59 就是最优价
+        x.venue_top = top(Some(0.40), Some(0.60));
+        x.venue_raw = x.venue_top;
         let p = plan(q.decide(&x));
         assert!(approx(p.bid.unwrap().price, 0.41));
         assert!(approx(p.ask.unwrap().price, 0.59));
         // 别人卖价 0.46 已低于我们的买价 0.47：不能吃单，买价压到 0.45
-        x.venue_top = Top {
-            bid: Some(Level {
-                price: 0.44,
-                size: 10.0,
-            }),
-            ask: Some(Level {
-                price: 0.46,
-                size: 10.0,
-            }),
-        };
+        x.venue_top = top(Some(0.44), Some(0.46));
+        x.venue_raw = x.venue_top;
         let p = plan(q.decide(&x));
         assert!(approx(p.bid.unwrap().price, 0.45));
         assert!(approx(p.ask.unwrap().price, 0.53));
         // 别人的买价比我们愿意出的还高：留在自己的价位，不追
-        x.venue_top = Top {
-            bid: Some(Level {
-                price: 0.48,
-                size: 10.0,
-            }),
-            ask: None,
-        };
+        x.venue_top = top(Some(0.48), None);
+        x.venue_raw = x.venue_top;
         let p = plan(q.decide(&x));
         assert!(approx(p.bid.unwrap().price, 0.47));
+    }
+
+    #[test]
+    fn crossing_guard_uses_raw_book() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.50);
+        // 完整盘口里 0.46 有卖单（可能是别人的，也可能是我们还没上簿的单）；
+        // 扣掉自己单后的视图里看不到它。防吃单必须以完整盘口为准
+        x.venue_raw = Top {
+            bid: None,
+            ask: Some(Level {
+                price: 0.46,
+                size: 50.0,
+            }),
+        };
+        x.venue_top = Top::default();
+        let p = plan(q.decide(&x));
+        assert!(approx(p.bid.unwrap().price, 0.45), "{:?}", p.bid);
+    }
+
+    #[test]
+    fn venue_orientation_check() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.75);
+        // Predict 盘口（别人的单）在 0.24/0.26：正好是 1 − 公允价 → token 配反
+        x.venue_top = Top {
+            bid: Some(Level {
+                price: 0.24,
+                size: 100.0,
+            }),
+            ask: Some(Level {
+                price: 0.26,
+                size: 100.0,
+            }),
+        };
+        match q.decide(&x) {
+            Decision::CancelAll {
+                halt: true, reason, ..
+            } => assert!(reason.contains("配反"), "{reason}"),
+            d => panic!("{d:?}"),
+        }
+        // 偏差大但不是镜像：只撤单不熔断
+        let mut q = Quoter::new(QuoterConfig::default());
+        x.venue_top = Top {
+            bid: Some(Level {
+                price: 0.55,
+                size: 100.0,
+            }),
+            ask: Some(Level {
+                price: 0.57,
+                size: 100.0,
+            }),
+        };
+        assert!(matches!(
+            q.decide(&x),
+            Decision::CancelAll { halt: false, .. }
+        ));
+    }
+
+    #[test]
+    fn min_notional_bumps_or_skips() {
+        let cfg = QuoterConfig {
+            base_size: 10.0,
+            min_size: 1.0,
+            ..Default::default()
+        };
+        let mut q = Quoter::new(cfg);
+        // 公允 0.08：买单 0.05 × 10 = 0.5 USDT < 1 → 补到 20 股
+        let p = plan(q.decide(&inputs(0.08)));
+        assert_eq!(p.bid.unwrap().size, 20.0);
+        // 风控只允许 12 股：补不足 → 不挂
+        let mut x = inputs(0.08);
+        x.risk = RiskView::new(&Position::default(), 0.6, 1000.0, 0.0, f64::INFINITY);
+        let p = plan(q.decide(&x));
+        assert!(p.bid.is_none());
     }
 
     #[test]

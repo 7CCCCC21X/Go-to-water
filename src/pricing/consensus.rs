@@ -6,6 +6,10 @@
 //! 2. **按权重而不是等权**：权重 = 公司权重 × 新鲜度衰减 × 1/(抽水 + 1%)。
 //! 3. **输出不确定度**：离散度（dispersion）、是否有锚、用了几家，交给报价层加宽价差。
 //!    只有一家来源时离散度无法估计，用 `single_source_dispersion` 兜底。
+//!
+//! 三路盘（含平局）必须声明平局怎么结算（[`DrawRule`]），否则不参与定价：
+//! 引擎是二元的（A token + B token = 1），直接拿三路里的 P(A) 去给“B token = 1 − P(A)”
+//! 定价，只有在 B token 实际等于“A 没赢”时才成立。
 
 use super::devig::{DevigMethod, devig};
 use chrono::{DateTime, Utc};
@@ -18,13 +22,42 @@ use std::collections::HashMap;
 pub struct BookQuote {
     pub bookmaker: String,
     pub odds: Vec<f64>,
-    /// 这条报价“确认有效”的时间（as-of）。由数据源层计算：
-    /// API 源 = 抓取时间 − 源本身的刷新延迟；手动录入 = 录入时间。
+    /// 这条报价被确认有效的时间。The Odds API 用盘口级 `last_update`
+    /// （官方定义：最后一次看到该公司这个盘口的时间；盘口暂停/关闭后不再前进）；
+    /// 手动录入用录入时间。
     pub as_of: DateTime<Utc>,
+    /// 数据来源（"odds_api" / "manual"），用于来源失效时只清掉该来源的报价。
+    pub source: String,
+}
+
+/// 三路盘里平局时，我们挂单的二元市场怎么结算。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrawRule {
+    /// B token = “A 没赢”（平局时 A token 归零）：P(A token) = P(A)
+    NotA,
+    /// 平局时两个 token 各兑付 0.5：P(A token) = P(A) + P(平)/2
+    Split,
+    /// 平局时市场作废、按成本退款：P(A token) = P(A) / (P(A) + P(B))
+    Void,
+}
+
+/// 去水后的多路概率 → A token 的公允概率。三路盘没有平局规则时返回 None。
+pub fn binary_prob(probs: &[f64], rule: Option<DrawRule>) -> Option<f64> {
+    match (probs.len(), rule) {
+        (2, _) => Some(probs[0]),
+        (3, Some(DrawRule::NotA)) => Some(probs[0]),
+        (3, Some(DrawRule::Split)) => Some(probs[0] + probs[2] / 2.0),
+        (3, Some(DrawRule::Void)) => {
+            let s = probs[0] + probs[1];
+            (s > 0.0).then(|| probs[0] / s)
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ConsensusConfig {
     pub method: DevigMethod,
     /// 抽水上限：超过的公司直接丢弃。
@@ -81,6 +114,8 @@ pub struct BookFair {
     pub weight: f64,
     pub anchor: bool,
     pub used: bool,
+    /// 参与了定价（有锚时只有锚参与定价，软庄只做校验）。
+    pub priced: bool,
     pub note: Option<String>,
 }
 
@@ -96,16 +131,37 @@ pub struct FairValue {
     pub dispersion: f64,
     /// 参与定价的报价里最新的 as-of。
     pub as_of: DateTime<Utc>,
+    /// 参与定价的报价的赔率指纹：赔率没变时指纹不变（`last_update` 前进不算变化）。
+    pub fingerprint: u64,
     pub books: Vec<BookFair>,
+}
+
+/// 同一家公司只保留最新的一条（多个来源或乱序到达时去重）。
+pub fn latest_per_bookmaker(quotes: &[BookQuote]) -> Vec<BookQuote> {
+    let mut by: HashMap<String, BookQuote> = HashMap::new();
+    for q in quotes {
+        let key = q.bookmaker.to_lowercase();
+        match by.get(&key) {
+            Some(existing) if existing.as_of >= q.as_of => {}
+            _ => {
+                by.insert(key, q.clone());
+            }
+        }
+    }
+    let mut out: Vec<BookQuote> = by.into_values().collect();
+    out.sort_by(|a, b| a.bookmaker.cmp(&b.bookmaker));
+    out
 }
 
 pub fn consensus(
     quotes: &[BookQuote],
     cfg: &ConsensusConfig,
     now: DateTime<Utc>,
+    draw_rule: Option<DrawRule>,
 ) -> Option<FairValue> {
+    let quotes = latest_per_bookmaker(quotes);
     let mut books: Vec<BookFair> = Vec::with_capacity(quotes.len());
-    for q in quotes {
+    for q in &quotes {
         let key = q.bookmaker.to_lowercase();
         let anchor = cfg.anchors.iter().any(|a| a.eq_ignore_ascii_case(&key));
         let age_secs = ((now - q.as_of).num_milliseconds() as f64 / 1000.0).max(0.0);
@@ -117,25 +173,36 @@ pub fn consensus(
             weight: 0.0,
             anchor,
             used: false,
+            priced: false,
             note: None,
         };
         match devig(&q.odds, cfg.method) {
             Err(e) => bf.note = Some(format!("去水失败: {e}")),
             Ok(d) => {
-                bf.p = d.probs[0];
                 bf.margin = d.margin;
-                if d.margin > cfg.max_margin {
-                    bf.note = Some(format!("抽水 {:.1}% 超过上限", d.margin * 100.0));
-                } else if d.margin < cfg.min_margin {
-                    bf.note = Some(format!("负抽水 {:.2}%，疑似一边价格过期", d.margin * 100.0));
-                } else if age_secs > cfg.max_age_secs {
-                    bf.note = Some(format!("报价过旧 {age_secs:.0}s"));
-                } else {
-                    let w_book = cfg.weights.get(&key).copied().unwrap_or(cfg.default_weight);
-                    let freshness = 0.5_f64.powf(age_secs / cfg.half_life_secs.max(1.0));
-                    let margin_factor = 1.0 / (d.margin.max(0.0) + 0.01);
-                    bf.weight = w_book * freshness * margin_factor;
-                    bf.used = bf.weight > 0.0;
+                match binary_prob(&d.probs, draw_rule) {
+                    None => bf.note = Some("三路赔率需要在市场配置里指定 draw_rule".into()),
+                    Some(p) if d.margin > cfg.max_margin => {
+                        bf.p = p;
+                        bf.note = Some(format!("抽水 {:.1}% 超过上限", d.margin * 100.0));
+                    }
+                    Some(p) if d.margin < cfg.min_margin => {
+                        bf.p = p;
+                        bf.note =
+                            Some(format!("负抽水 {:.2}%，疑似一边价格过期", d.margin * 100.0));
+                    }
+                    Some(p) if age_secs > cfg.max_age_secs => {
+                        bf.p = p;
+                        bf.note = Some(format!("报价过旧 {age_secs:.0}s"));
+                    }
+                    Some(p) => {
+                        bf.p = p;
+                        let w_book = cfg.weights.get(&key).copied().unwrap_or(cfg.default_weight);
+                        let freshness = 0.5_f64.powf(age_secs / cfg.half_life_secs.max(1.0));
+                        let margin_factor = 1.0 / (d.margin.max(0.0) + 0.01);
+                        bf.weight = w_book * freshness * margin_factor;
+                        bf.used = bf.weight > 0.0;
+                    }
                 }
             }
         }
@@ -165,11 +232,10 @@ pub fn consensus(
             ));
         }
     }
-    // 非锚公司在有锚时只做校验，不参与定价
-    let pricing: Vec<&BookFair> = books
-        .iter()
-        .filter(|b| b.used && (!has_anchor || b.anchor))
-        .collect();
+    for b in books.iter_mut() {
+        b.priced = b.used && (!has_anchor || b.anchor);
+    }
+    let pricing: Vec<&BookFair> = books.iter().filter(|b| b.priced).collect();
     let p = if has_anchor {
         weighted_mean(pricing.iter().map(|b| (b.p, b.weight)))?
     } else {
@@ -181,12 +247,14 @@ pub fn consensus(
     } else {
         cfg.single_source_dispersion
     };
-    let as_of = quotes
+    let priced_quotes: Vec<&BookQuote> = quotes
         .iter()
         .zip(books.iter())
-        .filter(|(_, b)| b.used && (!has_anchor || b.anchor))
-        .map(|(q, _)| q.as_of)
-        .max()?;
+        .filter(|(_, b)| b.priced)
+        .map(|(q, _)| q)
+        .collect();
+    let as_of = priced_quotes.iter().map(|q| q.as_of).max()?;
+    let fingerprint = odds_fingerprint(priced_quotes.iter().copied());
 
     Some(FairValue {
         p,
@@ -194,8 +262,29 @@ pub fn consensus(
         n_used,
         dispersion,
         as_of,
+        fingerprint,
         books,
     })
+}
+
+/// 赔率指纹：公司名 + 赔率（精确到 1e-4）。用来判断“锚是不是真的变了”。
+pub fn odds_fingerprint<'a>(quotes: impl Iterator<Item = &'a BookQuote>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut items: Vec<(String, Vec<i64>)> = quotes
+        .map(|q| {
+            (
+                q.bookmaker.to_lowercase(),
+                q.odds
+                    .iter()
+                    .map(|o| (o * 10_000.0).round() as i64)
+                    .collect(),
+            )
+        })
+        .collect();
+    items.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    items.hash(&mut h);
+    h.finish()
 }
 
 fn weighted_mean(items: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
@@ -247,6 +336,7 @@ mod tests {
             bookmaker: book.into(),
             odds: vec![a, b],
             as_of: now - Duration::seconds(age_secs),
+            source: "test".into(),
         }
     }
 
@@ -260,7 +350,7 @@ mod tests {
             q("bet365", 1.25, 3.90, 30, now),
             q("ggbet", 1.25, 3.95, 30, now),
         ];
-        let fv = consensus(&quotes, &cfg, now).unwrap();
+        let fv = consensus(&quotes, &cfg, now, None).unwrap();
         assert!(fv.anchored);
         assert_eq!(fv.n_used, 1);
         let pin = super::super::devig::devig(&[1.22, 4.60], DevigMethod::Power)
@@ -281,7 +371,7 @@ mod tests {
             q("book3", 1.98, 1.87, 10, now),
             q("broken", 3.50, 1.30, 10, now), // 明显错价
         ];
-        let fv = consensus(&quotes, &cfg, now).unwrap();
+        let fv = consensus(&quotes, &cfg, now, None).unwrap();
         assert!(!fv.anchored);
         assert_eq!(fv.n_used, 3);
         let broken = fv.books.iter().find(|b| b.bookmaker == "broken").unwrap();
@@ -299,20 +389,79 @@ mod tests {
             q("arb", 2.10, 2.10, 10, now),       // 负抽水
             q("old", 1.90, 1.95, 7 * 3600, now), // 超过 6 小时
         ];
-        assert!(consensus(&quotes, &cfg, now).is_none());
+        assert!(consensus(&quotes, &cfg, now, None).is_none());
     }
 
     #[test]
-    fn as_of_is_latest_used_quote() {
+    fn as_of_is_latest_used_quote_and_dedupes_bookmakers() {
         let now = Utc::now();
         let cfg = ConsensusConfig::default();
         let quotes = vec![
             q("pinnacle", 1.9, 1.95, 120, now),
             q("betfair_ex_eu", 1.92, 1.98, 30, now),
+            // 同一家公司的旧报价（例如另一个来源/乱序到达）：只保留最新的
+            q("pinnacle", 1.5, 2.8, 600, now),
         ];
-        let fv = consensus(&quotes, &cfg, now).unwrap();
+        let fv = consensus(&quotes, &cfg, now, None).unwrap();
         assert_eq!(fv.n_used, 2);
         assert_eq!(fv.as_of, now - Duration::seconds(30));
+        assert!(
+            fv.p > 0.45 && fv.p < 0.55,
+            "旧的 1.5/2.8 不应参与: {}",
+            fv.p
+        );
+    }
+
+    #[test]
+    fn fingerprint_ignores_time_but_tracks_odds() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        let a = consensus(&[q("pinnacle", 1.9, 1.95, 300, now)], &cfg, now, None).unwrap();
+        let b = consensus(&[q("pinnacle", 1.9, 1.95, 5, now)], &cfg, now, None).unwrap();
+        let c = consensus(&[q("pinnacle", 1.88, 1.97, 5, now)], &cfg, now, None).unwrap();
+        assert_eq!(
+            a.fingerprint, b.fingerprint,
+            "只有 last_update 前进，赔率没变"
+        );
+        assert_ne!(a.fingerprint, c.fingerprint);
+    }
+
+    #[test]
+    fn three_way_requires_draw_rule() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        let three = BookQuote {
+            bookmaker: "pinnacle".into(),
+            odds: vec![2.50, 3.40, 2.90],
+            as_of: now,
+            source: "test".into(),
+        };
+        assert!(consensus(std::slice::from_ref(&three), &cfg, now, None).is_none());
+        let d = devig(&three.odds, DevigMethod::Power).unwrap().probs;
+        let not_a = consensus(
+            std::slice::from_ref(&three),
+            &cfg,
+            now,
+            Some(DrawRule::NotA),
+        )
+        .unwrap();
+        assert!((not_a.p - d[0]).abs() < 1e-12);
+        let split = consensus(
+            std::slice::from_ref(&three),
+            &cfg,
+            now,
+            Some(DrawRule::Split),
+        )
+        .unwrap();
+        assert!((split.p - (d[0] + d[2] / 2.0)).abs() < 1e-12);
+        let void = consensus(
+            std::slice::from_ref(&three),
+            &cfg,
+            now,
+            Some(DrawRule::Void),
+        )
+        .unwrap();
+        assert!((void.p - d[0] / (d[0] + d[1])).abs() < 1e-12);
     }
 
     #[test]
