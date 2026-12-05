@@ -10,6 +10,10 @@
 //! prematch-mm cancel-all --config config.toml             # 运维：撤掉这些市场在 Predict 上的所有挂单
 //! ```
 //!
+//! 配置来源：`--config` / 环境变量 `PREMATCH_CONFIG`（文件路径），或环境变量 `PREMATCH_CONFIG_TOML`
+//! （整段配置内容，云平台用），都没有就读 `./config.toml`。`--live` / `--dry-run` 也可以用
+//! `PREMATCH_LIVE=true` / `PREMATCH_DRY_RUN=true`。日志格式见 `LOG_FORMAT`（text / json）。
+//!
 //! 退出码：0 正常；1 出错；2 退出时仍有未确认撤销的挂单（需要人工检查）。
 
 use anyhow::{Context, Result, bail};
@@ -18,6 +22,7 @@ use clap::{Parser, Subcommand};
 use prematch_mm::config::{AppConfig, Mode, PaperFillSource};
 use prematch_mm::engine::{Engine, Event};
 use prematch_mm::feeds::{RefreshSignal, manual, odds_api, polymarket};
+use prematch_mm::logging;
 use prematch_mm::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
 use prematch_mm::pricing::devig::{DevigMethod, devig};
 use prematch_mm::risk::{Position, RiskView};
@@ -87,24 +92,27 @@ enum Cmd {
     },
     /// 校验配置文件
     Check {
-        #[arg(long, default_value = "config.toml")]
-        config: PathBuf,
+        /// 配置文件（也可用环境变量 PREMATCH_CONFIG；或把整段配置放进 PREMATCH_CONFIG_TOML）
+        #[arg(long, env = "PREMATCH_CONFIG")]
+        config: Option<PathBuf>,
     },
     /// 运行做市引擎
     Run {
-        #[arg(long, default_value = "config.toml")]
-        config: PathBuf,
+        /// 配置文件（也可用环境变量 PREMATCH_CONFIG；或把整段配置放进 PREMATCH_CONFIG_TOML）
+        #[arg(long, env = "PREMATCH_CONFIG")]
+        config: Option<PathBuf>,
         /// 实盘确认开关（配置里 engine.mode 也必须是 "live"）
-        #[arg(long)]
+        #[arg(long, env = "PREMATCH_LIVE", value_parser = clap::builder::FalseyValueParser::new())]
         live: bool,
         /// 实盘模式下只签名、打印请求体（签名打码），不真正发送
-        #[arg(long)]
+        #[arg(long, env = "PREMATCH_DRY_RUN", value_parser = clap::builder::FalseyValueParser::new())]
         dry_run: bool,
     },
     /// 运维：撤掉这些市场在 Predict 上的所有挂单（需要私钥和 API key）
     CancelAll {
-        #[arg(long, default_value = "config.toml")]
-        config: PathBuf,
+        /// 配置文件（也可用环境变量 PREMATCH_CONFIG；或把整段配置放进 PREMATCH_CONFIG_TOML）
+        #[arg(long, env = "PREMATCH_CONFIG")]
+        config: Option<PathBuf>,
     },
 }
 
@@ -334,8 +342,14 @@ fn cmd_quote(
     Ok(())
 }
 
-fn cmd_check(path: PathBuf) -> Result<()> {
-    let cfg = AppConfig::load(&path)?;
+/// 按 `--config` / `PREMATCH_CONFIG` → `PREMATCH_CONFIG_TOML` → `./config.toml` 的顺序读配置。
+fn load_config(path: Option<PathBuf>) -> Result<AppConfig> {
+    let inline = std::env::var("PREMATCH_CONFIG_TOML").ok();
+    AppConfig::load_from(path.as_deref(), inline.as_deref())
+}
+
+fn cmd_check(path: Option<PathBuf>) -> Result<()> {
+    let cfg = load_config(path)?;
     let now = Utc::now();
     println!(
         "配置有效：模式 {:?}，{} 场比赛",
@@ -389,8 +403,8 @@ fn cmd_check(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_cancel_all(path: PathBuf) -> Result<()> {
-    let cfg = AppConfig::load(&path)?;
+async fn cmd_cancel_all(path: Option<PathBuf>) -> Result<()> {
+    let cfg = load_config(path)?;
     let wallet = Arc::new(Wallet::from_env(&cfg.predict.private_key_env)?);
     let rest = PredictRest::new(cfg.predict.clone(), Some(wallet))?;
     if cfg.predict.use_jwt {
@@ -415,27 +429,44 @@ async fn cmd_cancel_all(path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// 等待 Ctrl-C 或 SIGTERM（容器/systemd 停机发的是 SIGTERM）。
-async fn shutdown_signal() {
+type ShutdownSignal = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Ctrl-C 或 SIGTERM（容器 / systemd 停机发的是 SIGTERM）。
+///
+/// 调用时立刻注册信号处理，所以要在启动一开始就调用：容器里程序是 PID 1，内核会忽略
+/// 没有处理器的 SIGTERM。如果等主循环才注册，启动阶段（登录、对账）收到的停机信号会丢掉，
+/// 程序照常开始挂单，直到平台强杀。注册之后收到的信号会被记住，主循环一开始就能看到。
+fn shutdown_signal() -> ShutdownSignal {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut term) => {
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(mut term), Ok(mut int)) => Box::pin(async move {
                 tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
                     _ = term.recv() => {}
+                    _ = int.recv() => {}
                 }
-            }
-            Err(e) => {
-                warn!("无法监听 SIGTERM：{e}，只监听 Ctrl-C");
-                let _ = tokio::signal::ctrl_c().await;
+            }),
+            (term, int) => {
+                warn!(
+                    "无法监听停机信号（SIGTERM: {:?}，SIGINT: {:?}），只监听 Ctrl-C",
+                    term.err(),
+                    int.err()
+                );
+                Box::pin(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
             }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        Box::pin(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
     }
 }
 
@@ -493,8 +524,21 @@ async fn spawn_paper_venue_books(
     Ok(())
 }
 
-async fn cmd_run(path: PathBuf, live: bool, dry_run: bool) -> Result<()> {
-    let cfg = AppConfig::load(&path)?;
+async fn cmd_run(path: Option<PathBuf>, live: bool, dry_run: bool) -> Result<()> {
+    // 最先注册停机信号（见 shutdown_signal 的说明）
+    let mut shutdown = shutdown_signal();
+    let cfg = load_config(path)?;
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        commit = %std::env::var("RAILWAY_GIT_COMMIT_SHA")
+            .map(|s| s.chars().take(7).collect::<String>())
+            .unwrap_or_else(|_| "-".into()),
+        mode = ?cfg.engine.mode,
+        live,
+        dry_run,
+        markets = cfg.active_markets().count(),
+        "prematch-mm 启动"
+    );
     match (cfg.engine.mode, live) {
         (Mode::Live, false) => bail!("配置是 live 模式，需要加 --live 确认"),
         (Mode::Paper, true) => bail!("加了 --live，但配置里 engine.mode 不是 \"live\""),
@@ -672,8 +716,6 @@ async fn cmd_run(path: PathBuf, live: bool, dry_run: bool) -> Result<()> {
             .unwrap_or(std::time::Duration::from_secs(30)),
     );
     status.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
 
     let process = |engine: &mut Engine,
                    ev: Event,
@@ -711,16 +753,18 @@ async fn cmd_run(path: PathBuf, live: bool, dry_run: bool) -> Result<()> {
 
     loop {
         tokio::select! {
+            // 停机信号优先：启动期间收到的信号要在第一次挂单之前处理
+            biased;
+            _ = &mut shutdown => {
+                warn!("收到退出信号（Ctrl-C / SIGTERM），全撤后退出");
+                break;
+            }
             Some(ev) = ev_rx.recv() => process(&mut engine, ev, &mut paper, &mut cmd_rx),
             _ = tick.tick() => process(&mut engine, Event::Tick, &mut paper, &mut cmd_rx),
             _ = status.tick() => {
                 for line in engine.status_lines(Utc::now()) {
                     info!("{line}");
                 }
-            }
-            _ = &mut shutdown => {
-                warn!("收到退出信号（Ctrl-C / SIGTERM），全撤后退出");
-                break;
             }
         }
     }
@@ -775,12 +819,7 @@ async fn cmd_run(path: PathBuf, live: bool, dry_run: bool) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with_target(false)
-        .init();
+    logging::init(logging::LogFormat::from_env()?);
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Devig {
@@ -807,5 +846,52 @@ async fn main() -> Result<()> {
             dry_run,
         } => cmd_run(config, live, dry_run).await,
         Cmd::CancelAll { config } => cmd_cancel_all(config).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 容器里程序是 PID 1，内核会忽略没有处理器的 SIGTERM。所以处理器必须在调用
+    /// `shutdown_signal()` 时就注册好：之后、第一次 poll 之前（启动阶段）收到的信号不能丢。
+    /// 如果退回到“第一次 poll 才注册”，这个 SIGTERM 会直接杀掉测试进程。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_during_startup_is_not_lost() {
+        let sig = shutdown_signal();
+        let ok = std::process::Command::new("kill")
+            .args(["-TERM", &std::process::id().to_string()])
+            .status()
+            .expect("运行 kill")
+            .success();
+        assert!(ok);
+        tokio::time::timeout(std::time::Duration::from_secs(5), sig)
+            .await
+            .expect("启动阶段收到的 SIGTERM 应该在主循环里被看到");
+    }
+
+    #[test]
+    fn env_flags_accept_common_boolean_spellings() {
+        use clap::Parser;
+        // FalseyValueParser：0/false/no/off/空 = false，其余 = true
+        for (v, want) in [("true", true), ("1", true), ("false", false), ("0", false)] {
+            let p = clap::builder::FalseyValueParser::new();
+            let cmd = clap::Command::new("t").arg(clap::Arg::new("x").value_parser(p));
+            let m = cmd.try_get_matches_from(["t", v]).unwrap();
+            assert_eq!(*m.get_one::<bool>("x").unwrap(), want, "{v}");
+        }
+        // run 的参数能正常解析
+        let cli =
+            Cli::try_parse_from(["prematch-mm", "run", "--config", "x.toml", "--dry-run"]).unwrap();
+        match cli.cmd {
+            Cmd::Run {
+                config, dry_run, ..
+            } => {
+                assert_eq!(config.as_deref(), Some(std::path::Path::new("x.toml")));
+                assert!(dry_run);
+            }
+            _ => panic!("应解析为 run"),
+        }
     }
 }

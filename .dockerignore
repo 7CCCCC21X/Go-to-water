@@ -1,0 +1,10 @@
+# 构建只需要 Cargo.toml、Cargo.lock、src/ 和 config/ 里的示例
+target
+.git
+.github
+*.log
+.env
+
+# 本地的真实配置 / 赔率文件不能打进镜像
+config.toml
+odds.toml

@@ -176,9 +176,14 @@ impl ManualState {
     }
 }
 
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// (修改时间, 大小)：两者都没变才认为文件没被改动。
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
+
+/// 发现文件变了以后，等它静止这么久再读。
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
 pub async fn run(
     path: String,
@@ -187,24 +192,30 @@ pub async fn run(
     ev_tx: UnboundedSender<Event>,
 ) {
     let path = std::path::PathBuf::from(path);
-    let mut last: Option<SystemTime> = None;
+    let mut last: Option<(SystemTime, u64)> = None;
     let mut state = ManualState::default();
     let mut tick = tokio::time::interval(every.max(std::time::Duration::from_millis(200)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        let Some(m) = mtime(&path) else {
+        let Some(st) = stamp(&path) else {
             if last.is_none() {
                 warn!(path = %path.display(), "手动赔率文件不存在，等待创建");
-                last = Some(SystemTime::UNIX_EPOCH);
+                last = Some((SystemTime::UNIX_EPOCH, 0));
             }
             continue;
         };
-        if Some(m) == last {
+        if Some(st) == last {
             continue;
         }
-        last = Some(m);
-        let saved_at: DateTime<Utc> = m.into();
+        // 远程上传（railway volume files upload / scp）不是原子写：等文件静止一会儿再读。
+        // 读到写了一半、但碰巧还能解析的文件（例如少了后面几家公司）会悄悄改掉公允价。
+        tokio::time::sleep(SETTLE).await;
+        if stamp(&path) != Some(st) {
+            continue; // 还在写，下个周期再看
+        }
+        last = Some(st);
+        let saved_at: DateTime<Utc> = st.0.into();
         match std::fs::read_to_string(&path)
             .context("读取文件")
             .and_then(|t| parse(&t, saved_at, &names))

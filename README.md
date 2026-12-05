@@ -36,6 +36,48 @@ $BIN cancel-all --config config.toml
 退出码：0 正常；1 出错（含实盘启动对账失败）；2 退出时仍有未确认撤销的挂单（日志会逐张列出，需人工检查）。
 Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”。
 
+配置也可以不用文件：`--config` 可换成环境变量 `PREMATCH_CONFIG`（文件路径），或者把整段配置放进 `PREMATCH_CONFIG_TOML`（两者只能用一个）；`--live` / `--dry-run` 对应 `PREMATCH_LIVE=true` / `PREMATCH_DRY_RUN=true`；`LOG_FORMAT=json` 输出一行一条的 JSON 日志。
+
+## 部署到 Railway
+
+仓库根目录的 `Dockerfile` 会被 Railway 自动识别。**仓库是公开的**：真实配置和密钥只放在 Railway 的变量和卷里，不要提交。
+
+> Railway 已弃用 `railway.toml`（Config as Code）：新服务不能用，老服务 2027-01-01 起也不再读取。所以下面的设置都在控制台和变量里完成。
+
+### 一次性设置
+
+1. **New Project → Deploy from GitHub repo**，选 `7CCCCC21X/Go-to-water`，分支 `claude/cool-pascal-h5do2h`。
+2. **先定区域**（服务 Settings → Region）：挂卷之后再换区域要迁移卷、会停机。请确认 Predict.fun 允许从你选的区域访问。
+3. **挂卷，挂载路径 `/data`**。这一步不能省：Railway 保证挂了卷的服务不会同时运行两个部署（重新部署时先停旧的、再起新的）。做市程序绝不能两个实例同时挂单。卷里还放手动赔率文件 `/data/odds.toml`。
+4. **变量**（Variables）：
+
+| 变量 | 值 | 说明 |
+|---|---|---|
+| `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `30` | **必须设**。Railway 默认 0 秒：发 SIGTERM 后立刻强杀，程序来不及全撤（实盘退出时最多等 15 秒撤单回执） |
+| `PREMATCH_CONFIG_TOML` | 整个 config.toml 的内容 | 多行变量：Raw Editor 里直接粘贴，或在输入框里按 Ctrl/Cmd+Enter 换行。手动赔率写 `[manual_odds] path = "/data/odds.toml"` |
+| `ODDS_API_KEY` | The Odds API key | 用 The Odds API 时才需要；建议 Seal |
+| `PREDICT_API_KEY`、`PREDICT_PRIVATE_KEY` | | 实盘才需要。**务必 Seal**（封存后控制台和 API 都读不到值）。用专门的热钱包，只放需要的资金 |
+| `PREMATCH_LIVE` | `true` | 实盘开关。配置里 `engine.mode = "live"` 也要满足，两个都满足才会实盘 |
+| `PREMATCH_DRY_RUN` | `true` | 实盘前先只签名、不发送 |
+
+5. 重启策略用默认的 On Failure 即可；**不要开 Serverless（App Sleeping）**。
+6. 建议设 Watch Paths（Settings → Build）：`src/**`、`Cargo.toml`、`Cargo.lock`、`Dockerfile`，免得改文档也触发部署。每次部署 = 程序重启：旧实例全撤退出，新实例实盘先对账再挂单。
+
+### 日常操作
+
+- **更新手动赔率（不重启）**：装好 Railway CLI 并 `railway link` 到这个项目后，运行 `railway volume files upload odds.toml /odds.toml`（卷里的 `/odds.toml` 就是容器里的 `/data/odds.toml`，第一次可以用 `railway volume files list /` 确认）。程序每 2 秒检查一次，文件静止 0.3 秒后才读，不会读到上传了一半的文件。也可以用 `railway volume browse` 在终端里直接编辑。
+- **改配置**：改 `PREMATCH_CONFIG_TOML` → 部署这次变更 → 程序重启。
+- **看日志**：JSON 日志可以按 `@level:error`、`@level:warn`、`@market:<市场 id>` 过滤。每 30 秒每场一条状态行（阶段、当前报价、净仓、最坏亏损、挂单状态）；报价细节在 debug 级别（`RUST_LOG=info,prematch_mm::engine=debug`）。
+- **紧急停止**：在 Railway 控制台停掉当前部署，程序收到 SIGTERM 会全撤再退出（前提是设了上面的 draining 30 秒）。程序已经没反应时，在本地用同一份配置和密钥运行 `prematch-mm cancel-all`。
+- **上线顺序**和本地一样：paper（不设 `PREMATCH_LIVE`）→ dry-run（`PREMATCH_LIVE` + `PREMATCH_DRY_RUN`）→ 测试网 → 主网小仓位。
+
+本地试跑同一个镜像：
+
+```bash
+docker build -t prematch-mm .
+docker run --rm -v "$PWD/data:/data" -e PREMATCH_CONFIG_TOML="$(cat config.toml)" prematch-mm
+```
+
 ## 架构
 
 ```
@@ -86,7 +128,8 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | 金额计算 | 照官方 SDK；大数量与 Python 大整数结果一致（单元测试） |
 | The Odds API：`x-api-key` 头、盘口级 `last_update` 含义、`/v4/sports` 不计额度、错误码、额度重置 | 对照官方文档 the-odds-api.com |
 | Polymarket WS / Gamma | 照官方 Rust SDK（`polymarket_client_sdk_v2` 0.9.2）源码 |
-| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401、异步取消、链上守卫、模拟盘重复吃单……） | 单元/集成测试，共 130 个 |
+| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401、异步取消、链上守卫、模拟盘重复吃单……） | 单元/集成测试，共 137 个 |
+| 容器镜像 | 本地 Docker 构建并运行：配置来自 `PREMATCH_CONFIG_TOML`、赔率文件在挂载的 `/data`、运行中更新赔率生效、JSON 日志、程序为 PID 1、SIGTERM 全撤后退出码 0 |
 
 **仍需你确认：**
 
@@ -100,6 +143,6 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 ## 运行测试
 
 ```bash
-cargo test                                   # 130 个单元 / 集成测试
+cargo test                                   # 137 个单元 / 集成测试
 cargo clippy --all-targets -- -D warnings
 ```

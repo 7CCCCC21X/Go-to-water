@@ -136,7 +136,7 @@ every = "30m"
 
 [manual_odds]                  # 电竞没有 API 时：从比价网站读数写进文件，保存即生效
 enabled = true
-path = "odds.toml"
+path = "odds.toml"             # Railway 上写 "/data/odds.toml"（卷的挂载路径）
 reload_every = "2s"
 
 [polymarket]

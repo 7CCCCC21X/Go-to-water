@@ -465,6 +465,37 @@ impl AppConfig {
         Self::parse(&text)
     }
 
+    /// 按优先级选配置来源：
+    /// 1. `path`：`--config` 或环境变量 `PREMATCH_CONFIG` 给的文件；
+    /// 2. `inline`：环境变量 `PREMATCH_CONFIG_TOML` 里的整段配置（云平台用：仓库是公开的，
+    ///    真实配置不进 git）；
+    /// 3. 当前目录的 `config.toml`。
+    ///
+    /// 1 和 2 同时给会报错，免得搞不清实际用的是哪一份。
+    pub fn load_from(path: Option<&Path>, inline: Option<&str>) -> Result<Self> {
+        let inline = inline.filter(|s| !s.trim().is_empty());
+        match (path, inline) {
+            (Some(p), Some(_)) => bail!(
+                "同时给了配置文件 {}（--config / PREMATCH_CONFIG）和环境变量 PREMATCH_CONFIG_TOML，只能用一个",
+                p.display()
+            ),
+            (Some(p), None) => Self::load(p),
+            (None, Some(text)) => {
+                Self::parse(text).context("配置来自环境变量 PREMATCH_CONFIG_TOML")
+            }
+            (None, None) => {
+                let p = Path::new("config.toml");
+                if !p.exists() {
+                    bail!(
+                        "没有配置：当前目录没有 config.toml。用 --config 指定文件，或设置环境变量 \
+                         PREMATCH_CONFIG（文件路径）/ PREMATCH_CONFIG_TOML（整段配置内容）"
+                    );
+                }
+                Self::load(p)
+            }
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let mut cfg: AppConfig = toml::from_str(text).context("解析配置")?;
         cfg.schedules
@@ -811,6 +842,27 @@ pub fn merge<T: Serialize + DeserializeOwned>(base: &T, over: &toml::Table) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_source_priority() {
+        // 只有环境变量里的整段配置
+        let cfg = AppConfig::load_from(None, Some(SAMPLE)).unwrap();
+        assert_eq!(cfg.quoter.base_size, 40.0);
+        // 文件
+        let p = std::env::temp_dir().join(format!("prematch-cfg-{}.toml", std::process::id()));
+        std::fs::write(&p, SAMPLE).unwrap();
+        let cfg = AppConfig::load_from(Some(&p), None).unwrap();
+        assert_eq!(cfg.quoter.base_size, 40.0);
+        // 空的环境变量等于没设
+        assert!(AppConfig::load_from(Some(&p), Some("  \n")).is_ok());
+        // 两个都给：报错，不猜
+        let e = AppConfig::load_from(Some(&p), Some(SAMPLE)).unwrap_err();
+        assert!(format!("{e:#}").contains("只能用一个"));
+        std::fs::remove_file(&p).unwrap();
+        // 环境变量里的配置有错：错误信息指明来源
+        let e = AppConfig::load_from(None, Some("[engine]\nmode = 1")).unwrap_err();
+        assert!(format!("{e:#}").contains("PREMATCH_CONFIG_TOML"));
+    }
 
     const SAMPLE: &str = r#"
 [engine]
