@@ -8,6 +8,10 @@
 //! → 对账（[`reconcile`]）→ 发出撤单/下单。任何成交都会让**所有**市场重新评估（全局额度变了）。
 
 use crate::config::{AppConfig, EngineConfig, MarketConfig, Mode};
+use crate::dashboard::{
+    BookView, EngineView, FillView, LevelView, MarketView, OrderView, PositionView, RefView,
+    VenueView, exec_label, finite, side_label, status_label,
+};
 use crate::feeds::RefreshSignal;
 use crate::oms::{Action, OrderStatus, OwnOrder, ReconcileConfig, reconcile};
 use crate::pricing::book::{L2Book, RefSignal, SeriesBuffer};
@@ -251,7 +255,12 @@ pub struct Engine {
     /// 实盘：自家盘口里包含自己的挂单（需要扣掉）。模拟盘的订单不在真实盘口里。
     own_orders_on_book: bool,
     usdt_balance: Option<f64>,
+    /// 最近成交（新的在前），给看板用。
+    recent_fills: VecDeque<FillView>,
 }
+
+/// 看板保留的最近成交条数。
+const RECENT_FILLS: usize = 100;
 
 /// 下单被拒的处理方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +392,7 @@ impl Engine {
             shutting_down: false,
             own_orders_on_book: cfg.engine.mode == Mode::Live,
             usdt_balance: None,
+            recent_fills: VecDeque::new(),
         })
     }
 
@@ -726,6 +736,18 @@ impl Engine {
                 m.position.apply(exec, price, shares, fee);
                 let fair_at_fill = m.last_fused_fair.unwrap_or(price);
                 m.tox.on_fill(&self.tox_cfg, ts, side, fair_at_fill);
+                self.recent_fills.push_front(FillView {
+                    ts,
+                    market: m.id.clone(),
+                    side: side_label(side),
+                    exec: exec_label(exec),
+                    price,
+                    shares,
+                    fee,
+                    fair: fair_at_fill,
+                    edge_cents: side.sign() * (fair_at_fill - price) * 100.0,
+                });
+                self.recent_fills.truncate(RECENT_FILLS);
                 info!(
                     market = %m.id, side = side.label(), ?exec, price, shares,
                     net = m.position.net(), worst = m.position.worst_case_loss(),
@@ -1025,6 +1047,128 @@ impl Engine {
         self.markets.values().map(|m| m.committed()).sum()
     }
 
+    /// 给网页看板的状态快照。
+    pub fn snapshot(&self, now: DateTime<Utc>) -> EngineView {
+        let secs = |t: DateTime<Utc>| (now - t).num_seconds();
+        let markets = self
+            .markets
+            .values()
+            .map(|m| {
+                let (state, reason, plan) = match (&m.last_decision, m.quoter.halted()) {
+                    (_, Some(why)) => ("halted", Some(why.to_string()), None),
+                    (Some(Decision::Quote(p)), None) => ("quoting", None, Some(p)),
+                    (Some(Decision::CancelAll { reason, halt, .. }), None) => (
+                        if *halt { "halted" } else { "cancelled" },
+                        Some(reason.clone()),
+                        None,
+                    ),
+                    (None, None) => ("waiting", None, None),
+                };
+                let level = |l: Option<&crate::strategy::quoter::QuoteLevel>| {
+                    l.map(|l| LevelView {
+                        price: l.price,
+                        size: l.size,
+                    })
+                };
+                let top = m.venue_book.as_ref().map(|b| b.top());
+                let mark_price = m.last_fused_fair.or(m.fair.as_ref().map(|f| f.p));
+                MarketView {
+                    id: m.id.clone(),
+                    sport: m.cfg.sport.clone(),
+                    outcome_a: m.cfg.outcome_a.clone(),
+                    outcome_b: m.cfg.outcome_b.clone(),
+                    start: m.effective_start(),
+                    secs_to_start: (m.effective_start() - now).num_seconds(),
+                    phase: m.phase(now).label(),
+                    state,
+                    reason,
+                    fair: m.fair.as_ref().map(|f| f.p),
+                    fused_fair: m.last_fused_fair,
+                    anchored: m.fair.as_ref().map(|f| f.anchored),
+                    dispersion: m.fair.as_ref().map(|f| f.dispersion),
+                    odds_age_secs: m.fair.as_ref().map(|f| secs(f.as_of)),
+                    books: m
+                        .fair
+                        .as_ref()
+                        .map(|f| {
+                            f.books
+                                .iter()
+                                .map(|b| BookView {
+                                    bookmaker: b.bookmaker.clone(),
+                                    p: finite(b.p),
+                                    margin: finite(b.margin),
+                                    age_secs: b.age_secs,
+                                    anchor: b.anchor,
+                                    used: b.used,
+                                    priced: b.priced,
+                                    note: b.note.clone(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    poly: m.ref_signal.as_ref().map(|r| RefView {
+                        bid: r.bid,
+                        ask: r.ask,
+                        mid: r.mid,
+                        age_secs: secs(m.ref_alive_at.map_or(r.ts, |t| t.max(r.ts))),
+                    }),
+                    poly_usable: m.ref_usable,
+                    venue: VenueView {
+                        bid: top.and_then(|t| t.bid).map(|l| LevelView {
+                            price: l.price,
+                            size: l.size,
+                        }),
+                        ask: top.and_then(|t| t.ask).map(|l| LevelView {
+                            price: l.price,
+                            size: l.size,
+                        }),
+                        age_secs: m.venue_book_at.map(secs),
+                        tradable: m.venue_tradable,
+                        reason: m.venue_status_reason.clone(),
+                    },
+                    our_bid: level(plan.and_then(|p| p.bid.as_ref())),
+                    our_ask: level(plan.and_then(|p| p.ask.as_ref())),
+                    orders: m
+                        .orders
+                        .iter()
+                        .map(|o| OrderView {
+                            side: side_label(o.side),
+                            exec: exec_label(o.exec),
+                            price: o.price,
+                            size: o.size,
+                            filled: o.filled,
+                            status: status_label(o.status),
+                            expires_in_secs: (o.expires_at - now).num_seconds(),
+                        })
+                        .collect(),
+                    position: PositionView {
+                        a: m.position.a,
+                        b: m.position.b,
+                        net: m.position.net(),
+                        cash: m.position.cash,
+                        fees: m.position.fees,
+                        volume: m.position.volume,
+                        fills: m.position.fills,
+                        pnl_if_a: m.position.pnl_if_a_wins(),
+                        pnl_if_b: m.position.pnl_if_b_wins(),
+                        worst_case_loss: m.position.worst_case_loss(),
+                    },
+                    committed: m.committed(),
+                    mark_pnl: mark_price.map(|p| m.position.mark(p)),
+                }
+            })
+            .collect();
+        EngineView {
+            shutting_down: self.shutting_down,
+            committed: self.total_committed(),
+            max_total_loss: self.risk_cfg.max_total_loss,
+            max_event_loss: self.risk_cfg.max_event_loss,
+            usdt_balance: self.usdt_balance,
+            markets,
+            fills: self.recent_fills.iter().cloned().collect(),
+        }
+    }
+
     /// 状态摘要（定期打印）。
     pub fn status_lines(&self, now: DateTime<Utc>) -> Vec<String> {
         let mut out: Vec<String> = self
@@ -1188,6 +1332,63 @@ settlement_verified = true
 
     fn approx(a: Option<f64>, b: f64) -> bool {
         a.is_some_and(|x| (x - b).abs() < 1e-9)
+    }
+
+    #[test]
+    fn dashboard_snapshot_reflects_quotes_fills_and_risk() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        let snap = h.engine.snapshot(t0);
+        assert_eq!(snap.markets[0].state, "waiting");
+        assert!(snap.fills.is_empty());
+
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        let snap = h.engine.snapshot(t0);
+        let m = &snap.markets[0];
+        assert_eq!(m.state, "quoting");
+        assert_eq!(m.phase, "正常");
+        assert_eq!(m.secs_to_start, 5 * 3600);
+        // 两家锚（1.95/1.95 和 1.96/1.97）的加权平均，略高于 0.5
+        assert!(
+            m.fair.is_some_and(|p| (p - 0.5).abs() < 0.005),
+            "{:?}",
+            m.fair
+        );
+        assert!(approx(m.our_bid.map(|l| l.price), 0.48));
+        assert!(approx(m.our_ask.map(|l| l.price), 0.52));
+        assert_eq!(m.orders.len(), 2);
+        assert!(
+            m.orders
+                .iter()
+                .any(|o| o.side == "买 A" && o.status == "在簿")
+        );
+        assert!(
+            m.books
+                .iter()
+                .any(|b| b.bookmaker == "pinnacle" && b.anchor)
+        );
+        assert!(approx(m.poly.as_ref().map(|p| p.mid), 0.5));
+        assert!(m.committed > 0.0);
+        assert!(snap.committed > 0.0 && snap.committed <= snap.max_total_loss);
+
+        // 卖一穿过我们的买价 → 成交出现在最近成交里，持仓随之变化
+        let t1 = t0 + Duration::seconds(5);
+        h.send(reference(t1, 0.45, 0.47, 1000.0), t1);
+        let snap = h.engine.snapshot(t1);
+        assert_eq!(snap.fills.len(), 1);
+        let f = &snap.fills[0];
+        assert_eq!((f.market.as_str(), f.side, f.exec), ("m", "买 A", "买入 A"));
+        assert!((f.shares - 50.0).abs() < 1e-9);
+        let m = &snap.markets[0];
+        assert!((m.position.net - 50.0).abs() < 1e-9);
+        assert_eq!(m.position.fills, 1);
+        assert!(m.position.worst_case_loss > 0.0);
+        assert_eq!(m.state, "cancelled", "漂移过大 → 撤单");
+        assert!(m.reason.is_some());
+        // 能序列化（NaN 之类不会让 JSON 失败）
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(json.contains("\"fills\""));
     }
 
     #[test]

@@ -59,9 +59,29 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 | `PREDICT_API_KEY`、`PREDICT_PRIVATE_KEY` | | 实盘才需要。**务必 Seal**（封存后控制台和 API 都读不到值）。用专门的热钱包，只放需要的资金 |
 | `PREMATCH_LIVE` | `true` | 实盘开关。配置里 `engine.mode = "live"` 也要满足，两个都满足才会实盘 |
 | `PREMATCH_DRY_RUN` | `true` | 实盘前先只签名、不发送 |
+| `DASHBOARD_PASSWORD` | 一串长随机密码（≥ 12 个字符） | 可选：启用网页看板（见下文）。建议 Seal |
 
 5. 重启策略用默认的 On Failure 即可；**不要开 Serverless（App Sleeping）**。
 6. **建议关掉自动部署**（服务 Settings 里 GitHub 自动部署点 Disable）：这个分支上的任何推送（包括以后让 Claude 改代码）都会触发重新部署，也就是在你不知情时重启做市程序。要更新时按 Ctrl/Cmd+K → Deploy Latest Commit 手动部署。如果保留自动部署，至少设 Watch Paths（Settings → Build）：`src/**`、`Cargo.toml`、`Cargo.lock`、`Dockerfile`。每次部署 = 程序重启：旧实例全撤退出，新实例实盘先对账再挂单。
+
+7. 要看网页看板：设 `DASHBOARD_PASSWORD`，然后服务 Settings → Networking → **Generate Domain**（Railway 会自动识别程序监听的端口）。
+
+### 部署后要填的配置（`PREMATCH_CONFIG_TOML` 里）
+
+每场比赛一个 `[[markets]]`，至少要填对这些（`prematch-mm check` 会列出还没填的占位符）：
+
+| 字段 | 说明 |
+|---|---|
+| `id`、`sport`、`schedule`、`start_time`（UTC） | `schedule` 用 `esports` 或 `traditional`（决定开赛前何时收窄、何时只减仓、何时全撤） |
+| `outcome_a`、`outcome_b` | A / B 两队。价格一律是 A 胜的概率 |
+| `settlement_verified = true` | 只有确认 Predict、Polymarket、博彩公司三边的结算规则一致（整场胜负、弃赛、改期）后才改；否则这场不会挂单 |
+| `draw_rule` | 赔率有平局（三路）时必填：`not_a` / `split` / `void` |
+| `[markets.predict]` `market_id`、`token_a`、`token_b` | 来自 `GET /v1/markets/{id}` 的 `outcomes[].onChainId`；实盘启动时会再核对一遍，对不上直接拒绝启动 |
+| `[markets.polymarket]` `slug`（或 `token_a`） | 同一场比赛的 Polymarket 市场，作实时参考价 |
+| 赔率来源（二选一） | 传统体育：`[markets.odds_api]` 的 `sport_key` + `names`（或 `event_id`），并开 `[odds_api] enabled = true`、设 `ODDS_API_KEY`；电竞：手动赔率文件 `/data/odds.toml` |
+| `quoter = { base_size = …, max_net_shares = … }` | 可选：这场的每次挂单数量和净仓上限 |
+
+全局只需要看一遍的：`[risk]` 的 `max_event_loss`（单场最坏亏损）和 `max_total_loss`（全部场次合计），以及实盘的 `[engine] mode = "live"`、`[predict] endpoints_verified`（测试网跑通后才改 `true`；测试网用 `base_url = "https://api-testnet.predict.fun"`、`chain_id = 97`）。
 
 ### 日常操作
 
@@ -71,11 +91,20 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 - **紧急停止**：在 Railway 控制台停掉当前部署，程序收到 SIGTERM 会全撤再退出（前提是设了上面的 draining 30 秒）。程序已经没反应时，在本地用同一份配置和密钥运行 `prematch-mm cancel-all`。
 - **上线顺序**和本地一样：paper（不设 `PREMATCH_LIVE`）→ dry-run（`PREMATCH_LIVE` + `PREMATCH_DRY_RUN`）→ 测试网 → 主网小仓位。
 
+### 网页看板
+
+程序自带一个**只读**看板（不能下单、撤单、改配置）：总览（已承诺最坏亏损 / 全局上限、估值盈亏、成交、USDT 余额、各状态场数），每场一张卡片（报价中 / 已撤单 / 熔断及原因、阶段和倒计时、我方报价 vs Predict 盘口 vs Polymarket vs 公允价、持仓和两种结果下的盈亏、最坏亏损 / 单场上限、挂单、赔率来源），以及最近成交和最近告警。每 2 秒刷新；手机上也能看；浅色 / 深色主题。
+
+- **启用**：设 `DASHBOARD_PASSWORD`（≥ 12 个字符）。程序监听 `$PORT`（Railway 自动注入；本地默认 8080），打开后浏览器弹窗登录，用户名随意、密码就是这个变量。
+- **安全**：看板在公网上，看到密码的人能看到你的持仓和挂单，所以用长随机密码并 Seal；所有页面都要密码（只有 `/healthz` 不要，只回 `ok`）；密码错误会故意延迟；页面禁止被嵌入、不缓存。不想用了就删掉这个变量或删掉 Domain。
+- 程序重启或重新部署时，看板会提示“连接中断”并保留最后一份数据（调暗显示），恢复后自动继续。
+- 本地：`DASHBOARD_PASSWORD=... prematch-mm run --config config.toml`，打开 http://localhost:8080 。
+
 本地试跑同一个镜像：
 
 ```bash
 docker build -t prematch-mm .
-docker run --rm -v "$PWD/data:/data" -e PREMATCH_CONFIG_TOML="$(cat config.toml)" prematch-mm
+docker run --rm -p 8080:8080 -v "$PWD/data:/data" -e PREMATCH_CONFIG_TOML="$(cat config.toml)" -e DASHBOARD_PASSWORD=换成你的长密码 prematch-mm
 ```
 
 ## 架构
@@ -128,7 +157,8 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | 金额计算 | 照官方 SDK；大数量与 Python 大整数结果一致（单元测试） |
 | The Odds API：`x-api-key` 头、盘口级 `last_update` 含义、`/v4/sports` 不计额度、错误码、额度重置 | 对照官方文档 the-odds-api.com |
 | Polymarket WS / Gamma | 照官方 Rust SDK（`polymarket_client_sdk_v2` 0.9.2）源码 |
-| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401、异步取消、链上守卫、模拟盘重复吃单……） | 单元/集成测试，共 137 个 |
+| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401、异步取消、链上守卫、模拟盘重复吃单……） | 单元/集成测试，共 143 个 |
+| 网页看板 | 单元测试（密码校验、每个路径都要密码、安全头、HTTP 端到端、快照内容、告警合并）；浏览器实测桌面 / 手机 / 深色三种布局、严格 CSP 下无报错、停掉程序后显示“连接中断” |
 | 容器镜像 | 本地 Docker 构建并运行：配置来自 `PREMATCH_CONFIG_TOML`、赔率文件在挂载的 `/data`、运行中更新赔率生效、JSON 日志、程序为 PID 1、SIGTERM 全撤后退出码 0 |
 
 **仍需你确认：**
@@ -143,6 +173,6 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 ## 运行测试
 
 ```bash
-cargo test                                   # 137 个单元 / 集成测试
+cargo test                                   # 143 个单元 / 集成测试
 cargo clippy --all-targets -- -D warnings
 ```

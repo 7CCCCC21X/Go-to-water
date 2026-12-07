@@ -6,16 +6,24 @@
 //!   `@level:error`、`@market:xxx` 过滤；容器镜像默认用它。
 //!
 //! 级别过滤照旧用 `RUST_LOG`（默认 info）。
+//!
+//! 另外最近的告警和错误（warn / error）会留一份在内存里（[`Alerts`]），给网页看板显示。
 
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::{Map, Value};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io::IsTerminal;
+use std::sync::{Arc, Mutex};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::registry::LookupSpan;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,19 +47,109 @@ impl LogFormat {
     }
 }
 
-/// 初始化全局日志（只能调用一次）。
-pub fn init(format: LogFormat) {
+/// 初始化全局日志（只能调用一次）。返回最近告警的缓存，给看板用。
+pub fn init(format: LogFormat) -> Alerts {
+    let alerts = Alerts::default();
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    match format {
-        LogFormat::Json => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .event_format(JsonLines)
-            .init(),
-        LogFormat::Text => tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(false)
-            .with_ansi(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
-            .init(),
+    let (json, text) = match format {
+        LogFormat::Json => (
+            Some(tracing_subscriber::fmt::layer().event_format(JsonLines)),
+            None,
+        ),
+        LogFormat::Text => (
+            None,
+            Some(
+                tracing_subscriber::fmt::layer()
+                    .with_target(false)
+                    .with_ansi(
+                        std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+                    ),
+            ),
+        ),
+    };
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(json)
+        .with(text)
+        .with(alerts.clone())
+        .init();
+    alerts
+}
+
+/// 一条告警 / 错误日志。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Alert {
+    pub ts: DateTime<Utc>,
+    /// "warn" | "error"
+    pub level: &'static str,
+    pub market: Option<String>,
+    pub message: String,
+    /// 连续重复的次数（同级别、同市场、同内容的告警合并成一条）。
+    pub count: u32,
+}
+
+/// 最近的告警缓存：同时是一个 tracing 层，记录所有 warn / error 事件。
+#[derive(Clone, Default)]
+pub struct Alerts(Arc<Mutex<VecDeque<Alert>>>);
+
+const MAX_ALERTS: usize = 100;
+
+impl Alerts {
+    /// 最近的 `n` 条，新的在前。
+    pub fn recent(&self, n: usize) -> Vec<Alert> {
+        let q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.iter().take(n).cloned().collect()
+    }
+
+    fn push(&self, a: Alert) {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = q.front_mut()
+            && last.level == a.level
+            && last.market == a.market
+            && last.message == a.message
+        {
+            last.count += 1;
+            last.ts = a.ts;
+            return;
+        }
+        q.push_front(a);
+        q.truncate(MAX_ALERTS);
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Alerts {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let level = *event.metadata().level();
+        // tracing 的级别越详细越“大”：INFO / DEBUG / TRACE 都比 WARN 大
+        if level > Level::WARN {
+            return;
+        }
+        let mut fields = Map::new();
+        event.record(&mut JsonVisitor(&mut fields));
+        fields.retain(|k, _| !k.starts_with("log."));
+        let text = |v: Value| match v {
+            Value::String(s) => s,
+            other => other.to_string(),
+        };
+        let message = fields.remove("message").map(text).unwrap_or_default();
+        let market = fields.remove("market").map(text);
+        // 其余字段附在消息后面，保留上下文
+        let extra: Vec<String> = fields
+            .into_iter()
+            .map(|(k, v)| format!("{k}={}", text(v)))
+            .collect();
+        let message = if extra.is_empty() {
+            message
+        } else {
+            format!("{message}（{}）", extra.join("，"))
+        };
+        self.push(Alert {
+            ts: Utc::now(),
+            level: level_name(level),
+            market,
+            message,
+            count: 1,
+        });
     }
 }
 
@@ -230,6 +328,39 @@ mod tests {
         });
         assert_eq!(lines[0]["x"], "NaN");
         assert_eq!(lines[0]["y"], "inf");
+    }
+
+    #[test]
+    fn alerts_keep_recent_warnings_and_fold_repeats() {
+        let alerts = Alerts::default();
+        let sub = tracing_subscriber::registry().with(alerts.clone());
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!("不记录");
+            tracing::warn!(market = "m1", "盘口过期");
+            tracing::warn!(market = "m1", "盘口过期");
+            tracing::warn!(market = "m2", "盘口过期");
+            tracing::error!(market = "m1", client_id = 7, shares = 2.5, "未知订单的成交");
+        });
+        let r = alerts.recent(10);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].level, "error");
+        assert_eq!(r[0].market.as_deref(), Some("m1"));
+        assert!(r[0].message.starts_with("未知订单的成交（"));
+        assert!(r[0].message.contains("client_id=7"));
+        assert!(r[0].message.contains("shares=2.5"));
+        assert_eq!(r[1].market.as_deref(), Some("m2"));
+        assert_eq!(r[2].count, 2, "连续重复的告警合并");
+        assert_eq!(alerts.recent(1).len(), 1);
+        for _ in 0..(MAX_ALERTS + 20) {
+            alerts.push(Alert {
+                ts: Utc::now(),
+                level: "warn",
+                market: None,
+                message: format!("{}", alerts.recent(1)[0].message.len()),
+                count: 1,
+            });
+        }
+        assert!(alerts.recent(usize::MAX).len() <= MAX_ALERTS);
     }
 
     #[test]

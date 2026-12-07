@@ -12,8 +12,10 @@
 //! - [`venue`]：下单通道（paper 模拟、Predict.fun）
 //! - [`engine`]：事件驱动主循环，把以上模块串起来
 //! - [`logging`]：日志格式（终端文本 / 容器里一行一条 JSON）
+//! - [`dashboard`]：只读网页看板（需要密码）
 
 pub mod config;
+pub mod dashboard;
 pub mod engine;
 pub mod feeds;
 pub mod logging;

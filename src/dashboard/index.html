@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex, nofollow">
+<title>prematch-mm 看板</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body class="viz-root">
+<header class="topbar">
+  <div class="brand">
+    <h1>prematch-mm 看板</h1>
+    <span id="mode" class="badge">…</span>
+  </div>
+  <div class="meta">
+    <span id="conn" class="conn"><span class="ico" aria-hidden="true">○</span> 连接中…</span>
+    <span id="build" class="build"></span>
+    <button id="theme" type="button" class="theme-btn" aria-label="切换浅色 / 深色主题">◐ 自动</button>
+  </div>
+</header>
+<div id="banner" class="banner" role="status" aria-live="polite" hidden></div>
+<main id="app"><p class="empty">正在加载…</p></main>
+<footer class="foot">只读看板 · 每 2 秒刷新 · 时间按本机时区显示 · 价格都是 A 结果的概率价</footer>
+</body>
+</html>

@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use prematch_mm::config::{AppConfig, Mode, PaperFillSource};
+use prematch_mm::dashboard;
 use prematch_mm::engine::{Engine, Event};
 use prematch_mm::feeds::{RefreshSignal, manual, odds_api, polymarket};
 use prematch_mm::logging;
@@ -524,10 +525,17 @@ async fn spawn_paper_venue_books(
     Ok(())
 }
 
-async fn cmd_run(path: Option<PathBuf>, live: bool, dry_run: bool) -> Result<()> {
+async fn cmd_run(
+    path: Option<PathBuf>,
+    live: bool,
+    dry_run: bool,
+    alerts: logging::Alerts,
+) -> Result<()> {
     // 最先注册停机信号（见 shutdown_signal 的说明）
     let mut shutdown = shutdown_signal();
     let cfg = load_config(path)?;
+    // 看板配置有误（例如密码太短）直接报错退出，不带着错误配置运行
+    let dash_cfg = dashboard::DashboardConfig::from_env()?;
     info!(
         version = env!("CARGO_PKG_VERSION"),
         commit = %std::env::var("RAILWAY_GIT_COMMIT_SHA")
@@ -705,6 +713,43 @@ async fn cmd_run(path: Option<PathBuf>, live: bool, dry_run: bool) -> Result<()>
     }
     let fill_source = cfg.engine.paper_fill_source;
 
+    // 网页看板（设置了 DASHBOARD_PASSWORD 才启用）
+    let started_at = Utc::now();
+    let commit: Option<String> = std::env::var("RAILWAY_GIT_COMMIT_SHA")
+        .ok()
+        .map(|s| s.chars().take(7).collect());
+    let mode = match (is_live, dry_run) {
+        (false, _) => "paper",
+        (true, true) => "dry_run",
+        (true, false) => "live",
+    };
+    let snapshot_of = |engine: &Engine| {
+        let now = Utc::now();
+        dashboard::Snapshot {
+            generated_at: now,
+            started_at,
+            version: env!("CARGO_PKG_VERSION"),
+            commit: commit.clone(),
+            mode,
+            engine: engine.snapshot(now),
+            alerts: alerts.recent(50),
+        }
+    };
+    let publisher = match &dash_cfg {
+        Some(d) => {
+            let p = dashboard::start(d).await?;
+            p.publish(&snapshot_of(&engine));
+            info!(addr = %d.addr, "网页看板已启动（需要密码，用户名随意）");
+            Some(p)
+        }
+        None => {
+            info!("网页看板未启用：设置环境变量 DASHBOARD_PASSWORD（至少 12 个字符）即可启用");
+            None
+        }
+    };
+    let mut dash_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    dash_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(
         cfg.engine.tick_ms.max(100),
     ));
@@ -766,6 +811,11 @@ async fn cmd_run(path: Option<PathBuf>, live: bool, dry_run: bool) -> Result<()>
                     info!("{line}");
                 }
             }
+            _ = dash_tick.tick(), if publisher.is_some() => {
+                if let Some(p) = &publisher {
+                    p.publish(&snapshot_of(&engine));
+                }
+            }
         }
     }
 
@@ -793,6 +843,9 @@ async fn cmd_run(path: Option<PathBuf>, live: bool, dry_run: bool) -> Result<()>
     for line in engine.status_lines(Utc::now()) {
         info!("{line}");
     }
+    if let Some(p) = &publisher {
+        p.publish(&snapshot_of(&engine));
+    }
     let left = engine.open_orders();
     if !left.is_empty() {
         error!(
@@ -819,7 +872,7 @@ async fn cmd_run(path: Option<PathBuf>, live: bool, dry_run: bool) -> Result<()>
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    logging::init(logging::LogFormat::from_env()?);
+    let alerts = logging::init(logging::LogFormat::from_env()?);
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Devig {
@@ -844,7 +897,7 @@ async fn main() -> Result<()> {
             config,
             live,
             dry_run,
-        } => cmd_run(config, live, dry_run).await,
+        } => cmd_run(config, live, dry_run, alerts).await,
         Cmd::CancelAll { config } => cmd_cancel_all(config).await,
     }
 }
