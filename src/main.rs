@@ -7,7 +7,8 @@
 //! prematch-mm check --config config.toml                  # 校验配置、显示各场阶段和待处理问题
 //! prematch-mm run --config config.toml                    # 运行（paper 模拟盘）
 //! prematch-mm run --config config.toml --live --dry-run   # 实盘配置，但只打印签名后的下单请求（签名打码）
-//! prematch-mm cancel-all --config config.toml             # 运维：撤掉这些市场在 Predict 上的所有挂单
+//! prematch-mm cancel-all --config config.toml             # 运维：撤掉配置里市场在 Predict 上的所有挂单
+//!                                     [--market <id>]...  #   只撤指定市场；--all-account 撤整个账户
 //! prematch-mm discover --game cs2,dota2 --max-tier 3        # Polymarket 上即将开始的电竞比赛（带比赛等级）
 //! ```
 //!
@@ -134,11 +135,17 @@ enum Cmd {
         #[arg(long, env = "PREMATCH_CONFIG")]
         config: Option<PathBuf>,
     },
-    /// 运维：撤掉这些市场在 Predict 上的所有挂单（需要私钥和 API key）
+    /// 运维：撤掉配置里市场在 Predict 上的所有挂单（含 enabled = false 的市场；需要私钥和 API key）
     CancelAll {
         /// 配置文件（也可用环境变量 PREMATCH_CONFIG；或把整段配置放进 PREMATCH_CONFIG_TOML）
         #[arg(long, env = "PREMATCH_CONFIG")]
         config: Option<PathBuf>,
+        /// 只撤这个市场（配置里的 id；可重复）
+        #[arg(long = "market", value_name = "ID")]
+        markets: Vec<String>,
+        /// 撤掉这个账户在 Predict 上的全部挂单，不管是不是配置里的市场
+        #[arg(long, conflicts_with = "markets")]
+        all_account: bool,
     },
 }
 
@@ -573,27 +580,87 @@ fn cmd_check(path: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_cancel_all(path: Option<PathBuf>) -> Result<()> {
+async fn cmd_cancel_all(path: Option<PathBuf>, only: Vec<String>, all_account: bool) -> Result<()> {
     let cfg = load_config(path)?;
+    // 先核对 --market，再碰私钥和网络
+    for id in &only {
+        match cfg.markets.iter().find(|m| m.id == *id) {
+            None => bail!("配置里没有市场 {id}"),
+            Some(m) if m.predict.is_none() => {
+                bail!("市场 {id} 没配 [markets.predict]，没有可撤的挂单")
+            }
+            Some(_) => {}
+        }
+    }
     let wallet = Arc::new(Wallet::from_env(&cfg.predict.private_key_env)?);
     let rest = PredictRest::new(cfg.predict.clone(), Some(wallet))?;
     if cfg.predict.use_jwt {
         rest.authenticate().await?;
     }
-    let tokens: HashSet<String> = cfg
-        .active_markets()
-        .filter_map(|m| m.predict.as_ref())
-        .flat_map(|p| [p.token_a.trim().to_string(), p.token_b.trim().to_string()])
-        .collect();
-    let r = cancel_all_open(&rest, &tokens).await?;
+    // token → 市场 id：包括 enabled = false 的市场（停用之前挂的单也要能撤）
+    let mut owner: HashMap<String, String> = HashMap::new();
+    for m in &cfg.markets {
+        if !only.is_empty() && !only.contains(&m.id) {
+            continue;
+        }
+        if let Some(p) = &m.predict {
+            for t in [&p.token_a, &p.token_b] {
+                owner.insert(t.trim().to_string(), m.id.clone());
+            }
+        }
+    }
+    let tokens: HashSet<String> = owner.keys().cloned().collect();
+    let scope = if all_account {
+        "整个账户".to_string()
+    } else if only.is_empty() {
+        format!(
+            "配置里的 {} 个市场",
+            cfg.markets.iter().filter(|m| m.predict.is_some()).count()
+        )
+    } else {
+        only.join(", ")
+    };
+    let (found, r) = cancel_all_open(&rest, (!all_account).then_some(&tokens)).await?;
+    for o in &found {
+        let market = owner
+            .get(&o.token_id)
+            .map(String::as_str)
+            .unwrap_or("(不在配置里)");
+        let id = o.id.to_lowercase();
+        let result = if r.removed.contains(&id) {
+            "已撤"
+        } else if r.noop.contains(&id) {
+            "已终结"
+        } else if r.rejected.contains(&id) {
+            "暂时撤不掉"
+        } else if r.invalid.contains(&o.id) || r.invalid.contains(&id) {
+            "无效 id"
+        } else {
+            "没有回执"
+        };
+        info!(
+            market,
+            order_id = %o.id,
+            hash = o.hash.as_deref().unwrap_or(""),
+            token = %o.token_id,
+            status = %o.status,
+            result,
+            "cancel-all"
+        );
+    }
     println!(
-        "已撤 {} 张，已终结 {} 张，暂时撤不掉 {} 张（removal lock）",
+        "范围：{scope}。找到 {} 张挂单：已撤 {} 张，已终结 {} 张，暂时撤不掉 {} 张（removal lock），无效 id {} 张",
+        found.len(),
         r.removed.len(),
         r.noop.len(),
-        r.rejected.len()
+        r.rejected.len(),
+        r.invalid.len()
     );
+    if !r.invalid.is_empty() {
+        println!("无效的订单 id（不属于这个账户或已失效）：{:?}", r.invalid);
+    }
     if !r.rejected.is_empty() {
-        println!("撤不掉的订单：{:?}", r.rejected);
+        println!("撤不掉的订单：{:?}，稍后再运行一次", r.rejected);
         std::process::exit(2);
     }
     Ok(())
@@ -1077,7 +1144,11 @@ async fn main() -> Result<()> {
             live,
             dry_run,
         } => cmd_run(config, live, dry_run, alerts).await,
-        Cmd::CancelAll { config } => cmd_cancel_all(config).await,
+        Cmd::CancelAll {
+            config,
+            markets,
+            all_account,
+        } => cmd_cancel_all(config, markets, all_account).await,
         Cmd::Discover {
             game,
             max_tier,
