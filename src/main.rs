@@ -68,14 +68,20 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "power")]
         method: DevigMethod,
     },
-    /// 给定公允价，算一次报价（手动挂单时用）
+    /// 算一次报价（手动挂单时用）：给公允价，或直接给各家赔率（一步完成去水 + 报价）
     Quote {
-        /// A 结果的公允概率，例如 0.796
-        #[arg(long)]
-        fair: f64,
-        /// 各家去水概率的离散度
-        #[arg(long, default_value_t = 0.01)]
-        dispersion: f64,
+        /// A 结果的公允概率：0.796、79.6% 都可以
+        #[arg(long, conflicts_with = "books")]
+        fair: Option<String>,
+        /// 或者直接给赔率：名字=赔率A,赔率B，可重复，例如 --book pinnacle=1.24,4.40
+        #[arg(long = "book")]
+        books: Vec<String>,
+        /// 用 --book 时的去水方法
+        #[arg(long, value_enum, default_value = "power")]
+        method: DevigMethod,
+        /// 各家去水概率的离散度：0.01 或 1¢（用 --book 时自动算）
+        #[arg(long, default_value = "0.01")]
+        dispersion: String,
         /// 距开赛时间，例如 3h、45m
         #[arg(long, default_value = "6h")]
         tts: String,
@@ -94,11 +100,17 @@ enum Cmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// 校验配置文件
+    /// 上线前体检：配置、运行环境（模式、密钥是否设置、链）、手动赔率文件、每场的数据源和开赛时间
     Check {
         /// 配置文件（也可用环境变量 PREMATCH_CONFIG；或把整段配置放进 PREMATCH_CONFIG_TOML）
         #[arg(long, env = "PREMATCH_CONFIG")]
         config: Option<PathBuf>,
+        /// 有任何需要处理的项就以非 0 退出（上线前脚本卡点用）
+        #[arg(long)]
+        strict: bool,
+        /// 联网（只读）核对 Predict / Polymarket 上的市场：队名、token、开赛时间、精度费率
+        #[arg(long)]
+        fetch: bool,
     },
     /// 运行做市引擎
     Run {
@@ -144,6 +156,23 @@ enum Cmd {
         /// 解除全部市场
         #[arg(long, conflicts_with = "markets")]
         all: bool,
+        /// 配置文件（也可用环境变量 PREMATCH_CONFIG；或把整段配置放进 PREMATCH_CONFIG_TOML）
+        #[arg(long, env = "PREMATCH_CONFIG")]
+        config: Option<PathBuf>,
+        /// 写给哪个模式的状态文件：live / paper / dry_run。不填按配置的 engine.mode
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// 运维：人工暂停某场（撤单、熔断并写进状态文件，之后用 unhalt 恢复）；运行中的程序几秒内处理
+    Halt {
+        /// 要暂停的市场 id（可以写多个）
+        markets: Vec<String>,
+        /// 暂停全部市场
+        #[arg(long, conflicts_with = "markets")]
+        all: bool,
+        /// 原因（写进日志和看板）
+        #[arg(long, default_value = "运维要求暂停")]
+        reason: String,
         /// 配置文件（也可用环境变量 PREMATCH_CONFIG；或把整段配置放进 PREMATCH_CONFIG_TOML）
         #[arg(long, env = "PREMATCH_CONFIG")]
         config: Option<PathBuf>,
@@ -232,85 +261,178 @@ fn cmd_devig(odds: Option<String>, books: Vec<String>, method: DevigMethod) -> R
         println!("\n提示：比例去水在强弱悬殊时高估冷门；二路盘 Shin 与加法完全相同。");
     }
     if !books.is_empty() {
-        let now = Utc::now();
-        let mut quotes = Vec::new();
-        for b in &books {
-            let (name, o) = b
-                .split_once('=')
-                .with_context(|| format!("格式应为 名字=赔率A,赔率B: {b}"))?;
-            let odds = parse_odds_list(o)?;
-            if odds.len() != 2 {
-                bail!("--book 只支持二路赔率（三路请在配置里用 draw_rule）: {b}");
-            }
-            quotes.push(BookQuote {
-                bookmaker: name.trim().to_lowercase(),
-                odds,
-                as_of: now,
-                source: "cli".into(),
-            });
-        }
-        let cfg = ConsensusConfig {
-            method,
-            ..Default::default()
-        };
-        let fv =
-            consensus(&quotes, &cfg, now, None).context("没有可用的报价（抽水/偏离过滤后为空）")?;
-        println!(
-            "{:<16}{:>10}{:>10}{:>8}  备注",
-            "公司", "A 概率", "抽水", "权重"
-        );
-        for b in &fv.books {
-            println!(
-                "{:<16}{:>10}{:>10}{:>8.1}  {}{}",
-                b.bookmaker,
-                if b.p.is_finite() {
-                    pct(b.p)
-                } else {
-                    "-".into()
-                },
-                if b.margin.is_finite() {
-                    pct(b.margin)
-                } else {
-                    "-".into()
-                },
-                b.weight,
-                if b.anchor { "[锚] " } else { "" },
-                b.note.clone().unwrap_or_default()
-            );
-        }
-        println!(
-            "\n公允价（{}）：A {}  B {}   离散度 {:.2}¢   {}",
-            method.name(),
-            pct(fv.p),
-            pct(1.0 - fv.p),
-            fv.dispersion * 100.0,
-            if fv.anchored {
-                "以锐庄为锚"
-            } else {
-                "无锐庄，按加权中位数"
-            }
-        );
+        books_consensus(&books, method)?;
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_quote(
-    fair: f64,
-    dispersion: f64,
+/// `--book 名字=赔率A,赔率B` → 报价列表。
+fn parse_books(books: &[String], now: chrono::DateTime<Utc>) -> Result<Vec<BookQuote>> {
+    let mut quotes = Vec::new();
+    for b in books {
+        let (name, o) = b
+            .split_once('=')
+            .with_context(|| format!("格式应为 名字=赔率A,赔率B: {b}"))?;
+        let odds = parse_odds_list(o)?;
+        if odds.len() != 2 {
+            bail!("--book 只支持二路赔率（三路请在配置里用 draw_rule）: {b}");
+        }
+        if odds.iter().any(|x| !x.is_finite() || *x <= 1.0) {
+            bail!("赔率必须是大于 1 的十进制赔率: {b}");
+        }
+        quotes.push(BookQuote {
+            bookmaker: name.trim().to_lowercase(),
+            odds,
+            as_of: now,
+            source: "cli".into(),
+        });
+    }
+    Ok(quotes)
+}
+
+/// 多家赔率 → 去水表 + 公允价（打印），返回公允价。
+fn books_consensus(books: &[String], method: DevigMethod) -> Result<FairValue> {
+    let now = Utc::now();
+    let quotes = parse_books(books, now)?;
+    let cfg = ConsensusConfig {
+        method,
+        ..Default::default()
+    };
+    let fv = consensus(&quotes, &cfg, now, None)
+        .context("没有可用的报价（抽水/偏离过滤后为空，或来源之间分歧太大、没有多数）")?;
+    println!(
+        "{:<16}{:>10}{:>10}{:>8}  备注",
+        "公司", "A 概率", "抽水", "权重"
+    );
+    for b in &fv.books {
+        // 没有参与定价的公司不显示权重，免得以为它被算进去了
+        let (weight, note) = if b.priced {
+            (
+                format!("{:>8.1}", b.weight),
+                b.note.clone().unwrap_or_default(),
+            )
+        } else if b.used && fv.anchored && !b.anchor {
+            (
+                format!("{:>8}", "-"),
+                "未计入（有锐庄锚时只用锚定价，软庄只做校验）".to_string(),
+            )
+        } else {
+            (
+                format!("{:>8}", "-"),
+                b.note.clone().unwrap_or_else(|| "未计入".into()),
+            )
+        };
+        println!(
+            "{:<16}{:>10}{:>10}{weight}  {}{note}",
+            b.bookmaker,
+            if b.p.is_finite() {
+                pct(b.p)
+            } else {
+                "-".into()
+            },
+            if b.margin.is_finite() {
+                pct(b.margin)
+            } else {
+                "-".into()
+            },
+            if b.anchor { "[锚] " } else { "" },
+        );
+    }
+    println!(
+        "\n公允价（{}）：A {}  B {}   离散度 {:.2}¢   {}",
+        method.name(),
+        pct(fv.p),
+        pct(1.0 - fv.p),
+        fv.dispersion * 100.0,
+        if fv.anchored {
+            "以锐庄为锚"
+        } else {
+            "无锐庄，按加权中位数"
+        }
+    );
+    Ok(fv)
+}
+
+/// 概率参数：0.7933、79.33%、79.33（大于 1 按百分比理解）都可以。
+fn parse_prob(s: &str, what: &str) -> Result<f64> {
+    let t = s.trim();
+    let (num, percent) = match t.strip_suffix('%') {
+        Some(n) => (n.trim(), true),
+        None => (t, false),
+    };
+    let v: f64 = num
+        .parse()
+        .with_context(|| format!("{what} 不是数字：{s}"))?;
+    let p = if percent || v > 1.0 { v / 100.0 } else { v };
+    if !(p > 0.0 && p < 1.0) {
+        bail!("{what} 必须在 0 和 1 之间（或 0%–100%），当前 {s}");
+    }
+    Ok(p)
+}
+
+/// 离散度：0.0013 或 0.13¢。
+fn parse_dispersion(s: &str) -> Result<f64> {
+    let t = s.trim();
+    let v = match t.strip_suffix('¢') {
+        Some(n) => n.trim().parse::<f64>().map(|x| x / 100.0),
+        None => t.parse::<f64>(),
+    }
+    .with_context(|| format!("--dispersion 不是数字：{s}"))?;
+    if !(0.0..0.5).contains(&v) {
+        bail!("--dispersion 必须是 0 到 0.5 之间的数（或 0¢–50¢），当前 {s}");
+    }
+    Ok(v)
+}
+
+struct QuoteArgs {
+    fair: Option<String>,
+    books: Vec<String>,
+    method: DevigMethod,
+    dispersion: String,
     tts: String,
     net: f64,
     best_bid: Option<f64>,
     best_ask: Option<f64>,
-    schedule: String,
-    config: Option<PathBuf>,
-) -> Result<()> {
-    if !(fair > 0.0 && fair < 1.0) {
-        bail!("--fair 必须在 0 和 1 之间（概率），当前 {fair}");
+}
+
+fn cmd_quote(args: QuoteArgs, schedule: String, config: Option<PathBuf>) -> Result<()> {
+    let QuoteArgs {
+        fair,
+        books,
+        method,
+        dispersion,
+        tts,
+        net,
+        best_bid,
+        best_ask,
+    } = args;
+    if !net.is_finite() {
+        bail!("--net 必须是有限的数（股数，正数 = 多 A），当前 {net}");
     }
-    if !(dispersion.is_finite() && dispersion >= 0.0) {
-        bail!("--dispersion 不能为负");
+    for (name, v) in [("--best-bid", best_bid), ("--best-ask", best_ask)] {
+        if let Some(p) = v
+            && !(p > 0.0 && p < 1.0)
+        {
+            bail!("{name} 必须在 0 和 1 之间，当前 {p}");
+        }
     }
+    if let (Some(b), Some(a)) = (best_bid, best_ask)
+        && b >= a
+    {
+        bail!("--best-bid {b} 不低于 --best-ask {a}：盘口倒挂，请检查");
+    }
+    let (fair, dispersion) = match (fair, books.is_empty()) {
+        (Some(f), true) => (parse_prob(&f, "--fair")?, parse_dispersion(&dispersion)?),
+        (None, false) => {
+            let fv = books_consensus(&books, method)?;
+            println!();
+            (fv.p, fv.dispersion)
+        }
+        (None, true) => {
+            bail!("请给 --fair 0.796（或 79.6%），或者用 --book 名字=赔率A,赔率B 直接给赔率")
+        }
+        (Some(_), false) => unreachable!("clap 已保证 --fair 与 --book 不同时出现"),
+    };
     let now = Utc::now();
     let (qcfg, sched) = match config {
         Some(p) => {
@@ -382,18 +504,35 @@ fn cmd_quote(
                 p.reservation,
                 p.half_spread * 100.0
             );
+            let mut locked = 0.0;
             match p.bid {
-                Some(l) => println!("买 A：{:.3} × {}（= 买入 A 结果）", l.price, l.size),
+                Some(l) => {
+                    let usdt = l.price * l.size;
+                    locked += usdt;
+                    println!(
+                        "买 A：{:.3} × {} 股（= 买入 A 结果，锁 {usdt:.2} USDT）",
+                        l.price, l.size
+                    )
+                }
                 None => println!("买 A：不挂"),
             }
             match p.ask {
-                Some(l) => println!(
-                    "卖 A：{:.3} × {}（= 买入 B 结果 @ {:.3}）",
-                    l.price,
-                    l.size,
-                    1.0 - l.price
-                ),
+                Some(l) => {
+                    let usdt = (1.0 - l.price) * l.size;
+                    locked += usdt;
+                    println!(
+                        "卖 A：{:.3} × {} 股（= 买入 B 结果 @ {:.3}，锁 {usdt:.2} USDT）",
+                        l.price,
+                        l.size,
+                        1.0 - l.price
+                    )
+                }
                 None => println!("卖 A：不挂"),
+            }
+            if locked > 0.0 {
+                println!(
+                    "两边挂单合计锁定 {locked:.2} USDT（实盘还要扣除 collateral_reserve 的保留部分）"
+                );
             }
             for n in p.notes {
                 println!("  · {n}");
@@ -541,29 +680,218 @@ async fn cmd_discover(
     Ok(())
 }
 
-fn cmd_check(path: Option<PathBuf>) -> Result<()> {
+/// 北京时间（+08:00）显示，方便对照赛程网站。
+fn beijing(t: chrono::DateTime<Utc>) -> String {
+    t.with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).expect("合法偏移"))
+        .format("%m-%d %H:%M")
+        .to_string()
+}
+
+fn env_set(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
+}
+
+/// 上线前体检。只读：不签名、不下单；`--fetch` 时会联网读 Predict / Polymarket 的市场信息。
+async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<()> {
     let cfg = load_config(path)?;
     let now = Utc::now();
+    let mut issues: Vec<String> = cfg.lint();
+
+    // —— 运行环境 ——
+    let live_env = std::env::var("PREMATCH_LIVE")
+        .ok()
+        .map(|v| parse_switch(&v))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("PREMATCH_LIVE {e}"))?
+        .unwrap_or(false);
+    let dry_env = std::env::var("PREMATCH_DRY_RUN")
+        .ok()
+        .map(|v| parse_switch(&v))
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("PREMATCH_DRY_RUN {e}"))?
+        .unwrap_or(false);
+    let is_live = cfg.engine.mode == Mode::Live;
+    let mode = match (is_live, live_env, dry_env) {
+        (false, true, _) => {
+            issues.push(
+                "设了 PREMATCH_LIVE，但配置 engine.mode 不是 \"live\"：run 会拒绝启动".into(),
+            );
+            "模拟盘（paper）"
+        }
+        (false, false, _) => "模拟盘（paper）",
+        (true, false, _) => "实盘配置，但没设 PREMATCH_LIVE（或 run --live）：run 会拒绝启动",
+        (true, true, true) => "实盘 dry-run（只签名、不发送）",
+        (true, true, false) => "实盘（真钱）",
+    };
+    println!("运行环境");
+    println!("  生效模式：{mode}");
+    let need_keys = is_live;
+    let show = |name: &str, needed: bool| {
+        let set = env_set(name);
+        let state = match (set, needed) {
+            (true, _) => "已设置",
+            (false, true) => "缺失（必须）",
+            (false, false) => "未设置",
+        };
+        println!("  {name}：{state}");
+        !set && needed
+    };
+    if show(
+        &cfg.predict.api_key_env,
+        need_keys && cfg.predict.base_url.contains("api.predict.fun"),
+    ) {
+        issues.push(format!(
+            "实盘需要环境变量 {}（主网每个请求都要 API key）",
+            cfg.predict.api_key_env
+        ));
+    }
+    if show(&cfg.predict.private_key_env, need_keys) {
+        issues.push(format!("实盘需要环境变量 {}", cfg.predict.private_key_env));
+    }
+    if show(&cfg.odds_api.api_key_env, cfg.odds_api.enabled) {
+        issues.push(format!(
+            "odds_api 已启用，但没设环境变量 {}",
+            cfg.odds_api.api_key_env
+        ));
+    }
+    show("DASHBOARD_PASSWORD", false);
+    let state_file = configured_state_file(&cfg);
     println!(
-        "配置有效：模式 {:?}，{} 场比赛",
-        cfg.engine.mode,
-        cfg.markets.len()
+        "  状态文件：{}",
+        state_file.as_ref().map_or(
+            "未设置（重启后熔断和已实现盈亏不会保留）".into(),
+            |p| p.display().to_string()
+        )
+    );
+    let chain_name = match cfg.predict.chain_id {
+        56 => "BNB 主网",
+        97 => "BNB 测试网",
+        _ => "其他链",
+    };
+    let rpc = cfg
+        .predict
+        .effective_rpc_url()
+        .unwrap_or_else(|e| format!("（{e}）"));
+    println!("  链：{} {chain_name}，RPC {rpc}", cfg.predict.chain_id);
+    let testnet_api = cfg.predict.base_url.contains("testnet");
+    if (cfg.predict.chain_id == 97) != testnet_api {
+        issues.push(format!(
+            "predict.chain_id = {} 与 base_url {} 不是同一个网络（测试网用 https://api-testnet.predict.fun 和 97）",
+            cfg.predict.chain_id, cfg.predict.base_url
+        ));
+    }
+
+    // —— 手动赔率文件 ——
+    let names: HashMap<String, manual::MarketNames> = cfg
+        .active_markets()
+        .map(|m| {
+            (
+                m.id.clone(),
+                manual::MarketNames {
+                    a: m.outcome_a.clone(),
+                    b: m.outcome_b.clone(),
+                },
+            )
+        })
+        .collect();
+    let mut manual_quotes: manual::QuotesByMarket = Default::default();
+    if cfg.manual_odds.enabled {
+        println!("\n手动赔率文件 {}", cfg.manual_odds.path);
+        match std::fs::read_to_string(&cfg.manual_odds.path) {
+            Err(e) => {
+                println!("  ✗ 读不到：{e}");
+                issues.push(format!("手动赔率文件 {} 读不到：{e}", cfg.manual_odds.path));
+            }
+            Ok(text) => {
+                let saved_at = std::fs::metadata(&cfg.manual_odds.path)
+                    .and_then(|m| m.modified())
+                    .map(chrono::DateTime::<Utc>::from)
+                    .unwrap_or(now);
+                match manual::parse(&text, saved_at, now, &names) {
+                    Err(e) => {
+                        println!("  ✗ {e:#}");
+                        issues.push(format!("手动赔率文件有误：{e:#}"));
+                    }
+                    Ok((map, notes)) => {
+                        for n in notes {
+                            println!("  · {n}");
+                        }
+                        let max_age = chrono::Duration::seconds(cfg.consensus.max_age_secs as i64);
+                        for (id, qs) in &map {
+                            let newest = qs.iter().map(|q| q.as_of).max().unwrap_or(saved_at);
+                            println!(
+                                "  ✓ {id}：{} 条（{}），最新读数距今 {}",
+                                qs.len(),
+                                qs.iter()
+                                    .map(|q| q.bookmaker.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("、"),
+                                format_duration(now - newest)
+                            );
+                            if now - newest > max_age {
+                                issues.push(format!(
+                                    "{id}：手动赔率最新读数已经 {}，超过 consensus.max_age_secs，不会被使用",
+                                    format_duration(now - newest)
+                                ));
+                            }
+                        }
+                        manual_quotes = map;
+                    }
+                }
+            }
+        }
+    }
+
+    // —— 比赛 ——
+    println!(
+        "\n比赛（{} 场，启用 {} 场）",
+        cfg.markets.len(),
+        cfg.active_markets().count()
     );
     for m in &cfg.markets {
         let s = cfg.schedule_for(m)?;
         let q = cfg.quoter_for(m)?;
+        let enabled = m.enabled != Some(false);
+        let mut sources: Vec<String> = Vec::new();
+        if cfg.odds_api.enabled && m.odds_api.is_some() {
+            sources.push("odds_api".into());
+        }
+        if cfg.manual_odds.enabled
+            && let Some(qs) = manual_quotes.get(&m.id)
+        {
+            sources.push(format!("手动赔率({}条)", qs.len()));
+        }
+        let poly_ok = m.polymarket.as_ref().is_some_and(|p| {
+            p.token_a.is_some()
+                || p.slug
+                    .as_deref()
+                    .is_some_and(|s| !prematch_mm::config::is_placeholder(s))
+        });
+        if cfg.polymarket.enabled && poly_ok {
+            sources.push("polymarket".into());
+        }
+        let predict_ok = m
+            .predict
+            .as_ref()
+            .is_some_and(|p| !prematch_mm::config::is_placeholder(&p.market_id));
+        if predict_ok {
+            sources.push("predict".into());
+        }
+        let tts = m.start_time - now;
         println!(
-            "- {}{} [{}] {} vs {} | 开赛 {} | 阶段 {} | tick {} | 每次 {} 股 | 净仓上限 {} | 结算规则已核对: {} | 数据源: {}{}{}",
+            "- {}{} [{}] {} vs {} | 开赛 {} UTC（北京 {}，{}） | 阶段 {} | tick {} | 每次 {} 股 | 净仓上限 {} | 结算规则已核对：{} | 数据源：{}",
             m.id,
-            if m.enabled == Some(false) {
-                "（已停用）"
-            } else {
-                ""
-            },
+            if enabled { "" } else { "（已停用）" },
             m.sport,
             m.outcome_a,
             m.outcome_b,
-            m.start_time,
+            m.start_time.format("%m-%d %H:%M"),
+            beijing(m.start_time),
+            if tts >= chrono::Duration::zero() {
+                format!("还有 {}", format_duration(tts))
+            } else {
+                format!("已开赛 {}", format_duration(-tts))
+            },
             s.phase(m.start_time, now).label(),
             q.tick,
             q.base_size,
@@ -573,27 +901,227 @@ fn cmd_check(path: Option<PathBuf>) -> Result<()> {
             } else {
                 "否（不会挂单）"
             },
-            if m.odds_api.is_some() {
-                "odds_api "
+            if sources.is_empty() {
+                "无".to_string()
             } else {
-                ""
+                sources.join(" ")
             },
-            if m.polymarket.is_some() {
-                "polymarket "
-            } else {
-                ""
-            },
-            if m.predict.is_some() { "predict" } else { "" },
         );
-    }
-    let lint = cfg.lint();
-    if !lint.is_empty() {
-        println!("\n需要处理：");
-        for w in lint {
-            println!("  ⚠ {w}");
+        if !enabled {
+            continue;
+        }
+        let has_odds = sources
+            .iter()
+            .any(|x| x == "odds_api" || x.starts_with("手动赔率"));
+        let lint_said = issues
+            .iter()
+            .any(|w| w.starts_with(&format!("{}: 没有赔率来源", m.id)));
+        if !has_odds && !lint_said {
+            issues.push(format!(
+                "{}：没有可用的赔率来源（odds_api 没开 / 手动赔率文件里没有这场），这场不会挂单",
+                m.id
+            ));
+        }
+        if tts < chrono::Duration::zero() {
+            issues.push(format!(
+                "{}：开赛时间已过（{} UTC）",
+                m.id,
+                m.start_time.format("%Y-%m-%d %H:%M")
+            ));
         }
     }
+
+    if fetch {
+        check_fetch(&cfg, now, &mut issues).await;
+    }
+
+    if issues.is_empty() {
+        println!("\n没有发现问题");
+        return Ok(());
+    }
+    println!("\n需要处理（{} 项）：", issues.len());
+    for w in &issues {
+        println!("  ⚠ {w}");
+    }
+    if strict {
+        bail!("--strict：有 {} 项需要处理", issues.len());
+    }
     Ok(())
+}
+
+/// `check --fetch`：只读联网，对照 Predict / Polymarket 上的市场信息和配置（不签名、不下单）。
+async fn check_fetch(cfg: &AppConfig, now: chrono::DateTime<Utc>, issues: &mut Vec<String>) {
+    println!("\n联网核对（只读）");
+    let rest = match PredictRest::new(cfg.predict.clone(), None) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            println!("  Predict：{e:#}");
+            None
+        }
+    };
+    let mainnet = cfg.predict.base_url.contains("api.predict.fun")
+        && !cfg.predict.base_url.contains("testnet");
+    let can_predict = rest.is_some() && (!mainnet || env_set(&cfg.predict.api_key_env));
+    if rest.is_some() && !can_predict {
+        println!(
+            "  Predict 主网需要 API key：设置 {} 后再试（这一步跳过）",
+            cfg.predict.api_key_env
+        );
+    }
+    for m in cfg.active_markets() {
+        println!("- {}（{} vs {}）", m.id, m.outcome_a, m.outcome_b);
+        if let (Some(p), Some(rest)) = (&m.predict, rest.as_ref().filter(|_| can_predict)) {
+            if prematch_mm::config::is_placeholder(&p.market_id) {
+                println!("  Predict：market_id 还是占位符");
+            } else {
+                match rest.market(p.market_id.trim()).await {
+                    Err(e) => {
+                        println!("  Predict：读取市场 {} 失败：{e}", p.market_id);
+                        issues.push(format!(
+                            "{}：读取 Predict 市场 {} 失败：{e}",
+                            m.id, p.market_id
+                        ));
+                    }
+                    Ok(meta) => {
+                        let d = meta.get("data").unwrap_or(&meta);
+                        let outcomes: Vec<(String, String)> = d
+                            .get("outcomes")
+                            .and_then(|x| x.as_array())
+                            .into_iter()
+                            .flatten()
+                            .map(|o| {
+                                let s = |k: &str| {
+                                    o.get(k)
+                                        .map(|v| {
+                                            v.as_str()
+                                                .map(String::from)
+                                                .unwrap_or_else(|| v.to_string())
+                                        })
+                                        .unwrap_or_default()
+                                };
+                                (s("name"), s("onChainId"))
+                            })
+                            .collect();
+                        println!(
+                            "  Predict：结果 {}；精度 {}；费率 {} bps；状态 {} / {}",
+                            outcomes
+                                .iter()
+                                .map(|(n, _)| n.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" / "),
+                            d.get("decimalPrecision")
+                                .map_or("-".into(), |v| v.to_string()),
+                            d.get("feeRateBps").map_or("-".into(), |v| v.to_string()),
+                            d.get("tradingStatus").map_or("-".into(), |v| v.to_string()),
+                            d.get("status").map_or("-".into(), |v| v.to_string()),
+                        );
+                        let find = |name: &str| {
+                            let want = prematch_mm::feeds::normalize_name(name);
+                            outcomes
+                                .iter()
+                                .find(|(n, _)| prematch_mm::feeds::normalize_name(n) == want)
+                                .map(|(_, id)| id.clone())
+                        };
+                        match (find(&m.outcome_a), find(&m.outcome_b)) {
+                            (Some(a), Some(b)) => {
+                                let same = a == p.token_a.trim() && b == p.token_b.trim();
+                                if same {
+                                    println!("  ✓ token_a / token_b 与 Predict 一致");
+                                } else {
+                                    println!("  ✗ token 和 Predict 对不上，应为：");
+                                    println!("      token_a = \"{a}\"   # {}", m.outcome_a);
+                                    println!("      token_b = \"{b}\"   # {}", m.outcome_b);
+                                    issues.push(format!("{}：predict.token_a / token_b 与交易所不一致（见上面的建议值）", m.id));
+                                }
+                            }
+                            _ => {
+                                println!(
+                                    "  ✗ Predict 的结果名字和配置的队名（{} / {}）对不上",
+                                    m.outcome_a, m.outcome_b
+                                );
+                                issues.push(format!(
+                                    "{}：Predict 结果名字与 outcome_a / outcome_b 对不上",
+                                    m.id
+                                ));
+                            }
+                        }
+                        if let Ok(tick) = cfg.quoter_for(m).map(|q| q.tick)
+                            && let Some(mut pm) = PredictMarket::from_config(m, tick)
+                            && let Err(e) = pm.apply_meta(&meta)
+                        {
+                            println!("  ✗ 启动核对会失败：{e:#}");
+                            issues.push(format!("{}：{e:#}", m.id));
+                        }
+                    }
+                }
+            }
+        }
+        if cfg.polymarket.enabled
+            && let Some(pm) = &m.polymarket
+            && let Some(slug) = pm
+                .slug
+                .as_deref()
+                .filter(|s| !prematch_mm::config::is_placeholder(s))
+        {
+            match polymarket::fetch_gamma_market(&cfg.polymarket, slug).await {
+                Err(e) => {
+                    println!("  Polymarket：读取 {slug} 失败：{e:#}");
+                    issues.push(format!("{}：读取 Polymarket {slug} 失败", m.id));
+                }
+                Ok(g) => {
+                    let name_a = pm
+                        .outcome_a_name
+                        .clone()
+                        .unwrap_or_else(|| m.outcome_a.clone());
+                    println!(
+                        "  Polymarket：结果 {}；开赛 {}；{}；等级 {}{}",
+                        g.outcomes.join(" / "),
+                        g.game_start.map_or("-".into(), |t| format!(
+                            "{} UTC（北京 {}）",
+                            t.format("%m-%d %H:%M"),
+                            beijing(t)
+                        )),
+                        match g.usable() {
+                            Ok(()) => "可用".to_string(),
+                            Err(e) => e,
+                        },
+                        g.meta.tier.map_or("-".into(), |t| t.to_string()),
+                        g.meta.label().map_or(String::new(), |l| format!("（{l}）")),
+                    );
+                    match g.token_for(&name_a) {
+                        Some(t) => {
+                            if pm.token_a.as_deref().is_some_and(|x| x.trim() != t) {
+                                println!("  ✗ polymarket.token_a 与 Gamma 不一致，应为 \"{t}\"");
+                                issues
+                                    .push(format!("{}：polymarket.token_a 与 Gamma 不一致", m.id));
+                            } else {
+                                println!("  ✓ Polymarket 结果「{name_a}」对应 token {t}");
+                            }
+                        }
+                        None => {
+                            println!(
+                                "  ✗ Polymarket 结果里没有「{name_a}」（可用 outcome_a_name 指定）"
+                            );
+                            issues.push(format!("{}：Polymarket 结果里没有「{name_a}」", m.id));
+                        }
+                    }
+                    if let Some(gs) = g.game_start {
+                        let diff = (gs - m.start_time).num_minutes();
+                        if diff.abs() > cfg.engine.start_time_tolerance.num_minutes() {
+                            println!("  ⚠ 配置的开赛时间和 Polymarket 相差 {diff} 分钟");
+                            issues.push(format!(
+                                "{}：start_time 和 Polymarket 相差 {diff} 分钟（时区写错？）",
+                                m.id
+                            ));
+                        }
+                        if gs < now {
+                            println!("  ⚠ Polymarket 显示已经开赛");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn cmd_cancel_all(path: Option<PathBuf>, only: Vec<String>, all_account: bool) -> Result<()> {
@@ -626,15 +1154,21 @@ async fn cmd_cancel_all(path: Option<PathBuf>, only: Vec<String>, all_account: b
         }
     }
     let tokens: HashSet<String> = owner.keys().cloned().collect();
+    let disabled = cfg
+        .markets
+        .iter()
+        .filter(|m| m.predict.is_some() && m.enabled == Some(false))
+        .filter(|m| only.is_empty() || only.contains(&m.id))
+        .count();
     let scope = if all_account {
         "整个账户".to_string()
     } else if only.is_empty() {
         format!(
-            "配置里的 {} 个市场",
+            "配置里的 {} 个市场（含 {disabled} 个已停用）",
             cfg.markets.iter().filter(|m| m.predict.is_some()).count()
         )
     } else {
-        only.join(", ")
+        format!("{}（含 {disabled} 个已停用）", only.join(", "))
     };
     let (found, r) = cancel_all_open(&rest, (!all_account).then_some(&tokens)).await?;
     for o in &found {
@@ -675,6 +1209,33 @@ async fn cmd_cancel_all(path: Option<PathBuf>, only: Vec<String>, all_account: b
     if !r.invalid.is_empty() {
         println!("无效的订单 id（不属于这个账户或已失效）：{:?}", r.invalid);
     }
+    // 撤完再查一次：告诉用户现在线上还剩几张（同样的范围）
+    match rest.open_orders().await {
+        Ok(left) => {
+            let left: Vec<_> = left
+                .into_iter()
+                .filter(|o| all_account || tokens.contains(&o.token_id))
+                .collect();
+            println!("当前线上剩余 OPEN 挂单：{} 张", left.len());
+            for o in &left {
+                println!(
+                    "  {} | 交易所 id {} | token {} | {}",
+                    owner
+                        .get(&o.token_id)
+                        .map(String::as_str)
+                        .unwrap_or("(不在配置里)"),
+                    o.id,
+                    o.token_id,
+                    o.status
+                );
+            }
+            if !left.is_empty() {
+                println!("还有挂单没撤掉（可能在 removal lock 里），稍后再运行一次");
+                std::process::exit(EXIT_ORDERS_LEFT);
+            }
+        }
+        Err(e) => println!("复查剩余挂单失败：{e}（请到 Predict 网页确认）"),
+    }
     if !r.rejected.is_empty() {
         println!("撤不掉的订单：{:?}，稍后再运行一次", r.rejected);
         std::process::exit(EXIT_ORDERS_LEFT);
@@ -695,6 +1256,53 @@ fn configured_state_file(cfg: &AppConfig) -> Option<PathBuf> {
 /// 退出码：仍有订单没确认撤掉（与 clap 的参数错误 2 区分开）。
 const EXIT_ORDERS_LEFT: i32 = 10;
 
+/// 运维命令要操作的状态文件（按模式）。
+fn cli_state_path(cfg: &AppConfig, mode: Option<String>) -> Result<(PathBuf, String)> {
+    let mode = match mode.as_deref().map(str::trim) {
+        Some(m @ ("live" | "paper" | "dry_run")) => m.to_string(),
+        Some(other) => bail!("--mode 只能是 live / paper / dry_run，收到 {other:?}"),
+        None if cfg.engine.mode == Mode::Live => "live".into(),
+        None => "paper".into(),
+    };
+    let Some(base) = configured_state_file(cfg) else {
+        bail!(
+            "没有设置 engine.state_file（或环境变量 PREMATCH_STATE_FILE）：运行中的程序收不到这个请求"
+        );
+    };
+    Ok((state::path_for_mode(&base, &mode), mode))
+}
+
+fn cmd_halt(
+    path: Option<PathBuf>,
+    markets: Vec<String>,
+    all: bool,
+    reason: String,
+    mode: Option<String>,
+) -> Result<()> {
+    let cfg = load_config(path)?;
+    let (path, _) = cli_state_path(&cfg, mode)?;
+    if markets.is_empty() && !all {
+        bail!("请写要暂停的市场 id，或用 --all");
+    }
+    let ids = if all {
+        vec!["all".to_string()]
+    } else {
+        markets
+    };
+    for id in &ids {
+        if id != "all" && !cfg.markets.iter().any(|m| m.id == *id) {
+            bail!("配置里没有市场 {id}");
+        }
+    }
+    let req = state::request_halt(&path, &ids, &reason)?;
+    println!(
+        "已写入暂停请求 {}（{}）。运行中的程序几秒内撤单并熔断，日志里会出现“人工暂停”；恢复用 prematch-mm unhalt",
+        req.display(),
+        ids.join(", ")
+    );
+    Ok(())
+}
+
 fn cmd_unhalt(
     path: Option<PathBuf>,
     markets: Vec<String>,
@@ -702,16 +1310,7 @@ fn cmd_unhalt(
     mode: Option<String>,
 ) -> Result<()> {
     let cfg = load_config(path)?;
-    let mode = match mode.as_deref().map(str::trim) {
-        Some(m @ ("live" | "paper" | "dry_run")) => m.to_string(),
-        Some(other) => bail!("--mode 只能是 live / paper / dry_run，收到 {other:?}"),
-        None if cfg.engine.mode == Mode::Live => "live".into(),
-        None => "paper".into(),
-    };
-    let Some(base) = configured_state_file(&cfg) else {
-        bail!("没有设置 engine.state_file（或环境变量 PREMATCH_STATE_FILE），没有可解除的熔断记录");
-    };
-    let path = state::path_for_mode(&base, &mode);
+    let (path, mode) = cli_state_path(&cfg, mode)?;
     let (_, saved) = StateStore::open(path.clone(), &mode)?;
     if markets.is_empty() && !all {
         let halted: Vec<_> = saved
@@ -1334,6 +1933,8 @@ async fn run_cli(cli: Cli, alerts: logging::Alerts) -> Result<()> {
         } => cmd_devig(odds, books, method),
         Cmd::Quote {
             fair,
+            books,
+            method,
             dispersion,
             tts,
             net,
@@ -1342,9 +1943,24 @@ async fn run_cli(cli: Cli, alerts: logging::Alerts) -> Result<()> {
             schedule,
             config,
         } => cmd_quote(
-            fair, dispersion, tts, net, best_bid, best_ask, schedule, config,
+            QuoteArgs {
+                fair,
+                books,
+                method,
+                dispersion,
+                tts,
+                net,
+                best_bid,
+                best_ask,
+            },
+            schedule,
+            config,
         ),
-        Cmd::Check { config } => cmd_check(config),
+        Cmd::Check {
+            config,
+            strict,
+            fetch,
+        } => cmd_check(config, strict, fetch).await,
         Cmd::Run {
             config,
             live,
@@ -1361,6 +1977,13 @@ async fn run_cli(cli: Cli, alerts: logging::Alerts) -> Result<()> {
             config,
             mode,
         } => cmd_unhalt(config, markets, all, mode),
+        Cmd::Halt {
+            markets,
+            all,
+            reason,
+            config,
+            mode,
+        } => cmd_halt(config, markets, all, reason, mode),
         Cmd::Discover {
             game,
             max_tier,
@@ -1404,6 +2027,46 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), sig)
             .await
             .expect("启动阶段收到的 SIGTERM 应该在主循环里被看到");
+    }
+
+    #[test]
+    fn cli_probability_and_dispersion_inputs() {
+        assert!((parse_prob("0.7933", "--fair").unwrap() - 0.7933).abs() < 1e-12);
+        assert!((parse_prob("79.33%", "--fair").unwrap() - 0.7933).abs() < 1e-12);
+        assert!((parse_prob(" 79.33 ", "--fair").unwrap() - 0.7933).abs() < 1e-12);
+        assert!(parse_prob("0", "--fair").is_err());
+        assert!(parse_prob("150%", "--fair").is_err());
+        assert!(parse_prob("abc", "--fair").is_err());
+        assert!((parse_dispersion("0.13¢").unwrap() - 0.0013).abs() < 1e-12);
+        assert!((parse_dispersion("0.01").unwrap() - 0.01).abs() < 1e-12);
+        assert!(parse_dispersion("-1").is_err());
+        assert!(parse_dispersion("NaN").is_err());
+        // 新命令能解析
+        use clap::Parser;
+        assert!(Cli::try_parse_from(["prematch-mm", "halt", "m1", "--reason", "x"]).is_ok());
+        assert!(Cli::try_parse_from(["prematch-mm", "check", "--strict", "--fetch"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "prematch-mm",
+                "quote",
+                "--fair",
+                "0.5",
+                "--book",
+                "p=1.9,1.9"
+            ])
+            .is_err(),
+            "--fair 和 --book 只能二选一"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "prematch-mm",
+                "cancel-all",
+                "--market",
+                "a",
+                "--all-account"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

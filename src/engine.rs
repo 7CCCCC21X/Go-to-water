@@ -21,7 +21,7 @@ use crate::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus
 use crate::risk::{Execution, Position, RiskConfig, RiskView, committed_worst_case};
 use crate::selection::{PolyMeta, exclusion};
 use crate::state::{SavedMarket, SavedState, StateStore};
-use crate::strategy::quoter::{Decision, QuoteInputs, Quoter, QuoterConfig};
+use crate::strategy::quoter::{Decision, QuoteInputs, QuoteLevel, Quoter, QuoterConfig};
 use crate::strategy::schedule::{
     Phase, ScheduleConfig, active_blackout, max_allowed_expiry, order_expiry,
 };
@@ -688,6 +688,9 @@ impl Engine {
         }
         info!(path = %store.path().display(), markets = saved.markets.len(), "已读取状态文件");
         self.saved = saved;
+        for (id, reason) in store.take_halt_requests() {
+            self.manual_halt(&id, &reason, now);
+        }
         for id in store.take_unhalt_requests() {
             self.unhalt(&id, now);
         }
@@ -792,6 +795,7 @@ impl Engine {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
+                let old_fair = m.fair.as_ref().map(|f| f.p);
                 // 快照语义：这个来源里已经不报的公司（例如 Pinnacle 因突发消息停盘下架）要移除，
                 // 否则旧报价会作为“幽灵锚”继续主导公允价
                 let listed: HashSet<String> =
@@ -835,6 +839,9 @@ impl Engine {
                 }
                 self.recompute_fair(&market, now);
                 self.evaluate(&market, now);
+                if source == crate::feeds::manual::SOURCE {
+                    self.manual_receipt(&market, old_fair, now);
+                }
             }
             Event::AnchorLost {
                 market,
@@ -1088,12 +1095,15 @@ impl Engine {
                         .is_none_or(|t| now - t >= Duration::seconds(UNHALT_CHECK_SECS))
                     {
                         self.last_unhalt_check = Some(now);
-                        let ids = self
+                        let (halts, unhalts) = self
                             .store
                             .as_ref()
-                            .map(|s| s.take_unhalt_requests())
+                            .map(|s| (s.take_halt_requests(), s.take_unhalt_requests()))
                             .unwrap_or_default();
-                        for id in ids {
+                        for (id, reason) in halts {
+                            self.manual_halt(&id, &reason, now);
+                        }
+                        for id in unhalts {
                             self.unhalt(&id, now);
                         }
                     }
@@ -1307,10 +1317,20 @@ impl Engine {
                     edge_cents: side.sign() * (fair_at_fill - price) * 100.0,
                 });
                 self.recent_fills.truncate(RECENT_FILLS);
+                let order_id = m
+                    .orders
+                    .iter()
+                    .find(|o| o.client_id == client_id)
+                    .and_then(|o| o.venue_id.clone())
+                    .unwrap_or_default();
                 info!(
-                    market = %m.id, side = side.label(), ?exec, price, shares,
+                    market = %m.id, client_id, order_id = %order_id, side = side.label(), ?exec, price, shares, fee,
                     net = m.position.net(), worst = m.position.worst_case_loss(),
-                    "成交（公允 {:.3}，优势 {:+.1}¢）", fair_at_fill, side.sign() * (fair_at_fill - price) * 100.0
+                    realized = m.position.realized(),
+                    "成交 {} {:.3} × {:.2} 股（公允 {:.3}，优势 {:+.1}¢；已实现盈亏累计 {:+.2} USDT）",
+                    side.label(), price, shares, fair_at_fill,
+                    side.sign() * (fair_at_fill - price) * 100.0,
+                    m.position.realized()
                 );
                 if m.orders
                     .iter()
@@ -1766,85 +1786,327 @@ impl Engine {
     }
 
     /// 状态摘要（定期打印）。
+    /// 手动赔率改完立刻给回执：公允价新旧对比、这一轮的目标报价（不用等 30 秒的状态行）。
+    fn manual_receipt(&self, id: &str, old_fair: Option<f64>, now: DateTime<Utc>) {
+        let Some(m) = self.markets.get(id) else {
+            return;
+        };
+        let new_fair = m.fair.as_ref().map(|f| f.p);
+        let fmt_p = |p: Option<f64>| p.map_or("-".to_string(), |p| format!("{p:.3}"));
+        let target = match &m.last_decision {
+            Some(Decision::Quote(plan)) => {
+                let lvl = |l: Option<QuoteLevel>| {
+                    l.map_or("不挂".to_string(), |l| {
+                        format!("{:.3}×{:.0}", l.price, l.size)
+                    })
+                };
+                format!("目标 买A {} / 卖A {}", lvl(plan.bid), lvl(plan.ask))
+            }
+            Some(d) => d.summary(),
+            None => "-".into(),
+        };
+        let age = m.fair.as_ref().map_or("-".into(), |f| {
+            format!("{}s", (now - f.as_of).num_seconds())
+        });
+        info!(
+            market = %id,
+            old_fair = old_fair,
+            fair = new_fair,
+            "手动赔率生效：公允 {} → {}，{}（报价年龄 {}）",
+            fmt_p(old_fair),
+            fmt_p(new_fair),
+            target,
+            age
+        );
+    }
+
+    /// 人工暂停一场（`prematch-mm halt`）：熔断并落盘，之后要 unhalt 才恢复。
+    pub fn manual_halt(&mut self, id: &str, reason: &str, now: DateTime<Utc>) {
+        let ids: Vec<MarketId> = if id.eq_ignore_ascii_case("all") {
+            self.markets.keys().cloned().collect()
+        } else if self.markets.contains_key(id) {
+            vec![id.to_string()]
+        } else {
+            warn!(market = %id, "人工暂停：配置里没有这个市场（或没启用），忽略");
+            return;
+        };
+        for id in ids {
+            if let Some(m) = self.markets.get_mut(&id) {
+                warn!(market = %id, "人工暂停：{reason}");
+                m.quoter.halt(format!("人工暂停：{reason}"));
+            }
+        }
+        self.persist(now);
+        self.evaluate_all(now);
+    }
+
+    /// 一场比赛的状态摘要（状态日志、测试用）。
+    pub fn market_status(&self, m: &MarketState, now: DateTime<Utc>) -> MarketStatus {
+        let count = |s: OrderStatus| m.orders.iter().filter(|o| o.status == s).count();
+        let side_orders = |side: QuoteSide| -> Vec<RestingOrder> {
+            m.orders
+                .iter()
+                .filter(|o| o.side == side && o.status == OrderStatus::Live)
+                .map(|o| RestingOrder {
+                    price: o.price,
+                    size: o.remaining(),
+                    exec: o.exec,
+                })
+                .collect()
+        };
+        let secs = |t: DateTime<Utc>| (now - t).num_seconds().max(0);
+        let fair = m.last_fused_fair.or(m.fair.as_ref().map(|f| f.p));
+        let poly_at = m
+            .ref_alive_at
+            .into_iter()
+            .chain(m.ref_signal.map(|s| s.ts))
+            .max();
+        MarketStatus {
+            market: m.id.clone(),
+            outcome_a: m.cfg.outcome_a.clone(),
+            phase: m.phase(now).label(),
+            tts_secs: (m.effective_start() - now).num_seconds(),
+            decision: m.last_decision.as_ref().map(|d| d.summary()),
+            halted: m.quoter.halted().map(String::from),
+            fair,
+            bids: side_orders(QuoteSide::Bid),
+            asks: side_orders(QuoteSide::Ask),
+            net: m.position.net(),
+            worst_usdt: m.position.worst_case_loss(),
+            committed_usdt: m.committed(),
+            mark_pnl_usdt: fair.map(|p| m.position.mark(p)),
+            realized_usdt: m.position.realized(),
+            anchor_age_s: m.fair.as_ref().map(|f| secs(f.as_of)),
+            poly_age_s: poly_at.map(secs),
+            book_age_s: m.venue_book_at.map(secs),
+            live: count(OrderStatus::Live),
+            pending: count(OrderStatus::PendingNew),
+            cancelling: count(OrderStatus::PendingCancel),
+            settling: count(OrderStatus::Settling),
+            unknown: count(OrderStatus::Unknown),
+        }
+    }
+
+    /// 全局资金与风险摘要。
+    pub fn global_status(&self) -> GlobalStatus {
+        // + 0.0：空求和是 -0.0，日志里会显示成 “-0.00”
+        let locked: f64 = self
+            .markets
+            .values()
+            .map(|m| m.buy_collateral())
+            .sum::<f64>()
+            + 0.0;
+        let reserve = self
+            .usdt_balance
+            .map(|u| u * self.risk_cfg.collateral_reserve);
+        GlobalStatus {
+            committed_usdt: self.total_committed(),
+            max_total_loss_usdt: self.risk_cfg.max_total_loss,
+            usdt_balance: self.usdt_balance,
+            usdt_locked: locked,
+            usdt_reserve: reserve,
+            usdt_free: self
+                .usdt_balance
+                .zip(reserve)
+                .map(|(u, r)| (u - r - locked).max(0.0)),
+        }
+    }
+
     /// 打印状态（每场一条、再加一条全局），带结构化字段：JSON 日志里可以按
-    /// `@market:<id>`、`@phase:…` 过滤，看板之外也能直接查。
+    /// `@market:<id>` 过滤，也能直接按数值字段查。
     pub fn log_status(&self, now: DateTime<Utc>) {
-        for (m, line) in self.markets.values().zip(self.status_lines(now)) {
-            let count = |s: OrderStatus| m.orders.iter().filter(|o| o.status == s).count();
+        for m in self.markets.values() {
+            let s = self.market_status(m, now);
+            let first = |v: &[RestingOrder]| v.first().map(|o| (o.price, o.size));
             info!(
-                market = %m.id,
-                phase = m.phase(now).label(),
-                halted = m.quoter.halted().is_some(),
-                net = m.position.net(),
-                worst = m.position.worst_case_loss(),
-                committed = m.committed(),
-                realized = m.position.realized(),
-                live = count(OrderStatus::Live),
-                pending = count(OrderStatus::PendingNew),
-                cancelling = count(OrderStatus::PendingCancel),
-                settling = count(OrderStatus::Settling),
-                unknown = count(OrderStatus::Unknown),
-                "{line}"
+                market = %s.market,
+                outcome_a = %s.outcome_a,
+                phase = s.phase,
+                tts_secs = s.tts_secs,
+                halted = s.halted.is_some(),
+                fair = s.fair,
+                bid = first(&s.bids).map(|x| x.0),
+                bid_size = first(&s.bids).map(|x| x.1),
+                ask = first(&s.asks).map(|x| x.0),
+                ask_size = first(&s.asks).map(|x| x.1),
+                net = s.net,
+                worst_usdt = s.worst_usdt,
+                committed_usdt = s.committed_usdt,
+                mark_pnl_usdt = s.mark_pnl_usdt,
+                realized_usdt = s.realized_usdt,
+                anchor_age_s = s.anchor_age_s,
+                poly_age_s = s.poly_age_s,
+                book_age_s = s.book_age_s,
+                live = s.live,
+                pending = s.pending,
+                cancelling = s.cancelling,
+                settling = s.settling,
+                unknown = s.unknown,
+                "{}",
+                s.line()
             );
         }
-        let locked: f64 = self.markets.values().map(|m| m.buy_collateral()).sum();
-        let global = self.status_lines(now).pop().unwrap_or_default();
-        match self.usdt_balance {
-            Some(u) => info!(
-                total_committed = self.total_committed(),
-                max_total_loss = self.risk_cfg.max_total_loss,
-                usdt = u,
-                usdt_locked = locked,
-                usdt_free = (u - locked).max(0.0),
-                "{global}"
-            ),
-            None => info!(
-                total_committed = self.total_committed(),
-                max_total_loss = self.risk_cfg.max_total_loss,
-                "{global}"
-            ),
-        }
+        let g = self.global_status();
+        info!(
+            committed_usdt = g.committed_usdt,
+            max_total_loss_usdt = g.max_total_loss_usdt,
+            usdt = g.usdt_balance,
+            usdt_locked = g.usdt_locked,
+            usdt_reserve = g.usdt_reserve,
+            usdt_free = g.usdt_free,
+            "{}",
+            g.line()
+        );
     }
 
     pub fn status_lines(&self, now: DateTime<Utc>) -> Vec<String> {
         let mut out: Vec<String> = self
             .markets
             .values()
-            .map(|m| {
-                let mark = m
-                    .last_fused_fair
-                    .or(m.fair.as_ref().map(|f| f.p))
-                    .map(|p| m.position.mark(p));
-                let count = |s: OrderStatus| m.orders.iter().filter(|o| o.status == s).count();
-                format!(
-                    "{} | {} | 距开赛 {} | {} | 净仓 {:+.0} | 最坏亏损 {:.2}（含挂单 {:.2}）| 估值盈亏 {} | 挂单 在簿{} 待确认{} 撤单中{} 待结算{} 未知{}",
-                    m.id,
-                    m.phase(now).label(),
-                    crate::strategy::schedule::format_duration(m.effective_start() - now),
-                    m.last_decision.as_ref().map_or("-".into(), |d| d.summary()),
-                    m.position.net(),
-                    m.position.worst_case_loss(),
-                    m.committed(),
-                    mark.map_or("-".into(), |v| format!("{v:+.2}")),
-                    count(OrderStatus::Live),
-                    count(OrderStatus::PendingNew),
-                    count(OrderStatus::PendingCancel),
-                    count(OrderStatus::Settling),
-                    count(OrderStatus::Unknown),
-                )
-            })
+            .map(|m| self.market_status(m, now).line())
             .collect();
-        let locked: f64 = self.markets.values().map(|m| m.buy_collateral()).sum();
-        out.push(format!(
-            "全局：已承诺最坏亏损 {:.2} / 上限 {:.2}{}",
-            self.total_committed(),
-            self.risk_cfg.max_total_loss,
-            self.usdt_balance.map_or(String::new(), |u| format!(
-                "，USDT 余额 {u:.2}（挂单占用 {locked:.2}，可用 {:.2}）",
-                (u - locked).max(0.0)
-            ))
-        ));
+        out.push(self.global_status().line());
         out
+    }
+}
+
+/// 一张在簿挂单（状态行用）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RestingOrder {
+    pub price: f64,
+    pub size: f64,
+    pub exec: Execution,
+}
+
+/// 一场比赛的状态（`log_status` 的结构化字段 + 一行人读文本）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarketStatus {
+    pub market: MarketId,
+    pub outcome_a: String,
+    pub phase: &'static str,
+    pub tts_secs: i64,
+    pub decision: Option<String>,
+    pub halted: Option<String>,
+    pub fair: Option<f64>,
+    pub bids: Vec<RestingOrder>,
+    pub asks: Vec<RestingOrder>,
+    pub net: f64,
+    pub worst_usdt: f64,
+    pub committed_usdt: f64,
+    pub mark_pnl_usdt: Option<f64>,
+    pub realized_usdt: f64,
+    pub anchor_age_s: Option<i64>,
+    pub poly_age_s: Option<i64>,
+    pub book_age_s: Option<i64>,
+    pub live: usize,
+    pub pending: usize,
+    pub cancelling: usize,
+    pub settling: usize,
+    pub unknown: usize,
+}
+
+impl MarketStatus {
+    /// 窄屏友好的一行：最重要的在前，金额带 USDT、仓位带“股”和队名，卖单注明等价的买 B 价。
+    /// 例：`[正常 15h14m] MOUZ 公允 0.610 | 实挂 买A 0.58×50 / 卖A 0.65×50(=买B 0.35) | 仓 +0股 MOUZ | 亏 0.00/含挂 29.00 USDT | 源 锚12s Poly3s 簿1s | 单 簿2/待0/撤0/结0/未0`
+    pub fn line(&self) -> String {
+        let tts = if self.tts_secs >= 0 {
+            crate::strategy::schedule::format_duration(Duration::seconds(self.tts_secs))
+        } else {
+            format!(
+                "已开赛 {}",
+                crate::strategy::schedule::format_duration(Duration::seconds(-self.tts_secs))
+            )
+        };
+        let order = |label: &str, o: &RestingOrder| match o.exec {
+            Execution::BuyB => format!(
+                "{label} {:.3}×{:.0}(=买B {:.3})",
+                o.price,
+                o.size,
+                1.0 - o.price
+            ),
+            Execution::SellB => format!(
+                "{label} {:.3}×{:.0}(=卖B {:.3})",
+                o.price,
+                o.size,
+                1.0 - o.price
+            ),
+            _ => format!("{label} {:.3}×{:.0}", o.price, o.size),
+        };
+        let mut resting: Vec<String> = self.bids.iter().map(|o| order("买A", o)).collect();
+        resting.extend(self.asks.iter().map(|o| order("卖A", o)));
+        let resting = if resting.is_empty() {
+            "无".to_string()
+        } else {
+            resting.join(" / ")
+        };
+        let age = |label: &str, a: Option<i64>| match a {
+            Some(s) => format!(
+                "{label}{}",
+                crate::strategy::schedule::format_duration(Duration::seconds(s))
+            ),
+            None => format!("{label}-"),
+        };
+        let mut line = format!(
+            "[{} {}] {} {} 公允 {} | 实挂 {} | 仓 {:+.0}股 {} | 亏 {:.2}/含挂 {:.2} USDT | 估值 {} | 源 {} {} {} | 单 簿{}/待{}/撤{}/结{}/未{}",
+            self.phase,
+            tts,
+            self.market,
+            self.outcome_a,
+            self.fair.map_or("-".into(), |p| format!("{p:.3}")),
+            resting,
+            self.net,
+            self.outcome_a,
+            self.worst_usdt,
+            self.committed_usdt,
+            self.mark_pnl_usdt
+                .map_or("-".into(), |v| format!("{v:+.2} USDT")),
+            age("锚", self.anchor_age_s),
+            age("Poly", self.poly_age_s),
+            age("簿", self.book_age_s),
+            self.live,
+            self.pending,
+            self.cancelling,
+            self.settling,
+            self.unknown,
+        );
+        if let Some(h) = &self.halted {
+            line.push_str(&format!(" | 熔断：{h}"));
+        } else if self.live + self.pending == 0
+            && let Some(d) = &self.decision
+        {
+            line.push_str(&format!(" | {d}"));
+        }
+        line
+    }
+}
+
+/// 全局资金与风险。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlobalStatus {
+    pub committed_usdt: f64,
+    pub max_total_loss_usdt: f64,
+    pub usdt_balance: Option<f64>,
+    /// 未成交买单占用的 USDT
+    pub usdt_locked: f64,
+    /// 按 collateral_reserve 留着不用的部分
+    pub usdt_reserve: Option<f64>,
+    /// 还能用来挂新买单的：余额 − 保留 − 占用
+    pub usdt_free: Option<f64>,
+}
+
+impl GlobalStatus {
+    pub fn line(&self) -> String {
+        let usdt = match (self.usdt_balance, self.usdt_reserve, self.usdt_free) {
+            (Some(u), Some(r), Some(f)) => format!(
+                " | USDT 余额 {u:.2} | 挂单占 {:.2} | 可用 {f:.2}（保留 {r:.2}）",
+                self.usdt_locked
+            ),
+            _ => String::new(),
+        };
+        format!(
+            "全局：已承诺最坏亏损 {:.2} / 上限 {:.2} USDT{usdt}",
+            self.committed_usdt, self.max_total_loss_usdt
+        )
     }
 }
 
@@ -3511,5 +3773,65 @@ token_b = "222"
             RejectClass::Pause
         );
         assert_eq!(classify_reject("http_500: oops"), RejectClass::Transient);
+    }
+
+    #[test]
+    fn status_line_shows_resting_orders_units_and_ages() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        l.accept_all(t0);
+        let t1 = t0 + Duration::seconds(12);
+        let s = l.e.market_status(l.m(), t1);
+        assert_eq!(s.live, 2);
+        assert_eq!(s.anchor_age_s, Some(12));
+        let line = s.line();
+        for want in [
+            "实挂 买A",
+            "卖A",
+            "(=买B",
+            "股 A",
+            "USDT",
+            "锚12s",
+            "单 簿2/",
+            "[正常",
+        ] {
+            assert!(line.contains(want), "缺少 {want}：{line}");
+        }
+        let g = l.e.global_status();
+        assert!(g.usdt_locked > 0.0);
+        let free = g.usdt_free.unwrap();
+        let reserve = g.usdt_reserve.unwrap();
+        assert!((free + reserve + g.usdt_locked - g.usdt_balance.unwrap()).abs() < 1e-6);
+        assert!(g.line().contains("挂单占"));
+    }
+
+    #[test]
+    fn manual_halt_request_stops_one_market_and_persists() {
+        let path = tmp_state("halt");
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        with_store(&mut l.e, &path, "live", t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        l.accept_all(t0);
+        crate::state::request_halt(&path, &["m".into()], "核对结算规则").unwrap();
+        let t1 = t0 + Duration::seconds(3);
+        l.e.handle(Event::Tick, t1);
+        assert!(
+            l.m()
+                .quoter
+                .halted()
+                .is_some_and(|h| h.contains("核对结算规则")),
+            "{:?}",
+            l.m().quoter.halted()
+        );
+        assert!(
+            l.cmds()
+                .iter()
+                .any(|c| matches!(c, VenueCommand::Cancel { .. })),
+            "暂停要撤单"
+        );
+        let (_, saved) = StateStore::open(path.clone(), "live").unwrap();
+        assert!(saved.markets["m"].halted.is_some(), "暂停要落盘");
     }
 }

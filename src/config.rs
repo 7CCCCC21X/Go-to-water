@@ -870,7 +870,8 @@ impl AppConfig {
         if self.markets.is_empty() {
             w.push("没有配置任何市场".into());
         }
-        if self.engine.state_file.is_none() {
+        let state_env = std::env::var("PREMATCH_STATE_FILE").is_ok_and(|v| !v.trim().is_empty());
+        if self.engine.state_file.is_none() && !state_env {
             w.push(if self.engine.mode == Mode::Live {
                 "live 模式：没有设置 engine.state_file（或环境变量 PREMATCH_STATE_FILE），实盘不会启动。Railway 上写 /data/state.json".into()
             } else {

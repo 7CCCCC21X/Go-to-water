@@ -67,6 +67,11 @@ pub fn unhalt_path(state_path: &Path) -> PathBuf {
     state_path.with_extension("unhalt")
 }
 
+/// 人工暂停的请求文件：`state.json` → `state.halt`。每行 `市场 id [原因]`。
+pub fn halt_path(state_path: &Path) -> PathBuf {
+    state_path.with_extension("halt")
+}
+
 pub struct StateStore {
     path: PathBuf,
     mode: String,
@@ -153,36 +158,81 @@ impl StateStore {
         }
     }
 
+    /// 读取并删除人工暂停的请求：(市场 id 或 "all", 原因)。
+    pub fn take_halt_requests(&self) -> Vec<(String, String)> {
+        take_lines(&halt_path(&self.path))
+            .into_iter()
+            .map(|line| match line.split_once(char::is_whitespace) {
+                Some((id, why)) => (id.to_string(), why.trim().to_string()),
+                None => (line, "运维要求暂停".to_string()),
+            })
+            .collect()
+    }
+
     /// 读取并删除解除熔断的请求。返回请求解除的市场 id（"all" 表示全部）。
     pub fn take_unhalt_requests(&self) -> Vec<String> {
-        let path = unhalt_path(&self.path);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-            Err(e) => {
-                warn!(path = %path.display(), "读取解除熔断请求失败：{e}");
-                return Vec::new();
-            }
-        };
-        if let Err(e) = std::fs::remove_file(&path) {
-            // 删不掉就不处理，免得每次都重复解除
-            warn!(path = %path.display(), "删除解除熔断请求失败，本次不处理：{e}");
-            return Vec::new();
-        }
-        parse_unhalt(&text)
+        take_lines(&unhalt_path(&self.path))
+            .into_iter()
+            .filter_map(|l| l.split_whitespace().next().map(String::from))
+            .collect()
     }
 }
 
-/// 请求文件：每行一个市场 id，或 `all`；`#` 开头是注释。
+/// 读出请求文件的有效行并删掉文件（删不掉就不处理，免得重复执行）。
+fn take_lines(path: &Path) -> Vec<String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            warn!(path = %path.display(), "读取请求文件失败：{e}");
+            return Vec::new();
+        }
+    };
+    if let Err(e) = std::fs::remove_file(path) {
+        warn!(path = %path.display(), "删除请求文件失败，本次不处理：{e}");
+        return Vec::new();
+    }
+    parse_unhalt(&text)
+}
+
+/// 请求文件：每行一条（市场 id 或 `all`，暂停请求后面可以跟原因）；`#` 之后是注释。
 pub fn parse_unhalt(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
-        let id = line.split('#').next().unwrap_or("").trim();
-        if !id.is_empty() && !out.iter().any(|x| x == id) {
-            out.push(id.to_string());
+        let item = line.split('#').next().unwrap_or("").trim();
+        if !item.is_empty() && !out.iter().any(|x| x == item) {
+            out.push(item.to_string());
         }
     }
     out
+}
+
+/// 追加人工暂停的请求（`prematch-mm halt`）。
+pub fn request_halt(state_path: &Path, ids: &[String], reason: &str) -> Result<PathBuf> {
+    let path = halt_path(state_path);
+    let mut all = match std::fs::read_to_string(&path) {
+        Ok(t) => parse_unhalt(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("读取 {} 失败", path.display())),
+    };
+    // 原因写在同一行里：换行和 # 会破坏文件格式，换成空格并合并多余空白
+    let reason: String = reason
+        .chars()
+        .map(|c| if c == '#' { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for id in ids {
+        all.push(format!("{id} {}", reason.trim()));
+    }
+    let mut text = String::from("# prematch-mm halt：程序处理后会删掉这个文件\n");
+    for line in &all {
+        text.push_str(line);
+        text.push('\n');
+    }
+    atomic_write(&path, text.as_bytes())?;
+    Ok(path)
 }
 
 /// 追加解除熔断的请求（`prematch-mm unhalt`）。运行中的程序几秒内处理；没在运行就下次启动时处理。
@@ -318,5 +368,16 @@ mod tests {
             parse_unhalt("# 注释\n m1 \n\nall # 全部\nm1\n"),
             vec!["m1", "all"]
         );
+        // 人工暂停：带原因；原因里的换行和 # 不会破坏文件格式
+        request_halt(&path, &["m2".into()], "队伍换人\n待核实 #1").unwrap();
+        request_halt(&path, &["all".into()], "").unwrap();
+        assert_eq!(
+            store.take_halt_requests(),
+            vec![
+                ("m2".to_string(), "队伍换人 待核实 1".to_string()),
+                ("all".to_string(), "运维要求暂停".to_string())
+            ]
+        );
+        assert!(store.take_halt_requests().is_empty());
     }
 }

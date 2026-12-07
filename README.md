@@ -14,14 +14,17 @@ BIN=./target/release/prematch-mm
 $BIN devig --odds 4.00,1.22
 $BIN devig --book pinnacle=1.24,4.40 --book betfair_ex_eu=1.25,4.50 --book bet365=1.22,4.00
 
-# 2) 单次报价建议
-$BIN quote --fair 0.7933 --tts 3h
+# 2) 单次报价建议（给公允价，或直接给赔率一步算完；会显示每笔挂单锁定多少 USDT）
+$BIN quote --fair 0.7933 --tts 3h                       # 也可以写 --fair 79.33%
+$BIN quote --book pinnacle=1.24,4.40 --book bet365=1.22,4.00 --tts 3h
 $BIN quote --fair 0.7933 --tts 3h --net 200 --best-bid 0.70 --best-ask 0.88
 
 # 3) 模拟盘
 cp config/example.toml config.toml        # 填比赛、token；三地结算规则核对后 settlement_verified = true
 cp config/odds.example.toml odds.toml     # 电竞没 API 时手动录入赔率（推荐按队名写），保存即生效
-$BIN check --config config.toml           # 校验 + 列出占位符等待处理项
+$BIN check --config config.toml           # 体检：运行模式、密钥是否设置、链、手动赔率文件、每场数据源和开赛时间（UTC + 北京时间）
+$BIN check --config config.toml --fetch   # 再联网（只读）核对 Predict / Polymarket：队名、token、开赛时间、精度费率，给出正确的 token
+$BIN check --config config.toml --strict  # 有任何待处理项就返回非 0（上线前脚本卡点）
 RUST_LOG=info $BIN run --config config.toml
 
 # 4) 实盘前：只签名、打印请求体（签名打码），不发送；会做只读的市场核对
@@ -32,8 +35,9 @@ $BIN run --config config.toml --live --dry-run   # 需要 engine.mode = "live"
 # 5) 运维：撤掉配置里市场（含 enabled = false 的）在 Predict 上的所有挂单
 $BIN cancel-all --config config.toml                 # 可加 --market <id>（可重复）或 --all-account（整个账户）
 
-# 运维：熔断后解除。不带参数列出状态文件里熔断的市场
-$BIN unhalt --config config.toml                     # 列出
+# 运维：单场暂停 / 解除（运行中的程序几秒内处理，其他场不受影响）
+$BIN halt --config config.toml <市场 id> --reason "核对规则"   # 撤单并熔断（写进状态文件，重启也保持）
+$BIN unhalt --config config.toml                     # 列出熔断中的市场
 $BIN unhalt --config config.toml <市场 id>           # 解除某场；--all 解除全部
 
 # 6) 找比赛：Polymarket 上未来 48 小时开赛的电竞比赛，按比赛等级筛选，可直接生成配置段
@@ -98,8 +102,11 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 
 - **更新手动赔率（不重启）**：装好 Railway CLI 并 `railway link` 到这个项目后，运行 `railway volume files upload odds.toml /odds.toml`（卷里的 `/odds.toml` 就是容器里的 `/data/odds.toml`，第一次可以用 `railway volume files list /` 确认）。程序每 2 秒检查一次，文件静止 0.3 秒后才读，不会读到上传了一半的文件。也可以用 `railway volume browse` 在终端里直接编辑。
 - **改配置**：改 `PREMATCH_CONFIG_TOML` → 部署这次变更 → 程序重启。
-- **看日志**：JSON 日志可以按 `@level:error`、`@level:warn`、`@market:<市场 id>` 过滤。每 30 秒每场一条状态行（阶段、当前报价、净仓、最坏亏损、挂单状态）；报价细节在 debug 级别（`RUST_LOG=info,prematch_mm::engine=debug`）。
+- **看日志**：JSON 日志可以按 `@level:error`、`@level:warn`、`@market:<市场 id>` 过滤。每 30 秒每场一条状态行，例如
+  `[正常 15h14m] cs2-… MOUZ 公允 0.610 | 实挂 买A 0.580×50 / 卖A 0.650×50(=买B 0.350) | 仓 +0股 MOUZ | 亏 0.00/含挂 29.00 USDT | 估值 +0.00 USDT | 源 锚12s Poly3s 簿1s | 单 簿2/待0/撤0/结0/未0`
+  （“实挂”是交易所上真实在簿的单；“源”是赔率锚、Polymarket、Predict 盘口各自多久没更新；“结”= 已撮合、等链上结算的单），以及一条全局行（已承诺最坏亏损、USDT 余额 / 挂单占用 / 可用 / 保留）。JSON 里同样的数据都是独立字段（`anchor_age_s`、`committed_usdt`、`usdt_free`……）。改完手动赔率会立刻打一条“手动赔率生效：公允 旧 → 新，目标 买A … / 卖A …”。报价细节在 debug 级别（`RUST_LOG=info,prematch_mm::engine=debug`）。
 - **熔断后解除**：先查清原因（日志里 `熔断` 那条，看板卡片上也有）。确认没问题后二选一：上传一个写着市场 id 的文件 `railway volume files upload unhalt.txt /state.unhalt`（一行一个 id，或写 `all`；对应容器里的 `/data/state.unhalt`），或者 `railway ssh` 进容器运行 `prematch-mm unhalt <市场 id>`。程序几秒内处理并删掉这个文件，日志里出现“已人工解除熔断”。持仓对不上导致的熔断，最好先重新部署一次（持仓会从链上重新同步）再解除。
+- **单场暂停**（不影响其他场）：`railway ssh` 进容器运行 `prematch-mm halt <市场 id> --reason "原因"`，或上传 `/state.halt` 文件（每行 `市场 id 原因`）。这场会撤单并熔断，写进状态文件，重启也保持，用上面的 unhalt 恢复。
 - **紧急停止**：在 Railway 控制台停掉当前部署，程序收到 SIGTERM 会全撤再退出（前提是设了上面的 draining 30 秒）。程序已经没反应时，在本地用同一份配置和密钥运行 `prematch-mm cancel-all`。
 - **上线顺序**和本地一样：paper（不设 `PREMATCH_LIVE`）→ dry-run（`PREMATCH_LIVE` + `PREMATCH_DRY_RUN`）→ 测试网 → 主网小仓位。
 
@@ -194,7 +201,7 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | 金额计算 | 照官方 SDK；大数量与 Python 大整数结果一致（单元测试） |
 | The Odds API：`x-api-key` 头、盘口级 `last_update` 含义、`/v4/sports` 不计额度、错误码、额度重置 | 对照官方文档 the-odds-api.com |
 | Polymarket WS / Gamma | 照官方 Rust SDK（`polymarket_client_sdk_v2` 0.9.2）源码 |
-| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401、异步取消、链上守卫、模拟盘重复吃单……） | 单元/集成测试，共 153 个 |
+| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 210 个 |
 | 比赛等级 / discover | 2026-12-07 用 Polymarket Gamma 真实数据核对：电竞事件都带 `eventMetadata.leagueTier`（未来 48 小时 66 场全有），按 slug 查市场的返回里也有；实盘程序跑两场真实比赛，1 级参与、4 级按 `max_tier = 3` 被排除；`discover --toml` 生成的配置能通过校验 |
 | 网页看板 | 单元测试（密码校验、每个路径都要密码、安全头、HTTP 端到端、快照内容、告警合并）；浏览器实测桌面 / 手机 / 深色三种布局、严格 CSP 下无报错、停掉程序后显示“连接中断” |
 | 容器镜像 | 本地 Docker 构建并运行：配置来自 `PREMATCH_CONFIG_TOML`、赔率文件在挂载的 `/data`、运行中更新赔率生效、JSON 日志、程序为 PID 1、SIGTERM 全撤后退出码 0 |
@@ -206,11 +213,13 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 - 只支持 EOA 私钥签名，不支持 Predict 智能账户。
 - 实时成交通知用的是 REST 轮询（默认 2 秒），没接 WebSocket `predictWalletEvents`；成交在链上结算后才可见，会有几秒延迟。
 - 运行期间不要在同一账户手动交易、合并或赎回这些市场（链上守卫会熔断）。
+- Predict 订单 `amount` / `amountFilled` 的单位（买单是股数还是 USDT）没有在真实环境验证过：程序会按下单时的股数和金额自动识别，两种都对不上就熔断该市场。测试网上请各下一笔买单和卖单确认。
+- 事件队列仍是无界通道（没有背压）；行情洪峰下靠“定时器优先”保证维护任务不被饿死。
 - 审计里两条 P3 建议没做：签名用的 nonce 取配置 `predict.nonce`（默认 0），启动时不去链上读 `nonces(maker)` 核对，账户在链上提升过 nonce 的话要手动改，否则新单全部被拒（日志可见原因）；非锚公司整体偏离锚（可能说明锚本身滞后）时只把它们排除出定价，没有单独告警。
 
 ## 运行测试
 
 ```bash
-cargo test                                   # 153 个单元 / 集成测试
+cargo test                                   # 210 个单元 / 集成测试
 cargo clippy --all-targets -- -D warnings
 ```

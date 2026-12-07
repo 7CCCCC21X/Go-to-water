@@ -188,7 +188,7 @@ rpc_url = ""                   # 为空：chain_id 56 用 https://bsc-dataseed.b
 id = "cs2-one6-mouz-2026-12-05"
 sport = "cs2"
 schedule = "esports"
-start_time = "2026-12-05T17:00:00Z"   # 按实际开赛时间填（UTC）；数据源给出更早的时间会自动采用
+start_time = "2026-12-05T17:00:00Z"   # UTC（结尾 Z），或直接写北京时间 "2026-12-06T01:00:00+08:00"；数据源给出更早的时间会自动采用
 outcome_a = "MOUZ"
 outcome_b = "THE ONE"
 # 三地（Predict / Poly / 博彩）都是“整场 BO3 胜负”，且弃赛、改期、换人规则一致后才改为 true
