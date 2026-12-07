@@ -36,9 +36,11 @@ use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// 一批博彩公司报价（已按 [A, B, (平)] 排好）。按公司合并进该市场已有的报价。
+    /// 某个来源对这场比赛的**完整**报价快照（已按 [A, B, (平)] 排好）。按公司合并进已有报价，
+    /// 同一来源里快照中没有的公司（停盘、下架）会被移除；空快照 = 这个来源暂时没有任何报价。
     Odds {
         market: MarketId,
+        source: String,
         quotes: Vec<BookQuote>,
     },
     /// 某个来源对这场比赛失效（比赛从赔率源消失、改期等）：清掉该来源的报价。
@@ -738,10 +740,30 @@ impl Engine {
 
     pub fn handle(&mut self, ev: Event, now: DateTime<Utc>) {
         match ev {
-            Event::Odds { market, quotes } => {
+            Event::Odds {
+                market,
+                source,
+                quotes,
+            } => {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
+                // 快照语义：这个来源里已经不报的公司（例如 Pinnacle 因突发消息停盘下架）要移除，
+                // 否则旧报价会作为“幽灵锚”继续主导公允价
+                let listed: HashSet<String> =
+                    quotes.iter().map(|q| q.bookmaker.to_lowercase()).collect();
+                let gone: Vec<String> = m
+                    .quotes
+                    .iter()
+                    .filter(|(k, q)| q.source == source && !listed.contains(*k))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if !gone.is_empty() {
+                    warn!(market = %market, source = %source, ?gone, "这些公司不在最新报价里（停盘或下架），移除它们的旧报价");
+                    for k in &gone {
+                        m.quotes.remove(k);
+                    }
+                }
                 for q in quotes {
                     // 报价时间在未来：时区写错或数据源异常。当作新报价会让过期保护失效、
                     // Poly 漂移归零，并挡住之后所有更正
@@ -820,6 +842,12 @@ impl Engine {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
+                if let Some(s) = signal
+                    && s.ts > now + Duration::seconds(FUTURE_QUOTE_TOLERANCE_SECS)
+                {
+                    warn!(market = %market, ts = %s.ts, "参考盘口时间在未来，丢弃");
+                    return;
+                }
                 if let (Some(new), Some(old)) = (signal, m.ref_signal)
                     && new.ts < old.ts
                 {
@@ -897,6 +925,8 @@ impl Engine {
                 };
                 m.ref_signal = None;
                 m.ref_alive_at = None;
+                // 万一序列里混进了未来时间点：清掉，否则之后的正常数据都会被当成乱序丢弃
+                m.ref_series.truncate_after(now);
                 self.evaluate(&market, now);
             }
             Event::VenueBook { market, book } => {
@@ -1806,6 +1836,7 @@ settlement_verified = true
     fn odds_for(market: &str, now: DateTime<Utc>, a: f64, b: f64) -> Event {
         Event::Odds {
             market: market.into(),
+            source: "odds_api".into(),
             quotes: vec![
                 quote("pinnacle", a, b, now),
                 quote("betfair_ex_eu", a + 0.01, b + 0.02, now),
@@ -2191,6 +2222,7 @@ token_b = "222"
         h.send(
             Event::Odds {
                 market: "m".into(),
+                source: crate::feeds::manual::SOURCE.into(),
                 quotes: vec![future],
             },
             t0,
@@ -2198,6 +2230,7 @@ token_b = "222"
         assert!(h.market().fair.is_none(), "未来 8 小时的报价不能当成新报价");
         let manual = |a: f64, b: f64, at| Event::Odds {
             market: "m".into(),
+            source: crate::feeds::manual::SOURCE.into(),
             quotes: vec![BookQuote {
                 source: crate::feeds::manual::SOURCE.into(),
                 ..quote("pinnacle", a, b, at)
@@ -3269,5 +3302,61 @@ token_b = "222"
             h.market().quoter.halted()
         );
         assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+    }
+
+    #[test]
+    fn bookmakers_missing_from_a_source_snapshot_are_removed() {
+        // 审计 P1-16：Pinnacle 停盘下架后不能作为“幽灵锚”继续定价
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert_eq!(h.market().quotes.len(), 2);
+        let t1 = t0 + Duration::seconds(30);
+        h.send(
+            Event::Odds {
+                market: "m".into(),
+                source: "odds_api".into(),
+                quotes: vec![quote("betfair_ex_eu", 1.80, 2.10, t1)],
+            },
+            t1,
+        );
+        assert!(!h.market().quotes.contains_key("pinnacle"));
+        let fv = h.market().fair.as_ref().unwrap();
+        assert_eq!(fv.n_used, 1);
+        // 另一个来源的报价不受影响；空快照 = 这个来源全部停盘 → 没有公允价 → 撤单
+        h.send(
+            Event::Odds {
+                market: "m".into(),
+                source: crate::feeds::manual::SOURCE.into(),
+                quotes: vec![BookQuote {
+                    source: crate::feeds::manual::SOURCE.into(),
+                    ..quote("pinnacle", 1.85, 2.0, t1)
+                }],
+            },
+            t1,
+        );
+        h.send(
+            Event::Odds {
+                market: "m".into(),
+                source: "odds_api".into(),
+                quotes: vec![],
+            },
+            t1,
+        );
+        assert_eq!(h.market().quotes.len(), 1, "{:?}", h.market().quotes.keys());
+        assert_eq!(
+            h.market().quotes["pinnacle"].source,
+            crate::feeds::manual::SOURCE
+        );
+        h.send(
+            Event::Odds {
+                market: "m".into(),
+                source: crate::feeds::manual::SOURCE.into(),
+                quotes: vec![],
+            },
+            t1,
+        );
+        assert!(h.market().fair.is_none());
+        assert_eq!(h.quotes(), (None, None));
     }
 }

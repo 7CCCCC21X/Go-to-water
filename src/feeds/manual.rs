@@ -160,9 +160,10 @@ pub fn parse(
     Ok((out, notes))
 }
 
-/// 内容指纹：公司 + 赔率 + 显式填写的时间。没填 `at` 时不含时间，
-/// 所以只是重新保存文件不会让这个市场的报价“变新”。
-fn content_hash(quotes: &[BookQuote], explicit_at: bool) -> u64 {
+/// 内容指纹：公司 + 赔率 + 显式填写的时间（逐条判断）。没填 `at` 的那条不含时间，
+/// 所以只是重新保存文件不会让它“变新”；填了 `at` 的那条改了时间就算变化——同一场里
+/// 有的写了 `at`、有的没写也一样（以前只要有一条没写，所有 `at` 的刷新都会被忽略）。
+fn content_hash(quotes: &[BookQuote], saved_at: DateTime<Utc>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut items: Vec<(String, Vec<i64>, Option<i64>)> = quotes
         .iter()
@@ -173,7 +174,7 @@ fn content_hash(quotes: &[BookQuote], explicit_at: bool) -> u64 {
                     .iter()
                     .map(|o| (o * 10_000.0).round() as i64)
                     .collect(),
-                explicit_at.then(|| q.as_of.timestamp()),
+                (q.as_of != saved_at).then(|| q.as_of.timestamp()),
             )
         })
         .collect();
@@ -196,8 +197,7 @@ impl ManualState {
     ) -> (Vec<(MarketId, Vec<BookQuote>)>, Vec<MarketId>) {
         let mut changed = Vec::new();
         for (market, quotes) in loaded.iter() {
-            let explicit = quotes.iter().all(|q| q.as_of != saved_at);
-            let h = content_hash(quotes, explicit);
+            let h = content_hash(quotes, saved_at);
             if self.hashes.get(market) != Some(&h) {
                 self.hashes.insert(market.clone(), h);
                 changed.push((market.clone(), quotes.clone()));
@@ -213,6 +213,14 @@ impl ManualState {
             self.hashes.remove(m);
         }
         (changed, removed)
+    }
+
+    /// 文件被删掉：返回之前加载过的所有市场（要全部撤掉手动赔率），并清空记录，
+    /// 文件重新出现时全部重新推送。
+    pub fn forget_all(&mut self) -> Vec<MarketId> {
+        let all: Vec<MarketId> = self.hashes.keys().cloned().collect();
+        self.hashes.clear();
+        all
     }
 }
 
@@ -241,6 +249,20 @@ pub async fn run(
         let Some(st) = stamp(&path) else {
             if last.is_none() {
                 warn!(path = %path.display(), "手动赔率文件不存在，等待创建");
+            }
+            if last.is_none_or(|l| l != (SystemTime::UNIX_EPOCH, 0)) {
+                // 文件被删掉（或第一次就不存在）：之前加载的手动赔率全部作废，撤掉这些市场
+                let gone = state.forget_all();
+                if !gone.is_empty() {
+                    warn!(path = %path.display(), markets = gone.len(), "手动赔率文件被删除，撤掉所有手动赔率");
+                }
+                for market in gone {
+                    let _ = ev_tx.send(Event::AnchorLost {
+                        market,
+                        source: SOURCE.into(),
+                        reason: "手动赔率文件被删除".into(),
+                    });
+                }
                 last = Some((SystemTime::UNIX_EPOCH, 0));
             }
             continue;
@@ -267,7 +289,12 @@ pub async fn run(
                 let (changed, removed) = state.diff(map, saved_at);
                 info!(path = %path.display(), changed = changed.len(), removed = removed.len(), "手动赔率已重新加载");
                 for (market, quotes) in changed {
-                    if ev_tx.send(Event::Odds { market, quotes }).is_err() {
+                    let ev = Event::Odds {
+                        market,
+                        source: SOURCE.into(),
+                        quotes,
+                    };
+                    if ev_tx.send(ev).is_err() {
                         return;
                     }
                 }
@@ -401,5 +428,30 @@ odds = { "the one" = 4.00, "Mouz" = 1.22 }
         let (changed, removed) = st.diff(parse(v3, t2, t2, &names).unwrap().0, t2);
         assert!(changed.is_empty());
         assert_eq!(removed, vec!["m2".to_string()]);
+    }
+
+    #[test]
+    fn explicit_at_refresh_counts_even_when_other_quotes_have_none() {
+        // 审计 P1-16：同一场里一条写了 at、一条没写；只把 at 往后改（确认赔率没变），也要推送
+        let t1: DateTime<Utc> = "2026-12-05T14:10:00Z".parse().unwrap();
+        let t2: DateTime<Utc> = "2026-12-05T14:20:00Z".parse().unwrap();
+        let v1 = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"pinnacle\"\nodds = [1.22, 4.60]\nat = \"2026-12-05T14:00:00Z\"\n\n[[quote]]\nmarket = \"m1\"\nbookmaker = \"ggbet\"\nodds = [1.25, 3.9]\n";
+        let mut st = ManualState::default();
+        let (changed, _) = st.diff(parse(v1, t1, t1, &names()).unwrap().0, t1);
+        assert_eq!(changed.len(), 1);
+        let v2 = v1.replace("14:00:00Z", "14:15:00Z");
+        let (changed, _) = st.diff(parse(&v2, t2, t2, &names()).unwrap().0, t2);
+        assert_eq!(changed.len(), 1, "at 改了就要推送");
+        // 只是重新保存（没写 at 的那条时间跟着变）：不推送
+        let (changed, _) = st.diff(
+            parse(&v2, t2 + chrono::Duration::minutes(1), t2, &names())
+                .unwrap()
+                .0,
+            t2 + chrono::Duration::minutes(1),
+        );
+        assert!(changed.is_empty());
+        // 文件被删：之前加载过的市场全部要撤
+        assert_eq!(st.forget_all(), vec!["m1".to_string()]);
+        assert!(st.forget_all().is_empty());
     }
 }

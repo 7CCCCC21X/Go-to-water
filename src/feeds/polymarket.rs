@@ -44,6 +44,22 @@ fn ts_ms(v: Option<&Value>) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(ms)
 }
 
+/// 消息时间戳最多比本地时间超前这么多（时钟误差）。
+const FUTURE_TS_TOLERANCE_SECS: i64 = 60;
+
+/// 消息时间：不晚于本地时间。明显在未来（例如单位变成微秒，会被解析成几万年后）就改用本地时间——
+/// 一个未来时间点进了参考序列，之后所有正常数据都会被当成“乱序”丢掉，连重连都恢复不了。
+fn msg_time(v: Option<&Value>, now: DateTime<Utc>) -> DateTime<Utc> {
+    match ts_ms(v) {
+        Some(t) if t > now + chrono::Duration::seconds(FUTURE_TS_TOLERANCE_SECS) => {
+            warn!(ts = %t, "Polymarket 消息时间戳在未来（单位变了？），改用本地时间");
+            now
+        }
+        Some(t) => t.min(now),
+        None => now,
+    }
+}
+
 fn levels(v: Option<&Value>) -> Vec<(f64, f64)> {
     let Some(Value::Array(items)) = v else {
         return vec![];
@@ -54,13 +70,37 @@ fn levels(v: Option<&Value>) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// 服务端给的某一侧最优价是否与本地一致。服务端值 ≤0 或 ≥1（或缺失但明确给了另一侧）视为“该侧已空”。
-fn side_consistent(server: Option<f64>, local: Option<f64>) -> bool {
+/// 服务端随增量附带的某一侧最优价。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ServerBest {
+    /// 没带这个字段：不校验
+    Absent,
+    /// 明确说这一侧空了：`null`、空字符串、≤0 或 ≥1
+    Empty,
+    Price(f64),
+}
+
+fn server_best(v: Option<&Value>) -> ServerBest {
+    match v {
+        None => ServerBest::Absent,
+        Some(Value::Null) => ServerBest::Empty,
+        Some(Value::String(s)) if s.trim().is_empty() => ServerBest::Empty,
+        Some(x) => match num(x) {
+            Some(p) if p > 0.0 && p < 1.0 => ServerBest::Price(p),
+            Some(_) => ServerBest::Empty,
+            None => ServerBest::Absent, // 看不懂的值：不据此重连
+        },
+    }
+}
+
+/// 服务端给的某一侧最优价是否与本地一致。服务端说这一侧空了而本地还有档位 = 不一致
+/// （以前 `null` 被当成“没给”，本地残留的幽灵买一永远不会被发现）。
+fn side_consistent(server: ServerBest, local: Option<f64>) -> bool {
     match (server, local) {
-        (None, _) => true, // 没给就不校验
-        (Some(s), Some(l)) if s > 0.0 && s < 1.0 => (s - l).abs() < 1e-9,
-        (Some(s), None) => !(s > 0.0 && s < 1.0),
-        (Some(_), Some(_)) => false, // 服务端说该侧为空，本地还有档位
+        (ServerBest::Absent, _) => true,
+        (ServerBest::Empty, l) => l.is_none(),
+        (ServerBest::Price(s), Some(l)) => (s - l).abs() < 1e-9,
+        (ServerBest::Price(_), None) => false,
     }
 }
 
@@ -87,17 +127,17 @@ pub fn apply_message(
                 let Some(book) = books.get_mut(asset) else {
                     continue;
                 };
-                let ts = ts_ms(m.get("timestamp")).unwrap_or(now);
+                let ts = msg_time(m.get("timestamp"), now);
                 book.replace(levels(m.get("bids")), levels(m.get("asks")), ts);
                 touched.insert(asset.to_string());
             }
             Some("price_change") => {
-                let ts = ts_ms(m.get("timestamp")).unwrap_or(now);
+                let ts = msg_time(m.get("timestamp"), now);
                 let Some(Value::Array(changes)) = m.get("price_changes") else {
                     continue;
                 };
                 // 每个 asset 最后一条变动附带的服务端最优价
-                let mut server_best: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
+                let mut last_best: HashMap<String, (ServerBest, ServerBest)> = HashMap::new();
                 for c in changes {
                     let Some(asset) = c.get("asset_id").and_then(Value::as_str) else {
                         continue;
@@ -118,12 +158,12 @@ pub fn apply_message(
                         touched.insert(asset.to_string());
                     }
                     // 每条都覆盖：只有某个 asset 的“最后一条”变动附带的最优价才对应最终状态
-                    let sb = c.get("best_bid").and_then(num);
-                    let sa = c.get("best_ask").and_then(num);
-                    server_best.insert(asset.to_string(), (sb, sa));
+                    let sb = server_best(c.get("best_bid"));
+                    let sa = server_best(c.get("best_ask"));
+                    last_best.insert(asset.to_string(), (sb, sa));
                 }
-                for (asset, (sb, sa)) in server_best {
-                    if sb.is_none() && sa.is_none() {
+                for (asset, (sb, sa)) in last_best {
+                    if sb == ServerBest::Absent && sa == ServerBest::Absent {
                         continue; // 最后一条没带最优价：无法校验最终状态
                     }
                     let Some(book) = books.get(&asset) else {
@@ -317,14 +357,32 @@ pub async fn run(cfg: PolymarketConfig, subs: Vec<PolySub>, ev_tx: UnboundedSend
     }
 }
 
+/// WS 建连、发送的超时。
+const WS_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn send_timeout<S>(ws: &mut S, msg: Message) -> Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    tokio::time::timeout(WS_IO_TIMEOUT, ws.send(msg))
+        .await
+        .map_err(|_| anyhow!("Polymarket WS 发送超时（{} 秒）", WS_IO_TIMEOUT.as_secs()))?
+        .context("Polymarket WS 发送失败")
+}
+
 async fn session(
     cfg: &PolymarketConfig,
     subs: &[PolySub],
     ev_tx: &UnboundedSender<Event>,
 ) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(cfg.ws_url.as_str())
-        .await
-        .context("连接 Polymarket WS")?;
+    // 建连（含 TLS 握手）和每次发送都限时：卡住的握手 / 发送不能让整个采集任务永远挂住
+    let (mut ws, _) = tokio::time::timeout(
+        WS_IO_TIMEOUT,
+        tokio_tungstenite::connect_async(cfg.ws_url.as_str()),
+    )
+    .await
+    .map_err(|_| anyhow!("连接 Polymarket WS 超时（{} 秒）", WS_IO_TIMEOUT.as_secs()))?
+    .context("连接 Polymarket WS")?;
     let mut market_of: HashMap<String, Vec<MarketId>> = HashMap::new();
     for s in subs {
         market_of
@@ -333,8 +391,7 @@ async fn session(
             .push(s.market.clone());
     }
     let assets: Vec<String> = market_of.keys().cloned().collect();
-    ws.send(Message::Text(subscribe_message(&assets).into()))
-        .await?;
+    send_timeout(&mut ws, Message::Text(subscribe_message(&assets).into())).await?;
     info!(n = assets.len(), "Polymarket WS 已订阅");
     let mut books: HashMap<String, L2Book> =
         assets.iter().map(|a| (a.clone(), L2Book::new())).collect();
@@ -351,7 +408,7 @@ async fn session(
                 if last_msg.elapsed() > std::time::Duration::from_secs(30) {
                     bail!("30 秒没有收到任何消息（含 PONG），重连");
                 }
-                ws.send(Message::Text("PING".into())).await?;
+                send_timeout(&mut ws, Message::Text("PING".into())).await?;
             }
             msg = ws.next() => {
                 let Some(msg) = msg else { return Ok(()) };
@@ -386,7 +443,7 @@ async fn session(
                             }
                         }
                     }
-                    Message::Ping(p) => ws.send(Message::Pong(p)).await?,
+                    Message::Ping(p) => send_timeout(&mut ws, Message::Pong(p)).await?,
                     Message::Close(_) => return Ok(()),
                     _ => debug!("忽略非文本 WS 消息"),
                 }
@@ -547,6 +604,45 @@ mod tests {
         // 不认识的 asset 忽略
         let other = r#"{"event_type":"book","asset_id":"999","timestamp":"1","bids":[],"asks":[]}"#;
         assert!(apply_message(other, &mut b, Utc::now()).unwrap().is_empty());
+        // 审计 P1-17：best_bid 明确为 null / ""，本地还残留买一 → 幽灵档位，要重连
+        for null_bid in ["null", "\"\""] {
+            let mut b = books();
+            snapshot(&mut b);
+            let msg = format!(
+                r#"{{"event_type":"price_change","timestamp":"2","price_changes":[{{"asset_id":"{ASSET}","price":"0.53","size":"5","side":"SELL","best_bid":{null_bid},"best_ask":"0.52"}}]}}"#
+            );
+            assert!(
+                apply_message(&msg, &mut b, Utc::now()).is_err(),
+                "{null_bid}"
+            );
+        }
+        // 字段根本没给：不校验
+        let mut b = books();
+        snapshot(&mut b);
+        let msg = format!(
+            r#"{{"event_type":"price_change","timestamp":"2","price_changes":[{{"asset_id":"{ASSET}","price":"0.53","size":"5","side":"SELL","best_ask":"0.52"}}]}}"#
+        );
+        assert!(apply_message(&msg, &mut b, Utc::now()).is_ok());
+    }
+
+    #[test]
+    fn future_timestamps_are_clamped_to_now() {
+        // 微秒时间戳会被当成毫秒解析成几万年后：不能进入盘口时间
+        let now = Utc::now();
+        let mut b = books();
+        let snap = format!(
+            r#"{{"event_type":"book","asset_id":"{ASSET}","timestamp":"1765000000000000",
+               "bids":[{{"price":"0.5","size":"100"}}],"asks":[{{"price":"0.52","size":"50"}}]}}"#
+        );
+        apply_message(&snap, &mut b, now).unwrap();
+        assert_eq!(b[ASSET].updated_at, Some(now));
+        // 稍微超前（时钟误差内）：截到现在
+        let soon = (now + chrono::Duration::seconds(5)).timestamp_millis();
+        let delta = format!(
+            r#"{{"event_type":"price_change","timestamp":"{soon}","price_changes":[{{"asset_id":"{ASSET}","price":"0.51","size":"10","side":"BUY","best_bid":"0.51","best_ask":"0.52"}}]}}"#
+        );
+        apply_message(&delta, &mut b, now).unwrap();
+        assert!(b[ASSET].updated_at.unwrap() <= now);
     }
 
     #[test]

@@ -231,6 +231,13 @@ impl SeriesBuffer {
         }
     }
 
+    /// 去掉晚于 t 的点。
+    pub fn truncate_after(&mut self, t: DateTime<Utc>) {
+        while self.buf.back().is_some_and(|(ts, _)| *ts > t) {
+            self.buf.pop_back();
+        }
+    }
+
     /// 补一个比现有数据都早的点（重启后恢复的漂移基准）。已经有更早或同一时刻的点就不补。
     pub fn seed(&mut self, t: DateTime<Utc>, v: f64) {
         if !v.is_finite() || self.buf.front().is_some_and(|(t0, _)| *t0 <= t) {

@@ -154,10 +154,24 @@ pub fn quotes_for(event: &OddsEvent, names: &[String], now: DateTime<Utc>) -> Ve
 pub struct Budget {
     pub remaining: Option<f64>,
     pub last_cost: Option<f64>,
+    /// `remaining` 是哪个月（UTC）读到的：额度每月 1 日重置，上个月的余量不能拿来算这个月
+    pub month: Option<(i32, u32)>,
+}
+
+fn year_month(t: DateTime<Utc>) -> (i32, u32) {
+    (t.year(), t.month())
 }
 
 impl Budget {
     pub fn update_from_headers(&mut self, headers: &reqwest::header::HeaderMap) {
+        self.update_from_headers_at(headers, Utc::now());
+    }
+
+    pub fn update_from_headers_at(
+        &mut self,
+        headers: &reqwest::header::HeaderMap,
+        now: DateTime<Utc>,
+    ) {
         let get = |k: &str| {
             headers
                 .get(k)
@@ -166,6 +180,7 @@ impl Budget {
         };
         if let Some(r) = get("x-requests-remaining") {
             self.remaining = Some(r);
+            self.month = Some(year_month(now));
         }
         if let Some(c) = get("x-requests-last")
             && c > 0.0
@@ -179,6 +194,11 @@ impl Budget {
             .is_some_and(|r| r <= cfg.reserve_credits as f64)
     }
 
+    /// 余量是上个月（或更早）读到的：额度已经重置，要先用免费接口刷新。
+    pub fn from_previous_month(&self, now: DateTime<Utc>) -> bool {
+        self.remaining.is_some() && self.month.is_some_and(|m| m != year_month(now))
+    }
+
     /// 在预算约束下的最小间隔；额度耗尽返回 None。`streams` = 同时轮询的 sport 数。
     pub fn min_interval(
         &self,
@@ -189,6 +209,10 @@ impl Budget {
         let Some(remaining) = self.remaining else {
             return Some(cfg.min_interval);
         };
+        if self.from_previous_month(now) {
+            // 跨月了：旧余量不算数（不能按“剩 21 次要撑 31 天”去算间隔）
+            return Some(cfg.min_interval);
+        }
         let usable = remaining - cfg.reserve_credits as f64;
         if usable <= 0.0 {
             return None;
@@ -372,6 +396,23 @@ pub async fn run(
                 forced.insert(s.clone());
             }
         }
+        if budget.from_previous_month(now) {
+            // 新的一个月：额度已重置，先用免费接口刷新余量，否则旧的低余量会让轮询停半个月
+            match probe(&http, &cfg, &key, &mut budget).await {
+                Ok(()) => {
+                    info!(remaining = ?budget.remaining, "新的一个月，已刷新 The Odds API 额度")
+                }
+                Err(ApiError::BadKey(code)) => {
+                    error!("The Odds API key 无效（{code}），停止轮询");
+                    return;
+                }
+                Err(e) => {
+                    warn!("跨月刷新 The Odds API 额度失败：{e:?}，先按额度未知处理");
+                    budget.remaining = None;
+                    budget.month = None;
+                }
+            }
+        }
         let streams = by_sport.len();
         let Some(budget_min) = budget.min_interval(&cfg, now, streams) else {
             // 额度用完：低频用免费接口探测是否恢复（每月 1 日重置），期间引擎会因锚过期自动撤单
@@ -443,12 +484,15 @@ pub async fn run(
                                 });
                                 let quotes = quotes_for(ev, &m.cfg.names, Utc::now());
                                 debug!(market = %m.id, n = quotes.len(), "The Odds API 报价");
-                                if !quotes.is_empty() {
-                                    let _ = ev_tx.send(Event::Odds {
-                                        market: m.id.clone(),
-                                        quotes,
-                                    });
+                                if quotes.is_empty() {
+                                    warn!(market = %m.id, "The Odds API 上这场比赛暂时没有任何公司报价（全部停盘？），清掉它的旧报价");
                                 }
+                                // 完整快照：不在里面的公司（停盘、下架）由引擎移除
+                                let _ = ev_tx.send(Event::Odds {
+                                    market: m.id.clone(),
+                                    source: SOURCE.into(),
+                                    quotes,
+                                });
                                 None
                             }
                             MatchResult::Ambiguous(n) => Some(format!(
@@ -637,6 +681,28 @@ mod tests {
             month_end(now),
             "2027-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
+    }
+
+    #[test]
+    fn last_months_remaining_does_not_throttle_the_new_month() {
+        // 审计 P1-16：12 月 31 日剩 21 次（保留 20），1 月 1 日不能还按“1 次撑 31 天”算
+        let cfg = OddsApiConfig::default();
+        let dec31: DateTime<Utc> = "2026-12-31T22:00:00Z".parse().unwrap();
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-requests-remaining", "21".parse().unwrap());
+        h.insert("x-requests-last", "1".parse().unwrap());
+        let mut b = Budget::default();
+        b.update_from_headers_at(&h, dec31);
+        assert_eq!(b.month, Some((2026, 12)));
+        assert!(!b.from_previous_month(dec31));
+        let jan1: DateTime<Utc> = "2027-01-01T00:10:00Z".parse().unwrap();
+        assert!(b.from_previous_month(jan1), "跨月要先刷新余量");
+        assert_eq!(b.min_interval(&cfg, jan1, 1), Some(cfg.min_interval));
+        // 刷新后按新额度算
+        h.insert("x-requests-remaining", "500".parse().unwrap());
+        b.update_from_headers_at(&h, jan1);
+        assert!(!b.from_previous_month(jan1));
+        assert!(b.min_interval(&cfg, jan1, 1).unwrap() < Duration::hours(3));
     }
 
     #[test]
