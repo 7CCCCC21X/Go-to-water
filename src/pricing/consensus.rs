@@ -3,7 +3,9 @@
 //! 和“每家去水后取中位数”相比，这里改了三件事：
 //! 1. **锐庄为锚**：只要有新鲜的锚（Pinnacle、Betfair 交易所等），公允价只用锚计算；
 //!    软庄（高水、调价慢）只用来做偏离校验，不参与定价，避免两家滞后软庄把中位数拖偏。
-//! 2. **按权重而不是等权**：权重 = 公司权重 × 新鲜度衰减 × 1/(抽水 + 1%)。
+//! 2. **按权重而不是等权**：权重 = 公司权重 × 新鲜度衰减 × 1/(max(抽水, 2%) + 4%)。
+//!    抽水只做温和调整（0% 和 10% 抽水相差约 2.3 倍），不会让零抽水的交易所盘压过配置的公司权重；
+//!    同一个交易所的不同站点（`betfair_ex_eu` / `betfair_ex_uk`）只算一家（见 `groups`）。
 //! 3. **输出不确定度**：离散度（dispersion）、是否有锚、用了几家，交给报价层加宽价差。
 //!    只有一家来源时离散度无法估计，用 `single_source_dispersion` 兜底。
 //!
@@ -77,7 +79,15 @@ pub struct ConsensusConfig {
     pub outlier_threshold: f64,
     /// 只有一家来源时使用的离散度。
     pub single_source_dispersion: f64,
+    /// 同一个流动性来源的不同 key（公司 key → 组名）：同组只保留最新的一条，不重复计权。
+    pub groups: HashMap<String, String>,
 }
+
+/// 权重低于参与定价总权重的这个比例的报价不参与（衰减到几乎为零的旧报价只会把离散度压扁）。
+const MIN_WEIGHT_SHARE: f64 = 0.01;
+/// 有效时间取“权重占比至少这么多”的报价里最旧的一个：一条新鲜但权重很低的报价，
+/// 不能掩盖主导定价的锚已经很久没更新。
+const SIGNIFICANT_WEIGHT_SHARE: f64 = 0.10;
 
 impl Default for ConsensusConfig {
     fn default() -> Self {
@@ -100,7 +110,26 @@ impl Default for ConsensusConfig {
             default_weight: 1.0,
             outlier_threshold: 0.04,
             single_source_dispersion: 0.01,
+            groups: [
+                ("betfair_ex_eu", "betfair_ex"),
+                ("betfair_ex_uk", "betfair_ex"),
+            ]
+            .into_iter()
+            .map(|(k, g)| (k.to_string(), g.to_string()))
+            .collect(),
         }
+    }
+}
+
+impl ConsensusConfig {
+    /// 公司所属的组（没配就是它自己）。
+    pub fn group_of(&self, key: &str) -> String {
+        let key = key.to_lowercase();
+        self.groups
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+            .map(|(_, g)| g.to_lowercase())
+            .unwrap_or(key)
     }
 }
 
@@ -138,9 +167,14 @@ pub struct FairValue {
 
 /// 同一家公司只保留最新的一条（多个来源或乱序到达时去重）。
 pub fn latest_per_bookmaker(quotes: &[BookQuote]) -> Vec<BookQuote> {
+    latest_per_group(quotes, |k| k.to_string())
+}
+
+/// 同一组（同一个流动性来源）只保留最新的一条。
+fn latest_per_group(quotes: &[BookQuote], group: impl Fn(&str) -> String) -> Vec<BookQuote> {
     let mut by: HashMap<String, BookQuote> = HashMap::new();
     for q in quotes {
-        let key = q.bookmaker.to_lowercase();
+        let key = group(&q.bookmaker.to_lowercase());
         match by.get(&key) {
             Some(existing) if existing.as_of >= q.as_of => {}
             _ => {
@@ -159,7 +193,7 @@ pub fn consensus(
     now: DateTime<Utc>,
     draw_rule: Option<DrawRule>,
 ) -> Option<FairValue> {
-    let quotes = latest_per_bookmaker(quotes);
+    let quotes = latest_per_group(quotes, |k| cfg.group_of(k));
     let mut books: Vec<BookFair> = Vec::with_capacity(quotes.len());
     for q in &quotes {
         let key = q.bookmaker.to_lowercase();
@@ -199,7 +233,7 @@ pub fn consensus(
                         bf.p = p;
                         let w_book = cfg.weights.get(&key).copied().unwrap_or(cfg.default_weight);
                         let freshness = 0.5_f64.powf(age_secs / cfg.half_life_secs.max(1.0));
-                        let margin_factor = 1.0 / (d.margin.max(0.0) + 0.01);
+                        let margin_factor = 1.0 / (d.margin.max(0.02) + 0.04);
                         bf.weight = w_book * freshness * margin_factor;
                         bf.used = bf.weight > 0.0;
                     }
@@ -210,19 +244,33 @@ pub fn consensus(
     }
 
     let has_anchor = books.iter().any(|b| b.used && b.anchor);
-    // 第一步：初始公允价（有锚只用锚，加权平均；无锚用全部，加权中位数）
-    let initial = if has_anchor {
-        weighted_mean(
-            books
-                .iter()
-                .filter(|b| b.used && b.anchor)
-                .map(|b| (b.p, b.weight)),
-        )?
-    } else {
-        weighted_median(books.iter().filter(|b| b.used).map(|b| (b.p, b.weight)))?
-    };
+    let in_group = |b: &BookFair| b.used && (!has_anchor || b.anchor);
+    // 第零步：衰减到几乎为零的报价不参与（否则会把离散度压扁、把 n_used 抬高）
+    let group_weight: f64 = books.iter().filter(|b| in_group(b)).map(|b| b.weight).sum();
+    for b in books.iter_mut() {
+        if in_group(b) && b.weight < group_weight * MIN_WEIGHT_SHARE {
+            b.used = false;
+            b.note = Some(format!(
+                "权重只占 {:.2}%（报价太旧），不参与",
+                b.weight / group_weight * 100.0
+            ));
+        }
+    }
+    // 第一步：初始公允价用加权中位数（有锚只看锚）：一个坏锚拉不动初值，也就不会把好锚当成异常剔掉
+    let initial = weighted_median(
+        books
+            .iter()
+            .filter(|b| in_group(b))
+            .map(|b| (b.p, b.weight)),
+    )?;
+    // 剔除前锚之间的分歧：剔掉异常锚之后它仍然要体现在离散度里
+    let anchors_before: Vec<(f64, f64)> = books
+        .iter()
+        .filter(|b| has_anchor && in_group(b))
+        .map(|b| (b.p, b.weight))
+        .collect();
 
-    // 第二步：剔除偏离过大的公司（锚之间互相偏离太大时也剔除，避免单个坏锚）
+    // 第二步：剔除偏离过大的公司
     for b in books.iter_mut().filter(|b| b.used) {
         if (b.p - initial).abs() > cfg.outlier_threshold {
             b.used = false;
@@ -236,25 +284,41 @@ pub fn consensus(
         b.priced = b.used && (!has_anchor || b.anchor);
     }
     let pricing: Vec<&BookFair> = books.iter().filter(|b| b.priced).collect();
+    let n_used = pricing.len();
+    // 锚之间严重分歧、剔除后只剩一个锚：没有多数，判断不了谁对，不报价
+    if has_anchor && anchors_before.len() >= 2 && n_used < 2 {
+        return None;
+    }
     let p = if has_anchor {
         weighted_mean(pricing.iter().map(|b| (b.p, b.weight)))?
     } else {
         weighted_median(pricing.iter().map(|b| (b.p, b.weight)))?
     };
-    let n_used = pricing.len();
     let dispersion = if n_used >= 2 {
-        weighted_std(pricing.iter().map(|b| (b.p, b.weight)), p)
+        let after = weighted_std(pricing.iter().map(|b| (b.p, b.weight)), p);
+        if anchors_before.len() > n_used {
+            after.max(weighted_std(anchors_before.iter().copied(), p))
+        } else {
+            after
+        }
     } else {
         cfg.single_source_dispersion
     };
-    let priced_quotes: Vec<&BookQuote> = quotes
+    let priced: Vec<(&BookQuote, f64)> = quotes
         .iter()
         .zip(books.iter())
         .filter(|(_, b)| b.priced)
-        .map(|(q, _)| q)
+        .map(|(q, b)| (q, b.weight))
         .collect();
-    let as_of = priced_quotes.iter().map(|q| q.as_of).max()?;
-    let fingerprint = odds_fingerprint(priced_quotes.iter().copied());
+    let priced_weight: f64 = priced.iter().map(|(_, w)| w).sum();
+    // 有效时间：占比不小的报价里最旧的那个
+    let as_of = priced
+        .iter()
+        .filter(|(_, w)| *w >= priced_weight * SIGNIFICANT_WEIGHT_SHARE)
+        .map(|(q, _)| q.as_of)
+        .min()
+        .or_else(|| priced.iter().map(|(q, _)| q.as_of).max())?;
+    let fingerprint = odds_fingerprint(priced.iter().map(|(q, _)| *q));
 
     Some(FairValue {
         p,
@@ -407,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn as_of_is_latest_used_quote_and_dedupes_bookmakers() {
+    fn as_of_is_oldest_significant_quote_and_dedupes_bookmakers() {
         let now = Utc::now();
         let cfg = ConsensusConfig::default();
         let quotes = vec![
@@ -418,7 +482,8 @@ mod tests {
         ];
         let fv = consensus(&quotes, &cfg, now, None).unwrap();
         assert_eq!(fv.n_used, 2);
-        assert_eq!(fv.as_of, now - Duration::seconds(30));
+        // 有效时间 = 主导定价的报价里最旧的（两家权重相当：取 120 秒前那条）
+        assert_eq!(fv.as_of, now - Duration::seconds(120));
         assert!(
             fv.p > 0.45 && fv.p < 0.55,
             "旧的 1.5/2.8 不应参与: {}",
@@ -498,5 +563,155 @@ mod tests {
             Some(0.1)
         );
         assert_eq!(weighted_median(std::iter::empty()), None);
+    }
+
+    /// 指定 A 胜概率与抽水构造二元赔率（按比例加水）。
+    fn qp(book: &str, p: f64, margin: f64, age_secs: i64, now: DateTime<Utc>) -> BookQuote {
+        q(
+            book,
+            1.0 / (p * (1.0 + margin)),
+            1.0 / ((1.0 - p) * (1.0 + margin)),
+            age_secs,
+            now,
+        )
+    }
+
+    #[test]
+    fn zero_vig_exchange_does_not_outweigh_configured_weights() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        let fv = consensus(
+            &[
+                qp("pinnacle", 0.50, 0.03, 0, now),
+                qp("betfair_ex_eu", 0.51, 0.0, 0, now),
+            ],
+            &cfg,
+            now,
+            None,
+        )
+        .unwrap();
+        let w = |k: &str| fv.books.iter().find(|b| b.bookmaker == k).unwrap().weight;
+        // 配置权重 5 : 4；抽水只做温和调整，不能让 0 抽水的交易所反超
+        assert!(
+            w("pinnacle") > w("betfair_ex_eu"),
+            "{} {}",
+            w("pinnacle"),
+            w("betfair_ex_eu")
+        );
+        assert!(fv.p < 0.505, "{}", fv.p);
+    }
+
+    #[test]
+    fn one_bad_anchor_cannot_evict_two_good_ones() {
+        let now = Utc::now();
+        let mut cfg = ConsensusConfig::default();
+        cfg.anchors.push("smarkets".into());
+        cfg.weights.insert("smarkets".into(), 4.0);
+        let fv = consensus(
+            &[
+                qp("pinnacle", 0.50, 0.03, 0, now),
+                qp("smarkets", 0.505, 0.02, 0, now),
+                qp("betfair_ex_eu", 0.60, 0.0, 0, now), // 坏锚
+            ],
+            &cfg,
+            now,
+            None,
+        )
+        .unwrap();
+        let used: Vec<&str> = fv
+            .books
+            .iter()
+            .filter(|b| b.priced)
+            .map(|b| b.bookmaker.as_str())
+            .collect();
+        assert_eq!(used, vec!["pinnacle", "smarkets"], "{:?}", fv.books);
+        assert!(fv.p > 0.49 && fv.p < 0.51, "{}", fv.p);
+        // 被剔掉的坏锚仍体现在离散度里（加宽报价）
+        assert!(fv.dispersion > 0.03, "{}", fv.dispersion);
+    }
+
+    #[test]
+    fn two_anchors_disagreeing_means_no_price() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        assert!(
+            consensus(
+                &[
+                    qp("pinnacle", 0.50, 0.03, 0, now),
+                    qp("betfair_ex_eu", 0.575, 0.01, 0, now),
+                ],
+                &cfg,
+                now,
+                None,
+            )
+            .is_none(),
+            "两个锚相差 7.5¢、没有多数：不能挑一个接着紧报价"
+        );
+        // 分歧在阈值内：正常定价，离散度反映分歧
+        let fv = consensus(
+            &[
+                qp("pinnacle", 0.50, 0.03, 0, now),
+                qp("betfair_ex_eu", 0.53, 0.01, 0, now),
+            ],
+            &cfg,
+            now,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fv.n_used, 2);
+        assert!(fv.dispersion > 0.01, "{}", fv.dispersion);
+    }
+
+    #[test]
+    fn decayed_quotes_do_not_collapse_dispersion_or_hide_staleness() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        // 5 小时前的锚（权重衰减到 ~1e-9）+ 新鲜的锚
+        let fv = consensus(
+            &[
+                qp("pinnacle", 0.50, 0.03, 10, now),
+                qp("betfair_ex_eu", 0.50, 0.01, 5 * 3600, now),
+            ],
+            &cfg,
+            now,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fv.n_used, 1, "{:?}", fv.books);
+        assert!((fv.dispersion - cfg.single_source_dispersion).abs() < 1e-12);
+        // 主导定价的锚 20 分钟没更新，一条 10 秒前的低权重报价不能把有效时间刷新
+        let fv = consensus(
+            &[
+                qp("pinnacle", 0.50, 0.03, 1200, now),
+                qp("betfair_ex_eu", 0.50, 0.01, 10, now),
+            ],
+            &cfg,
+            now,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fv.as_of, now - Duration::seconds(1200));
+    }
+
+    #[test]
+    fn same_exchange_sites_count_once() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        let fv = consensus(
+            &[
+                qp("pinnacle", 0.50, 0.03, 0, now),
+                qp("betfair_ex_eu", 0.52, 0.01, 30, now),
+                qp("betfair_ex_uk", 0.52, 0.01, 0, now),
+            ],
+            &cfg,
+            now,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fv.books.len(), 2, "{:?}", fv.books);
+        assert!(
+            fv.books.iter().any(|b| b.bookmaker == "betfair_ex_uk"),
+            "保留最新的一条"
+        );
     }
 }

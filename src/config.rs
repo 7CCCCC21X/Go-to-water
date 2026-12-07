@@ -980,6 +980,7 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
     let non_negative = [
         ("poly_max_adjust", q.poly_max_adjust),
         ("poly_min_depth", q.poly_min_depth),
+        ("venue_check_min_notional", q.venue_check_min_notional),
         ("venue_check_max_spread", q.venue_check_max_spread),
         ("k_dispersion", q.k_dispersion),
         ("k_drift", q.k_drift),
@@ -989,8 +990,11 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
         ("unanchored_extra", q.unanchored_extra),
         ("no_poly_extra", q.no_poly_extra),
     ];
-    if let Some((name, _)) = non_negative.iter().find(|(_, v)| *v < 0.0) {
-        bail!("quoter.{name} 不能为负");
+    if let Some((name, _)) = non_negative
+        .iter()
+        .find(|(_, v)| !(v.is_finite() && *v >= 0.0))
+    {
+        bail!("quoter.{name} 必须是非负的有限数");
     }
     if !(q.poly_max_spread > 0.0
         && q.caution_spread_mult > 0.0

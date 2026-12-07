@@ -98,6 +98,9 @@ impl L2Book {
     }
 
     /// 中间价 ± band 范围内两侧挂单的名义金额（价格 × 数量）之和。
+    /// 中间价 ±band 内**较薄一侧**的挂单金额（USDT）。买单按价格算；卖单按 1−价格算——
+    /// 在二元市场里吃掉一张 A 的卖单等于花 1−价格 买 B，这才是对手真正投入的钱。
+    /// 只算一侧之和会被“1 股买单 + 一大堆卖单”骗过去。
     pub fn depth_notional_within(&self, band: f64) -> f64 {
         let Some(mid) = self.top().mid() else {
             return 0.0;
@@ -105,8 +108,12 @@ impl L2Book {
         let lo = key(mid - band);
         let hi = key(mid + band);
         let b: f64 = self.bids.range(lo..).map(|(k, s)| unkey(*k) * s).sum();
-        let a: f64 = self.asks.range(..=hi).map(|(k, s)| unkey(*k) * s).sum();
-        b + a
+        let a: f64 = self
+            .asks
+            .range(..=hi)
+            .map(|(k, s)| (1.0 - unkey(*k)) * s)
+            .sum();
+        b.min(a)
     }
 
     /// 从这本簿中扣掉一组“自己的挂单”（价格, 数量），返回别人挂单的视图。
@@ -319,9 +326,14 @@ mod tests {
     fn depth_within_band() {
         let mut b = L2Book::new();
         b.replace([(0.48, 100.0), (0.40, 1000.0)], [(0.52, 100.0)], ts(0));
-        // mid 0.50，band 0.03 → 只算 0.48 和 0.52 两档
+        // mid 0.50，band 0.03 → 只算 0.48 和 0.52 两档；卖单按 1−价格，取较薄的一侧
         let d = b.depth_notional_within(0.03);
-        assert!((d - (0.48 * 100.0 + 0.52 * 100.0)).abs() < 1e-9);
+        assert!((d - 48.0).abs() < 1e-9, "{d}");
+        // 审计 P1-15：1 股买单 + 250 股 0.96 卖单，不能算成 240 USDT 的深度
+        let mut thin = L2Book::new();
+        thin.replace([(0.94, 1.0)], [(0.96, 250.0)], ts(0));
+        let d = thin.depth_notional_within(0.03);
+        assert!((d - 0.94).abs() < 1e-9, "{d}");
     }
 
     #[test]

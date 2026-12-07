@@ -65,7 +65,8 @@ pub struct QuoterConfig {
     /// 用 Poly 自锚定以来的漂移修正公允价的比例 β。
     pub poly_beta: f64,
     pub poly_max_adjust: f64,
-    /// Poly 中间价 ±poly_depth_band 内的挂单金额低于此值时，不信任其信号。
+    /// Poly 中间价 ±poly_depth_band 内、**每一侧**的挂单金额（买单按价格、卖单按 1−价格，
+    /// 即吃掉它真正要花的钱）低于此值时，不信任其信号。
     pub poly_min_depth: f64,
     pub poly_max_spread: f64,
     pub drift_cancel: f64,
@@ -78,6 +79,9 @@ pub struct QuoterConfig {
     // —— 自家盘口校验 ——
     /// 自家盘口（别人的单）买卖价差不超过这个值时，才用它的中间价做方向/偏差校验。
     pub venue_check_max_spread: f64,
+    /// 方向校验（疑似 A/B 配反 → 熔断）要求自家盘口每侧最优档至少这么多 USDT：
+    /// 防止别人挂一两股的“尘埃单”就让我们熔断。
+    pub venue_check_min_notional: f64,
 
     // —— 锚的新鲜度上限（秒，按阶段）——
     pub max_anchor_age_normal_secs: f64,
@@ -97,6 +101,13 @@ pub struct QuoterConfig {
 
     /// 别人的最优价比我们的极限价差很多时，只比别人好一个 tick，不白送优势。
     pub improve_one_tick_only: bool,
+}
+
+impl QuoterConfig {
+    /// Poly 信号够不够格用来定价（深度、价差）。引擎写漂移基准序列时也用同一个标准。
+    pub fn poly_signal_ok(&self, s: &RefSignal) -> bool {
+        s.depth_notional >= self.poly_min_depth && s.spread <= self.poly_max_spread
+    }
 }
 
 impl Default for QuoterConfig {
@@ -122,7 +133,7 @@ impl Default for QuoterConfig {
             reduce_spread_mult: 1.6,
             poly_beta: 0.8,
             poly_max_adjust: 0.02,
-            poly_min_depth: 200.0,
+            poly_min_depth: 100.0,
             poly_max_spread: 0.04,
             drift_cancel: 0.03,
             basis_jump: 0.025,
@@ -131,6 +142,7 @@ impl Default for QuoterConfig {
             require_poly: false,
             cooldown_secs: 60,
             venue_check_max_spread: 0.10,
+            venue_check_min_notional: 50.0,
             max_anchor_age_normal_secs: 1800.0,
             max_anchor_age_caution_secs: 300.0,
             max_anchor_age_reduce_secs: 300.0,
@@ -263,7 +275,15 @@ pub struct Quoter {
     cooldown_until: Option<DateTime<Utc>>,
     cooldown_reason: String,
     halted: Option<String>,
+    /// 自家盘口“像是配反了”的连续观察：(第一次看到的时间, 连续次数)。
+    flip_seen: Option<(DateTime<Utc>, u32)>,
 }
+
+/// 疑似 A/B 配反要连续看到这么多次、跨越这么久才熔断（之前只撤单）。
+const FLIP_CONFIRM_COUNT: u32 = 3;
+const FLIP_CONFIRM_SECS: i64 = 10;
+/// 公允价离 0.5 至少这么远，才能区分“盘口 ≈ 1−公允价”和“盘口 ≈ 公允价”。
+const FLIP_MIN_DISTANCE: f64 = 0.10;
 
 fn secs(d: Duration) -> f64 {
     d.num_milliseconds() as f64 / 1000.0
@@ -278,6 +298,7 @@ impl Quoter {
             cooldown_until: None,
             cooldown_reason: String::new(),
             halted: None,
+            flip_seen: None,
         }
     }
 
@@ -341,9 +362,7 @@ impl Quoter {
         let mut extra = 0.0;
         let mut notes = Vec::new();
 
-        let poly = x
-            .poly_now
-            .filter(|s| s.depth_notional >= c.poly_min_depth && s.spread <= c.poly_max_spread);
+        let poly = x.poly_now.filter(|s| c.poly_signal_ok(s));
         match poly {
             Some(sig) => {
                 let p0 = x.poly_at_anchor.unwrap_or(sig.micro);
@@ -421,17 +440,35 @@ impl Quoter {
             let dev = fv.p - mid;
             if dev.abs() >= c.basis_halt {
                 let flipped = ((1.0 - fv.p) - mid).abs();
-                if flipped < c.basis_jump {
-                    let reason = format!(
-                        "Predict 盘口中间价 {mid:.3} 与公允价 {:.3} 相差 {:+.1}¢，而与 1−公允价 只差 {:.1}¢：\
-                         token_a/token_b 或 book_outcome 疑似配反，熔断",
-                        fv.p,
-                        dev * 100.0,
-                        flipped * 100.0
-                    );
-                    self.halted = Some(reason.clone());
-                    return Decision::halt(reason);
+                // 买一按价格、卖一按 1−价格算真金：吃掉它要花的钱
+                let deep = b.price * b.size >= c.venue_check_min_notional
+                    && (1.0 - a.price) * a.size >= c.venue_check_min_notional;
+                let looks_flipped =
+                    flipped < c.basis_jump && (fv.p - 0.5).abs() >= FLIP_MIN_DISTANCE && deep;
+                if looks_flipped {
+                    let (since, n) = match self.flip_seen {
+                        Some((t, n)) => (t, n + 1),
+                        None => (x.now, 1),
+                    };
+                    self.flip_seen = Some((since, n));
+                    if n >= FLIP_CONFIRM_COUNT
+                        && x.now - since >= Duration::seconds(FLIP_CONFIRM_SECS)
+                    {
+                        let reason = format!(
+                            "Predict 盘口中间价 {mid:.3} 与公允价 {:.3} 相差 {:+.1}¢，而与 1−公允价 只差 {:.1}¢（连续 {n} 次）：\
+                             token_a/token_b 或 book_outcome 疑似配反，熔断",
+                            fv.p,
+                            dev * 100.0,
+                            flipped * 100.0
+                        );
+                        self.halted = Some(reason.clone());
+                        return Decision::halt(reason);
+                    }
+                    return Decision::cancel(format!(
+                        "Predict 盘口中间价 {mid:.3} ≈ 1−公允价，疑似 A/B 配反（确认中 {n}/{FLIP_CONFIRM_COUNT}），暂不挂单"
+                    ));
                 }
+                self.flip_seen = None;
                 return Decision::cancel(format!(
                     "Predict 盘口中间价 {mid:.3} 与公允价 {:.3} 相差 {:+.1}¢，暂不挂单",
                     fv.p,
@@ -439,6 +476,7 @@ impl Quoter {
                 ));
             }
         }
+        self.flip_seen = None;
 
         if let Some(until) = self.cooldown_until {
             if x.now < until {
@@ -1023,37 +1061,70 @@ mod tests {
 
     #[test]
     fn venue_orientation_check() {
+        let book = |bid: f64, ask: f64, size: f64| Top {
+            bid: Some(Level { price: bid, size }),
+            ask: Some(Level { price: ask, size }),
+        };
+        let at = |x: &QuoteInputs, secs: i64| {
+            let mut y = x.clone();
+            y.now = x.now + Duration::seconds(secs);
+            y
+        };
+        // Predict 盘口（别人的单）在 0.24/0.26：正好是 1 − 公允价 → token 配反。
+        // 要连续看到 3 次、跨越 10 秒才熔断，之前只撤单
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.75);
-        // Predict 盘口（别人的单）在 0.24/0.26：正好是 1 − 公允价 → token 配反
-        x.venue_top = Top {
-            bid: Some(Level {
-                price: 0.24,
-                size: 100.0,
-            }),
-            ask: Some(Level {
-                price: 0.26,
-                size: 100.0,
-            }),
-        };
-        match q.decide(&x) {
+        x.venue_top = book(0.24, 0.26, 300.0);
+        for secs in [0, 5] {
+            match q.decide(&at(&x, secs)) {
+                Decision::CancelAll {
+                    halt: false,
+                    reason,
+                    ..
+                } => assert!(reason.contains("确认中"), "{reason}"),
+                d => panic!("{d:?}"),
+            }
+        }
+        match q.decide(&at(&x, 10)) {
             Decision::CancelAll {
                 halt: true, reason, ..
             } => assert!(reason.contains("配反"), "{reason}"),
             d => panic!("{d:?}"),
         }
+        // 尘埃单（每侧不到 50 USDT）：再多次也不熔断
+        let mut q = Quoter::new(QuoterConfig::default());
+        x.venue_top = book(0.24, 0.26, 2.0);
+        for secs in [0, 5, 10, 20, 60] {
+            assert!(matches!(
+                q.decide(&at(&x, secs)),
+                Decision::CancelAll { halt: false, .. }
+            ));
+        }
+        // 中途恢复正常：计数清零
+        let mut q = Quoter::new(QuoterConfig::default());
+        x.venue_top = book(0.24, 0.26, 300.0);
+        q.decide(&at(&x, 0));
+        q.decide(&at(&x, 5));
+        x.venue_top = Top::default();
+        assert!(matches!(q.decide(&at(&x, 6)), Decision::Quote(_)));
+        x.venue_top = book(0.24, 0.26, 300.0);
+        assert!(matches!(
+            q.decide(&at(&x, 12)),
+            Decision::CancelAll { halt: false, .. }
+        ));
+        // 公允价靠近 0.5（0.56 对盘口 0.40/0.48）：分不清是不是配反，只撤单
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut y = inputs(0.56);
+        y.venue_top = book(0.40, 0.48, 1000.0);
+        for secs in [0, 5, 10, 30] {
+            assert!(matches!(
+                q.decide(&at(&y, secs)),
+                Decision::CancelAll { halt: false, .. }
+            ));
+        }
         // 偏差大但不是镜像：只撤单不熔断
         let mut q = Quoter::new(QuoterConfig::default());
-        x.venue_top = Top {
-            bid: Some(Level {
-                price: 0.55,
-                size: 100.0,
-            }),
-            ask: Some(Level {
-                price: 0.57,
-                size: 100.0,
-            }),
-        };
+        x.venue_top = book(0.55, 0.57, 300.0);
         assert!(matches!(
             q.decide(&x),
             Decision::CancelAll { halt: false, .. }

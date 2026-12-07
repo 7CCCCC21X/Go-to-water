@@ -828,7 +828,9 @@ impl Engine {
                 }
                 m.ref_signal = signal;
                 m.ref_alive_at = Some(now);
-                if let Some(s) = signal {
+                // 只有能用来定价的信号才进漂移基准序列：参考市场标记不可用、盘口太薄或太宽时
+                // 的价格不能当作“锚定时刻的 Poly 价”，否则一次薄盘口就会造成永久的偏差熔断
+                if let Some(s) = signal.filter(|s| m.ref_usable && m.quoter.cfg.poly_signal_ok(s)) {
                     m.ref_series.push(s.ts, s.micro);
                 }
                 self.evaluate(&market, now);
@@ -1313,6 +1315,27 @@ impl Engine {
             .venue_book
             .as_ref()
             .filter(|_| m.venue_book_at.is_some_and(|t| now - t <= book_max_age));
+        // 当前可用的 Poly 信号：参考市场可用、连接没断（数据或心跳够新）
+        let alive_at = m
+            .ref_alive_at
+            .into_iter()
+            .chain(m.ref_signal.map(|s| s.ts))
+            .max();
+        let poly_now = m
+            .ref_signal
+            .filter(|_| m.ref_usable)
+            .filter(|_| alive_at.is_some_and(|t| now - t <= self.engine_cfg.poly_max_age));
+        let poly_at_anchor = m.anchor_ref_time.and_then(|t| m.ref_series.reference_at(t));
+        // 成交毒性：先用最新的“锚 + Poly 漂移”（只用合格的 Poly 信号）结算到期的 markout，
+        // 再算这一轮的加宽。不报价的时候也照常结算，markout 不会被推迟到恢复报价时
+        if let Some(f) = &m.fair {
+            let drift = poly_now
+                .filter(|s| m.quoter.cfg.poly_signal_ok(s))
+                .zip(poly_at_anchor)
+                .map_or(0.0, |(s, p0)| s.micro - p0);
+            m.tox
+                .on_fair(&self.tox_cfg, now, (f.p + drift).clamp(0.0, 1.0));
+        }
 
         let decision = if self.shutting_down {
             Decision::cancel("正在退出，只撤不挂")
@@ -1332,16 +1355,6 @@ impl Engine {
         } else if require_book && fresh_book.is_some_and(L2Book::is_crossed) {
             Decision::cancel("自家盘口交叉（数据异常），暂停挂单")
         } else {
-            let alive_at = m
-                .ref_alive_at
-                .into_iter()
-                .chain(m.ref_signal.map(|s| s.ts))
-                .max();
-            let poly_now = m
-                .ref_signal
-                .filter(|_| m.ref_usable)
-                .filter(|_| alive_at.is_some_and(|t| now - t <= self.engine_cfg.poly_max_age));
-            let poly_at_anchor = m.anchor_ref_time.and_then(|t| m.ref_series.reference_at(t));
             let venue_raw = fresh_book.map(L2Book::top).unwrap_or_default();
             let venue_top = match fresh_book {
                 Some(b) if own_on_book => b.without(&m.own_book_levels(now)).top(),
@@ -1375,20 +1388,6 @@ impl Engine {
             m.quoter.decide(&inputs)
         };
 
-        // 成交毒性：用最新公允价（撤单状态下用锚 + Poly 漂移）结算到期的 markout
-        let fair_now = match &decision {
-            Decision::Quote(p) => Some(p.fair),
-            _ => m.fair.as_ref().map(|f| {
-                let drift = m
-                    .ref_signal
-                    .zip(m.anchor_ref_time.and_then(|t| m.ref_series.reference_at(t)))
-                    .map_or(0.0, |(s, p0)| s.micro - p0);
-                (f.p + drift).clamp(0.0, 1.0)
-            }),
-        };
-        if let Some(f) = fair_now {
-            m.tox.on_fair(&self.tox_cfg, now, f);
-        }
         if let Decision::Quote(p) = &decision {
             m.last_fused_fair = Some(p.fair);
         }
@@ -2546,13 +2545,11 @@ token_b = "222"
         h.engine.usdt_balance = Some(1e9);
         h.send(odds(t0, 1.95, 1.95), t0);
         let (bid, ask) = h.quotes();
-        assert!(approx(bid, 0.48) && approx(ask, 0.53), "{bid:?} {ask:?}");
+        let (bid, ask) = (bid.unwrap(), ask.unwrap());
+        assert!(bid < 0.5 && ask > 0.5 && ask - bid < 0.08, "{bid} {ask}");
+        // 自家盘口里最好的两档就是我们自己的单
         let mut book = L2Book::new();
-        book.replace(
-            [(0.48, 50.0), (0.30, 10.0)],
-            [(0.53, 50.0), (0.70, 10.0)],
-            t0,
-        );
+        book.replace([(bid, 50.0), (0.30, 10.0)], [(ask, 50.0), (0.70, 10.0)], t0);
         h.send(
             Event::VenueBook {
                 market: "m".into(),
@@ -3254,5 +3251,23 @@ token_b = "222"
                 .iter()
                 .any(|c| matches!(c, VenueCommand::Place { .. }))
         );
+    }
+
+    #[test]
+    fn thin_poly_book_does_not_poison_the_drift_baseline() {
+        // 审计 P1-15：锚定前的一个薄盘口（每侧几美元）不能成为“锚定时刻的 Poly 价”
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.30, 0.32, 5.0), t0);
+        let t1 = t0 + Duration::seconds(1);
+        h.send(odds(t1, 1.95, 1.95), t1);
+        let t2 = t1 + Duration::seconds(1);
+        h.send(reference(t2, 0.49, 0.51, 1000.0), t2);
+        assert!(
+            h.market().quoter.halted().is_none(),
+            "{:?}",
+            h.market().quoter.halted()
+        );
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
     }
 }
