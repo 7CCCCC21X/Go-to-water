@@ -32,10 +32,21 @@ impl Execution {
     /// 代价是会同时持有 A 和 B（成对持有无风险，但资金要等结算或 merge 才释放）。
     /// `allow_sell = true` 时，有对应持仓就卖出平仓以释放资金。
     pub fn choose(side: QuoteSide, pos: &Position, size: f64, allow_sell: bool) -> Execution {
+        Self::choose_sellable(side, pos.a, pos.b, size, allow_sell)
+    }
+
+    /// 同 [`Execution::choose`]，但按“可卖”的持仓判断（总持仓减去在途卖单已锁定的部分）。
+    pub fn choose_sellable(
+        side: QuoteSide,
+        sellable_a: f64,
+        sellable_b: f64,
+        size: f64,
+        allow_sell: bool,
+    ) -> Execution {
         match side {
-            QuoteSide::Bid if allow_sell && pos.b >= size => Execution::SellB,
+            QuoteSide::Bid if allow_sell && sellable_b + 1e-9 >= size => Execution::SellB,
             QuoteSide::Bid => Execution::BuyA,
-            QuoteSide::Ask if allow_sell && pos.a >= size => Execution::SellA,
+            QuoteSide::Ask if allow_sell && sellable_a + 1e-9 >= size => Execution::SellA,
             QuoteSide::Ask => Execution::BuyB,
         }
     }
@@ -165,7 +176,7 @@ pub fn committed_worst_case(pos: &Position, orders: impl IntoIterator<Item = Ope
 }
 
 /// 报价时用的风险视图（由引擎按全局状态算好）。
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct RiskView {
     pub pnl_if_a: f64,
     pub pnl_if_b: f64,
@@ -174,8 +185,12 @@ pub struct RiskView {
     pub event_limit: f64,
     /// 本市场已到/超过自己的额度：只允许减仓，且减仓量不超过净仓（不能反手）。
     pub over_limit: bool,
-    /// 还能用于新买单的 USDT（实盘 = 链上余额 − 其他买单占用；模拟盘为无穷大）。
+    /// 本市场还能用于买单的 USDT（实盘 = 可用余额 − 其他市场买单占用；模拟盘为无穷大）。
+    /// 不扣本市场自己的挂单：否则挂上去的单会因为“占了自己的额度”被撤掉，撤完又挂。
     pub collateral_room: f64,
+    /// 可以直接卖出（不占 USDT）的持仓股数（`allow_sell_inventory = false` 时为 0）。
+    pub sellable_a: f64,
+    pub sellable_b: f64,
 }
 
 impl RiskView {
@@ -187,6 +202,8 @@ impl RiskView {
             event_limit: f64::INFINITY,
             over_limit: false,
             collateral_room: f64::INFINITY,
+            sellable_a: 0.0,
+            sellable_b: 0.0,
         }
     }
 
@@ -206,7 +223,25 @@ impl RiskView {
             event_limit,
             over_limit: pos.worst_case_loss() >= event_limit - 1e-9,
             collateral_room,
+            sellable_a: 0.0,
+            sellable_b: 0.0,
         }
+    }
+
+    /// 设置可直接卖出的持仓（只在允许卖出持仓时调用）。
+    pub fn with_sellable(mut self, a: f64, b: f64) -> Self {
+        self.sellable_a = a.max(0.0);
+        self.sellable_b = b.max(0.0);
+        self
+    }
+
+    /// 这一侧挂 `size` 股能否整单用“卖出持仓”实现（不占 USDT）。
+    pub fn sells(&self, side: QuoteSide, size: f64) -> bool {
+        let s = match side {
+            QuoteSide::Bid => self.sellable_b,
+            QuoteSide::Ask => self.sellable_a,
+        };
+        size > 0.0 && size <= s + 1e-9
     }
 
     pub fn is_reducing(&self, side: QuoteSide) -> bool {
@@ -231,7 +266,7 @@ impl RiskView {
         let by_loss = ((self.event_limit + other_pnl) / cost).max(0.0);
         let by_collateral = (self.collateral_room / cost).max(0.0);
         let net_abs = self.net.abs();
-        let cap = if self.is_reducing(side) {
+        let risk_cap = if self.is_reducing(side) {
             // 减仓到 0 永远不会增加最坏亏损；超限时只许减到 0，不许反手
             if self.over_limit {
                 net_abs
@@ -243,7 +278,12 @@ impl RiskView {
         } else {
             by_loss
         };
-        cap.min(by_collateral)
+        // 买入要占 USDT；整单卖出手上的持仓不占 USDT（USDT 用光时也能卖仓）
+        let sellable = match side {
+            QuoteSide::Bid => self.sellable_b,
+            QuoteSide::Ask => self.sellable_a,
+        };
+        risk_cap.min(by_collateral).max(risk_cap.min(sellable))
     }
 }
 

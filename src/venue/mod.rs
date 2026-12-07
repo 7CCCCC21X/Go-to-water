@@ -51,11 +51,19 @@ pub enum ExecReport {
     },
     /// 已撤（含过期、被交易所取消）。之后仍可能收到撤单前已撮合部分的成交。
     Cancelled { market: MarketId, client_id: u64 },
+    /// 撤单没成功。`gone = true` 只在执行通道确定这张单已不在交易所时才设（例如本地早已不跟踪它）；
+    /// 绝不能靠匹配错误文字判断（网关的 “404 Not Found” 不代表订单没了）。
     CancelRejected {
         market: MarketId,
         client_id: u64,
         reason: String,
+        gone: bool,
     },
+    /// 交易所已撮合（FILLED），但链上结算还没完成（amountFilled 还没到）：
+    /// 这张单继续占着风险和资金额度，不能当作已撤，更不能在同侧补单。
+    Settling { market: MarketId, client_id: u64 },
+    /// 执行通道发现无法安全继续的异常（例如成交量单位对不上、结算长时间不到账）：熔断该市场。
+    Fault { market: MarketId, reason: String },
     Fill {
         market: MarketId,
         client_id: u64,
@@ -77,6 +85,8 @@ impl ExecReport {
             | ExecReport::PlaceUnknown { market, .. }
             | ExecReport::Cancelled { market, .. }
             | ExecReport::CancelRejected { market, .. }
+            | ExecReport::Settling { market, .. }
+            | ExecReport::Fault { market, .. }
             | ExecReport::Fill { market, .. } => market,
         }
     }

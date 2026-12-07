@@ -73,6 +73,10 @@ pub struct EngineConfig {
     /// 下单被拒后的退避上限。
     #[serde(with = "dur")]
     pub reject_backoff_max: Duration,
+    /// 实盘撤单完成后，这段时间内仍按原单剩余量计入风险和资金：撤单前可能已撮合、
+    /// 链上还没结算的部分会稍后才出现，不能马上把额度让给新单。模拟盘不用。
+    #[serde(with = "dur")]
+    pub settle_grace: Duration,
     /// 锚的赔率持续不变、且一直被数据源确认时，多久之后把 Poly 漂移的基准移到当前。
     #[serde(with = "dur")]
     pub drift_rebase_after: Duration,
@@ -102,6 +106,7 @@ impl Default for EngineConfig {
             require_venue_book: None,
             allow_sell_inventory: false,
             reject_backoff_max: Duration::seconds(60),
+            settle_grace: Duration::seconds(20),
             drift_rebase_after: Duration::minutes(15),
             status_every: Duration::seconds(30),
             paper_fee_rate: 0.0,
@@ -647,6 +652,29 @@ impl AppConfig {
         {
             bail!("toxicity: horizon_secs > 0, 0 < ewma_alpha ≤ 1, burst_fills ≥ 1");
         }
+        if ![
+            t.decay_half_life_secs,
+            t.penalty_k,
+            t.max_penalty,
+            t.alarm_threshold,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            || t.decay_half_life_secs <= 0.0
+            || t.penalty_k < 0.0
+            || t.max_penalty < 0.0
+            || t.burst_window_secs <= 0
+        {
+            bail!(
+                "toxicity: decay_half_life_secs > 0、penalty_k ≥ 0、max_penalty ≥ 0、burst_window_secs > 0，且都是有限数"
+            );
+        }
+        // 全局 [quoter] 本身也要合法（没有市场、或每个市场都覆盖了某些字段时也要查）
+        validate_quoter(&self.quoter).context("[quoter]")?;
+        let pm = &self.polymarket;
+        if !(pm.depth_band.is_finite() && pm.depth_band > 0.0 && pm.depth_band <= 0.5) {
+            bail!("polymarket.depth_band 必须在 (0, 0.5]");
+        }
         let rc = &self.reconcile;
         if !(rc.size_tolerance >= 0.0 && rc.size_tolerance < 1.0 && rc.price_tolerance_ticks >= 0.0)
         {
@@ -698,9 +726,44 @@ impl AppConfig {
         }
 
         let mut ids = HashSet::new();
+        // 同一个 Predict 市场 / token 配给两场：余额核对、持仓同步和单场额度都会串
+        let mut predict_ids: std::collections::HashMap<String, &str> = Default::default();
         for m in &self.markets {
             if !ids.insert(&m.id) {
                 bail!("市场 id 重复: {}", m.id);
+            }
+            if let Some(p) = &m.initial_position
+                && !([p.a, p.b, p.cost]
+                    .iter()
+                    .all(|v| v.is_finite() && *v >= 0.0))
+            {
+                bail!(
+                    "市场 {} 的 initial_position：a / b / cost 必须是非负的有限数",
+                    m.id
+                );
+            }
+            if let Some(p) = &m.predict {
+                for (what, v) in [
+                    ("market_id", p.market_id.trim()),
+                    ("token", p.token_a.trim()),
+                    ("token", p.token_b.trim()),
+                ] {
+                    if v.is_empty() || is_placeholder(v) {
+                        continue;
+                    }
+                    let key = format!("{what}:{v}");
+                    if let Some(other) = predict_ids.insert(key, &m.id)
+                        && other != m.id
+                    {
+                        bail!("Predict {what} {v} 同时配给了市场 {other} 和 {}", m.id);
+                    }
+                }
+                if !p.token_a.trim().is_empty()
+                    && !is_placeholder(&p.token_a)
+                    && p.token_a.trim() == p.token_b.trim()
+                {
+                    bail!("市场 {}：token_a 和 token_b 相同", m.id);
+                }
             }
             self.schedule_for(m)?;
             let q = self.quoter_for(m)?;
@@ -901,6 +964,48 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
     if q.min_notional < 0.0 || q.max_skew < 0.0 {
         bail!("quoter: min_notional / max_skew 不能为负");
     }
+    // 运行时会用 clamp(-poly_max_adjust, poly_max_adjust)：负数会让程序崩溃
+    let non_negative = [
+        ("poly_max_adjust", q.poly_max_adjust),
+        ("poly_min_depth", q.poly_min_depth),
+        ("venue_check_max_spread", q.venue_check_max_spread),
+        ("k_dispersion", q.k_dispersion),
+        ("k_drift", q.k_drift),
+        ("k_basis", q.k_basis),
+        ("stale_grace_secs", q.stale_grace_secs),
+        ("stale_per_min", q.stale_per_min),
+        ("unanchored_extra", q.unanchored_extra),
+        ("no_poly_extra", q.no_poly_extra),
+    ];
+    if let Some((name, _)) = non_negative.iter().find(|(_, v)| *v < 0.0) {
+        bail!("quoter.{name} 不能为负");
+    }
+    if !(q.poly_max_spread > 0.0
+        && q.caution_spread_mult > 0.0
+        && q.reduce_spread_mult > 0.0
+        && q.basis_ewma_alpha > 0.0
+        && q.basis_ewma_alpha <= 1.0)
+    {
+        bail!(
+            "quoter: poly_max_spread、caution_spread_mult、reduce_spread_mult 必须为正，0 < basis_ewma_alpha ≤ 1"
+        );
+    }
+    if !(q.max_anchor_age_normal_secs > 0.0
+        && q.max_anchor_age_caution_secs > 0.0
+        && q.max_anchor_age_reduce_secs > 0.0)
+    {
+        bail!("quoter: max_anchor_age_*_secs 必须为正");
+    }
+    // 价格上下限要在 tick 上，否则钳位出来的价格不在档位上，会被交易所拒单
+    let on_tick = |p: f64| ((p / q.tick) - (p / q.tick).round()).abs() < 1e-6;
+    if !on_tick(q.min_price) || !on_tick(q.max_price) {
+        bail!(
+            "quoter: min_price {} / max_price {} 必须是 tick {} 的整数倍",
+            q.min_price,
+            q.max_price,
+            q.tick
+        );
+    }
     Ok(())
 }
 
@@ -935,6 +1040,36 @@ pub fn merge<T: Serialize + DeserializeOwned>(base: &T, over: &toml::Table) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_validation_gaps_are_closed() {
+        // 往 SAMPLE 已有的 [quoter] 段里加一行
+        let quoter = |line: &str| {
+            AppConfig::parse(&SAMPLE.replacen("[quoter]\n", &format!("[quoter]\n{line}\n"), 1))
+                .map(|_| ())
+        };
+        let msg = |r: Result<()>| format!("{:#}", r.unwrap_err());
+        // 运行时 clamp(-x, x) 会崩溃
+        assert!(msg(quoter("poly_max_adjust = -0.02")).contains("poly_max_adjust"));
+        // 价格上下限不在 tick 上：钳位出来的价格会被交易所拒
+        assert!(msg(quoter("min_price = 0.035")).contains("tick"));
+        let r = AppConfig::parse(&format!("{SAMPLE}\n[polymarket]\ndepth_band = 0\n")).map(|_| ());
+        assert!(msg(r).contains("depth_band"));
+        let two = |a: &str, b: &str| {
+            format!(
+                "[[markets]]\nid = \"x1\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T00:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\n[markets.predict]\nmarket_id = \"{a}\"\ntoken_a = \"1{a}\"\ntoken_b = \"2{a}\"\n\n[[markets]]\nid = \"x2\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T00:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\n[markets.predict]\nmarket_id = \"{b}\"\ntoken_a = \"1{b}\"\ntoken_b = \"2{b}\"\n"
+            )
+        };
+        assert!(AppConfig::parse(&two("111", "222")).is_ok());
+        let e = AppConfig::parse(&two("111", "111")).unwrap_err();
+        assert!(format!("{e:#}").contains("同时配给了"), "{e:#}");
+        let nan = SAMPLE.replacen(
+            "[[markets]]\n",
+            "[[markets]]\ninitial_position = { a = nan, b = 0.0, cost = 0.0 }\n",
+            1,
+        );
+        assert!(AppConfig::parse(&nan).is_err());
+    }
 
     #[test]
     fn selection_tier_overrides() {

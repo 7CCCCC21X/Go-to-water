@@ -121,6 +121,7 @@ impl PaperVenue {
                         market,
                         client_id,
                         reason: "not found".into(),
+                        gone: true,
                     }];
                 }
                 self.cancel_one(client_id, now).into_iter().collect()

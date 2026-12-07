@@ -552,7 +552,7 @@ impl RestError {
         match self {
             RestError::Transport(_) | RestError::Parse(_) => true,
             RestError::Status { status, code, .. } => {
-                *status >= 500 || code == "create_order_duplicate_order"
+                *status >= 500 || *status == 408 || code == "create_order_duplicate_order"
             }
         }
     }
@@ -672,6 +672,29 @@ pub struct VenueOrder {
     pub amount: u128,
     pub amount_filled: u128,
     pub status: String,
+}
+
+/// `GET /v1/orders/{hash}` 的 200 响应：必须带一个能解析的 `data` 订单。
+pub fn parse_order_response(v: &Value) -> Result<VenueOrder, RestError> {
+    v.get("data")
+        .and_then(parse_venue_order)
+        .ok_or_else(|| RestError::Parse("按 hash 查单：200 响应里没有可解析的 data".into()))
+}
+
+/// 自己的挂单最多拉这么多页（每页 150）。
+const OPEN_ORDER_PAGES: usize = 20;
+
+/// 查询参数里的值做百分号编码（游标可能含 + / = 等字符）。
+pub fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 pub fn parse_venue_order(v: &Value) -> Option<VenueOrder> {
@@ -951,35 +974,47 @@ impl PredictRest {
     pub async fn open_orders(&self) -> Result<Vec<VenueOrder>, RestError> {
         let mut out = Vec::new();
         let mut after: Option<String> = None;
-        for _ in 0..20 {
+        for _ in 0..OPEN_ORDER_PAGES {
             let mut path = format!("{}?status=OPEN&first=150", self.cfg.orders_path);
             if let Some(c) = &after {
-                path.push_str(&format!("&after={c}"));
+                path.push_str(&format!("&after={}", url_encode(c)));
             }
             let v = self.request(reqwest::Method::GET, &path, None).await?;
-            let page: Vec<VenueOrder> = v
+            // 200 但没有 data 数组：当作错误，绝不能当成“没有挂单”（那会让所有活单被当作已消失）
+            let items = v
                 .get("data")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(parse_venue_order).collect())
-                .unwrap_or_default();
-            let n = page.len();
+                .ok_or_else(|| RestError::Parse("GET /v1/orders 的响应里没有 data 数组".into()))?;
+            let page: Vec<VenueOrder> = items.iter().filter_map(parse_venue_order).collect();
+            if page.len() < items.len() {
+                warn!(
+                    bad = items.len() - page.len(),
+                    "有挂单数据格式不对，已跳过（它们会按 hash 单独核对）"
+                );
+            }
+            let n = items.len();
             out.extend(page);
             after = v
                 .get("cursor")
                 .and_then(as_string)
                 .filter(|c| !c.is_empty());
             if after.is_none() || n == 0 {
-                break;
+                return Ok(out);
             }
         }
+        error!(
+            pages = OPEN_ORDER_PAGES,
+            "自己的挂单超过 {OPEN_ORDER_PAGES} 页仍没拉完，之后的挂单这一轮看不到"
+        );
         Ok(out)
     }
 
-    /// 按 hash 查订单；404 返回 None。
+    /// 按 hash 查订单。只有交易所明确回 404 才返回 None；200 但内容不对是错误
+    /// （网关异常的 200 不能当成“订单不存在”，否则活单会被当成已撤）。
     pub async fn order_by_hash(&self, hash: &str) -> Result<Option<VenueOrder>, RestError> {
         let path = self.cfg.order_by_hash_path.replace("{hash}", hash);
         match self.request(reqwest::Method::GET, &path, None).await {
-            Ok(v) => Ok(v.get("data").and_then(parse_venue_order)),
+            Ok(v) => parse_order_response(&v).map(Some),
             Err(e) if e.status() == Some(404) => Ok(None),
             Err(e) => Err(e),
         }
@@ -1236,10 +1271,37 @@ pub enum TState {
     Open,
     /// 下单结果未知：正在按 hash 查
     Unknown,
-    /// 已发撤单请求
+    /// 已发撤单请求（或撤单结果待查）
     Cancelling,
-    /// 已终结（撤销/成交/过期/作废）：继续观察一段时间，等撤单前已撮合部分的链上结算
+    /// 交易所已撮合（FILLED），链上结算未完成：等 amountFilled 到齐，期间不能当作已结束
+    Settling,
+    /// 已终结（撤销/成交完/过期/作废）：继续观察一段时间，等撤单前已撮合部分的链上结算
     Final,
+}
+
+/// 到 `next_check` 时要做的事（显式区分，避免把“查单”错发成“撤单”）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NextAction {
+    /// 按 hash 查订单状态
+    Query,
+    /// 重发撤单
+    Remove,
+}
+
+/// 交易所 `amount` / `amountFilled` 的单位。官方文档没写，所以每张单第一次拿到订单数据时，
+/// 用 `amount` 和本地记录的股数 / 金额比对来判定；两个都对不上就不记账、熔断该市场。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmountUnit {
+    Shares,
+    Usdt,
+}
+
+/// 一张单的股数和对应的 USDT 金额（wei）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OrderQty {
+    pub shares: u128,
+    /// 买单的 makerAmount、卖单的 takerAmount
+    pub usdt: u128,
 }
 
 #[derive(Debug, Clone)]
@@ -1252,13 +1314,68 @@ pub struct Tracked {
     pub order_id: Option<String>,
     pub state: TState,
     pub cancel_requested: bool,
+    pub qty: OrderQty,
+    pub unit: Option<AmountUnit>,
+    /// 交易所报的累计成交量（交易所单位；成交去重用）
+    pub raw_filled: u128,
+    /// 已回报给引擎的累计成交股数（wei）
     pub filled_wei: u128,
     pub created_at: DateTime<Utc>,
     pub final_at: Option<DateTime<Utc>>,
+    pub settling_since: Option<DateTime<Utc>>,
     pub next_check: Option<DateTime<Utc>>,
+    pub next_action: NextAction,
+    /// 有在途的查询 / 撤单请求：不重复发，也不在返回前清理
+    pub in_flight: bool,
+    pub in_flight_since: Option<DateTime<Utc>>,
     pub checks: u32,
-    /// 已经告诉引擎这张单结束了（Cancelled / Rejected / 成交完）
+    /// 应在簿上的单连续“查不到”（404）的次数
+    pub not_found: u32,
+    /// 连续查询失败次数（退避用）
+    pub errors: u32,
+    /// 已告诉引擎这张单结束了（Cancelled / Rejected / 成交完）
     pub engine_closed: bool,
+    /// 已因异常（单位对不上、结算超时）上报过
+    pub faulted: bool,
+}
+
+impl Tracked {
+    fn schedule(&mut self, at: DateTime<Utc>, action: NextAction) {
+        self.next_check = Some(at);
+        self.next_action = action;
+    }
+
+    /// 发出请求：标记在途。
+    fn begin(&mut self, now: DateTime<Utc>) {
+        self.in_flight = true;
+        self.in_flight_since = Some(now);
+        self.next_check = None;
+    }
+
+    /// 交易所单位 → 股（wei）。
+    fn to_shares(&self, raw: u128) -> u128 {
+        match self.unit {
+            Some(AmountUnit::Usdt) if self.qty.usdt > 0 => {
+                ((raw as f64) * (self.qty.shares as f64) / (self.qty.usdt as f64)).round() as u128
+            }
+            _ => raw,
+        }
+    }
+
+    fn fully_filled(&self) -> bool {
+        self.qty.shares > 0
+            && self.filled_wei + (self.qty.shares / 1_000_000).max(1) >= self.qty.shares
+    }
+
+    fn watching(&self, now: DateTime<Utc>, settle_watch: Duration) -> bool {
+        self.final_at.is_none_or(|f| now - f < settle_watch)
+    }
+}
+
+/// 两个金额是否相同（允许 1e-6 相对误差，至少 1e-6 股 / 美元）。
+fn near(x: u128, y: u128) -> bool {
+    let tol = (y / 1_000_000).max(1_000_000_000_000);
+    x.abs_diff(y) <= tol
 }
 
 /// 需要执行的 I/O。
@@ -1293,6 +1410,8 @@ pub struct ExecState {
     mismatch: HashMap<MarketId, u32>,
     last_block: HashMap<MarketId, u64>,
     guard_halted: HashSet<MarketId>,
+    /// 账本外挂单最近一次发撤单的时间（去重）
+    orphan_sent: HashMap<String, DateTime<Utc>>,
     pub settle_watch: Duration,
 }
 
@@ -1302,12 +1421,20 @@ const OPEN_LIST_GRACE_SECS: i64 = 3;
 const EARLY_CANCEL_SECS: i64 = 15;
 /// 链上余额允许的误差（股）。
 const BALANCE_TOLERANCE: f64 = 0.01;
+/// 应在簿上的单连续这么多次查不到（404），才当作已不存在（防主从延迟的假 404）。
+const NOT_FOUND_CONFIRM: u32 = 3;
+/// 账本外挂单的撤单请求，同一个 id 这么久内不重复发。
+const ORPHAN_RESEND_SECS: i64 = 10;
+/// 已撮合、等结算的单多久查一次。
+const SETTLING_POLL_SECS: i64 = 2;
+/// 在途请求超过这么久没回来：当作丢了，重新查。
+const IN_FLIGHT_TIMEOUT_SECS: i64 = 60;
 
-fn fill_report(t: &Tracked, delta_wei: u128, total_wei: u128, now: DateTime<Utc>) -> ExecReport {
+fn fill_report(t: &Tracked, delta_wei: u128, total_raw: u128, now: DateTime<Utc>) -> ExecReport {
     ExecReport::Fill {
         market: t.market.clone(),
         client_id: t.client_id,
-        fill_id: format!("{}:{}", t.hash, total_wei),
+        fill_id: format!("{}:{}", t.hash, total_raw),
         price: t.quote_price,
         shares: delta_wei as f64 / WEI as f64,
         // 我们只挂 post-only 单（maker），Predict 挂单方不收手续费
@@ -1329,6 +1456,7 @@ impl ExecState {
         s
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn track(
         &mut self,
         client_id: u64,
@@ -1336,6 +1464,7 @@ impl ExecState {
         exec: Execution,
         price: f64,
         hash: String,
+        qty: OrderQty,
         now: DateTime<Utc>,
     ) {
         let hash = hash.to_lowercase();
@@ -1351,12 +1480,22 @@ impl ExecState {
                 order_id: None,
                 state: TState::Placing,
                 cancel_requested: false,
+                qty,
+                unit: None,
+                raw_filled: 0,
                 filled_wei: 0,
                 created_at: now,
                 final_at: None,
+                settling_since: None,
                 next_check: None,
+                next_action: NextAction::Query,
+                in_flight: false,
+                in_flight_since: None,
                 checks: 0,
+                not_found: 0,
+                errors: 0,
                 engine_closed: false,
+                faulted: false,
             },
         );
     }
@@ -1380,25 +1519,51 @@ impl ExecState {
         }
     }
 
-    pub fn on_cancel(&mut self, client_id: u64, market: &str) -> (Vec<ExecReport>, Vec<IoAction>) {
+    fn query_action(t: &Tracked) -> IoAction {
+        IoAction::QueryHash {
+            client_id: t.client_id,
+            hash: t.hash.clone(),
+        }
+    }
+
+    pub fn on_cancel(
+        &mut self,
+        client_id: u64,
+        market: &str,
+        now: DateTime<Utc>,
+    ) -> (Vec<ExecReport>, Vec<IoAction>) {
         let Some(t) = self.tracked.get_mut(&client_id) else {
+            // 执行通道早就不跟踪这张单：它确实已经结束了
             return (
                 vec![ExecReport::CancelRejected {
                     market: market.to_string(),
                     client_id,
-                    reason: "not found".into(),
+                    reason: "执行通道没有这张单（已结束）".into(),
+                    gone: true,
                 }],
                 vec![],
             );
         };
         t.cancel_requested = true;
         match t.state {
-            // 下单回执到达后再撤；结果未知的单由按 hash 查询处理
+            // 下单回执 / 按 hash 查询之后再撤
             TState::Placing | TState::Unknown => (vec![], vec![]),
+            // 已经成交了，撤不掉：再告诉引擎一次它在等结算
+            TState::Settling => (
+                vec![ExecReport::Settling {
+                    market: t.market.clone(),
+                    client_id,
+                }],
+                vec![],
+            ),
             TState::Open | TState::Cancelling => {
                 t.state = TState::Cancelling;
-                let a = Self::remove_action(t);
-                (vec![], vec![a])
+                if t.in_flight {
+                    // 已有撤单或查询在途：等它回来再决定
+                    return (vec![], vec![]);
+                }
+                t.begin(now);
+                (vec![], vec![Self::remove_action(t)])
             }
             TState::Final => {
                 let mut reports = vec![];
@@ -1415,7 +1580,7 @@ impl ExecState {
     }
 
     /// 全撤：按 id / hash 分组，每批最多 100 个。
-    pub fn on_cancel_all(&mut self, market: Option<&str>) -> Vec<IoAction> {
+    pub fn on_cancel_all(&mut self, market: Option<&str>, now: DateTime<Utc>) -> Vec<IoAction> {
         let mut by_id: Vec<(u64, String)> = Vec::new();
         let mut by_hash: Vec<(u64, String)> = Vec::new();
         for t in self.tracked.values_mut() {
@@ -1423,8 +1588,9 @@ impl ExecState {
                 continue;
             }
             t.cancel_requested = true;
-            if matches!(t.state, TState::Open | TState::Cancelling) {
+            if matches!(t.state, TState::Open | TState::Cancelling) && !t.in_flight {
                 t.state = TState::Cancelling;
+                t.begin(now);
                 match &t.order_id {
                     Some(id) => by_id.push((t.client_id, id.clone())),
                     None => by_hash.push((t.client_id, t.hash.clone())),
@@ -1457,6 +1623,15 @@ impl ExecState {
             return (vec![], vec![]);
         };
         let market = t.market.clone();
+        if !matches!(t.state, TState::Placing | TState::Unknown) {
+            // 查询已经先一步确定了状态：回执只补 order id，不回退状态
+            if let Ok(r) = &result
+                && t.order_id.is_none()
+            {
+                t.order_id = Some(r.order_id.clone());
+            }
+            return (vec![], vec![]);
+        }
         match result {
             Ok(r) => {
                 if r.order_hash != t.hash {
@@ -1464,9 +1639,11 @@ impl ExecState {
                 }
                 t.order_id = Some(r.order_id.clone());
                 t.state = TState::Open;
+                t.next_check = None;
                 let mut actions = vec![];
-                if t.cancel_requested {
+                if t.cancel_requested && !t.in_flight {
                     t.state = TState::Cancelling;
+                    t.begin(now);
                     actions.push(Self::remove_action(t));
                 }
                 (
@@ -1481,7 +1658,7 @@ impl ExecState {
             Err(e) if e.outcome_unknown() => {
                 // 交易所可能已经接单：不能当成“被拒”，否则会重复下单、原单变孤儿
                 t.state = TState::Unknown;
-                t.next_check = Some(now);
+                t.schedule(now, NextAction::Query);
                 (
                     vec![ExecReport::PlaceUnknown {
                         market,
@@ -1513,6 +1690,12 @@ impl ExecState {
     ) -> (Vec<ExecReport>, Vec<IoAction>) {
         let mut reports = Vec::new();
         let mut actions = Vec::new();
+        for cid in client_ids {
+            if let Some(t) = self.tracked.get_mut(cid) {
+                t.in_flight = false;
+            }
+        }
+        let settle_watch = self.settle_watch;
         match result {
             Ok(r) => {
                 for cid in client_ids {
@@ -1525,6 +1708,10 @@ impl ExecState {
                     ];
                     let has =
                         |list: &Vec<String>| keys.iter().any(|k| !k.is_empty() && list.contains(k));
+                    if !matches!(t.state, TState::Cancelling | TState::Open) {
+                        // 查询已经先确定了状态（成交 / 已终结）：撤单回执不再改它
+                        continue;
+                    }
                     if has(&r.rejected) {
                         // 还在 removal lock 里：订单仍在簿上
                         t.state = TState::Open;
@@ -1532,17 +1719,16 @@ impl ExecState {
                             market: t.market.clone(),
                             client_id: *cid,
                             reason: "removal_locked".into(),
+                            gone: false,
                         });
-                    } else if has(&r.removed) || has(&r.noop) {
-                        // removed：已撤；noop：已成交或已撤。都要再按 hash 查一次最终成交量
+                    } else if has(&r.removed) {
+                        // 已撤。撤单前已撮合的部分可能稍后才结算：观察期内再查
                         t.state = TState::Final;
                         t.final_at = Some(now);
-                        t.next_check = Some(if has(&r.noop) {
-                            now
-                        } else {
-                            now + Duration::seconds(3)
-                        });
                         t.checks = 0;
+                        if t.watching(now, settle_watch) {
+                            t.schedule(now + Duration::seconds(3), NextAction::Query);
+                        }
                         if !t.engine_closed {
                             t.engine_closed = true;
                             reports.push(ExecReport::Cancelled {
@@ -1550,43 +1736,59 @@ impl ExecState {
                                 client_id: *cid,
                             });
                         }
+                    } else if has(&r.noop) {
+                        // noop：已经成交或已经撤了。先按 hash 查清楚：成交的话要等结算，
+                        // 在那之前不能告诉引擎“已撤”，否则它会马上在同侧补单
+                        t.begin(now);
+                        actions.push(Self::query_action(t));
                     } else {
                         t.state = TState::Open;
                         reports.push(ExecReport::CancelRejected {
                             market: t.market.clone(),
                             client_id: *cid,
                             reason: "撤单响应里没有这张单".into(),
+                            gone: false,
                         });
                     }
                 }
             }
-            Err(e) if e.status() == Some(401) && client_ids.len() > 1 => {
+            Err(e)
+                if e.status() == Some(401)
+                    && client_ids.len() > 1
+                    && e.code() != "reauth_failed" =>
+            {
                 // 官方：一个 id 不属于我们，整批 401。拆开逐个撤，定位坏的那个
                 for cid in client_ids {
-                    if let Some(t) = self.tracked.get(cid) {
+                    if let Some(t) = self.tracked.get_mut(cid)
+                        && matches!(t.state, TState::Cancelling | TState::Open)
+                    {
+                        t.begin(now);
                         actions.push(Self::remove_action(t));
                     }
                 }
             }
-            Err(e) if e.status() == Some(401) => {
-                // 单个也 401（重新登录后仍然）：按 hash 查它是否还存在
+            Err(e) if e.status() == Some(401) && e.code() != "reauth_failed" => {
+                // 单个也 401（重新登录后仍然）：按 hash 查它是否还存在；查到还在簿上会再撤
                 for cid in client_ids {
-                    if let Some(t) = self.tracked.get(cid) {
-                        actions.push(IoAction::QueryHash {
-                            client_id: *cid,
-                            hash: t.hash.clone(),
-                        });
+                    if let Some(t) = self.tracked.get_mut(cid)
+                        && matches!(t.state, TState::Cancelling | TState::Open)
+                    {
+                        t.begin(now);
+                        actions.push(Self::query_action(t));
                     }
                 }
             }
             Err(e) => {
                 for cid in client_ids {
-                    if let Some(t) = self.tracked.get_mut(cid) {
+                    if let Some(t) = self.tracked.get_mut(cid)
+                        && matches!(t.state, TState::Cancelling | TState::Open)
+                    {
                         t.state = TState::Open;
                         reports.push(ExecReport::CancelRejected {
                             market: t.market.clone(),
                             client_id: *cid,
                             reason: e.to_string(),
+                            gone: false,
                         });
                     }
                 }
@@ -1601,30 +1803,59 @@ impl ExecState {
         vo: &VenueOrder,
         now: DateTime<Utc>,
         reports: &mut Vec<ExecReport>,
+        actions: &mut Vec<IoAction>,
     ) {
+        let settle_watch = self.settle_watch;
         let Some(t) = self.tracked.get_mut(&cid) else {
             return;
         };
-        if t.order_id.is_none() {
+        if t.order_id.is_none() && !vo.id.is_empty() {
             t.order_id = Some(vo.id.clone());
         }
-        if vo.amount_filled > t.filled_wei {
-            let delta = vo.amount_filled - t.filled_wei;
-            t.filled_wei = vo.amount_filled;
-            reports.push(fill_report(t, delta, vo.amount_filled, now));
-            let e = self.expected.entry(t.market.clone()).or_insert((0, 0));
-            let d = delta as i128;
-            match t.exec {
-                Execution::BuyA => e.0 += d,
-                Execution::SellA => e.0 -= d,
-                Execution::BuyB => e.1 += d,
-                Execution::SellB => e.1 -= d,
+        t.not_found = 0;
+        // 成交量单位：每张单第一次判定
+        if t.unit.is_none() {
+            if vo.amount == 0 || t.qty.shares == 0 || near(vo.amount, t.qty.shares) {
+                t.unit = Some(AmountUnit::Shares);
+            } else if t.qty.usdt > 0 && near(vo.amount, t.qty.usdt) {
+                info!(market = %t.market, client_id = cid, "交易所订单的 amount 以 USDT 计，成交量按金额换算成股数");
+                t.unit = Some(AmountUnit::Usdt);
+            } else {
+                if !t.faulted {
+                    t.faulted = true;
+                    reports.push(ExecReport::Fault {
+                        market: t.market.clone(),
+                        reason: format!(
+                            "订单 {} 的 amount = {} 既不等于股数 {} 也不等于金额 {}：成交量单位无法确定，不能记账，请人工核对",
+                            t.hash, vo.amount, t.qty.shares, t.qty.usdt
+                        ),
+                    });
+                }
+                t.schedule(now + Duration::seconds(30), NextAction::Query);
+                return;
+            }
+        }
+        if vo.amount_filled > t.raw_filled {
+            let total = t.to_shares(vo.amount_filled);
+            t.raw_filled = vo.amount_filled;
+            if total > t.filled_wei {
+                let delta = total - t.filled_wei;
+                t.filled_wei = total;
+                reports.push(fill_report(t, delta, vo.amount_filled, now));
+                let e = self.expected.entry(t.market.clone()).or_insert((0, 0));
+                let d = delta as i128;
+                match t.exec {
+                    Execution::BuyA => e.0 += d,
+                    Execution::SellA => e.0 -= d,
+                    Execution::BuyB => e.1 += d,
+                    Execution::SellB => e.1 -= d,
+                }
             }
         }
         let t = self.tracked.get_mut(&cid).expect("存在");
         match vo.status.as_str() {
-            "OPEN" => {
-                if t.state == TState::Unknown {
+            "OPEN" => match t.state {
+                TState::Unknown | TState::Placing => {
                     t.state = TState::Open;
                     t.next_check = None;
                     reports.push(ExecReport::Accepted {
@@ -1632,11 +1863,65 @@ impl ExecState {
                         client_id: cid,
                         venue_id: vo.id.clone(),
                     });
+                    if t.cancel_requested && !t.in_flight {
+                        // 引擎早就要撤：现在知道它在簿上了，撤掉
+                        t.state = TState::Cancelling;
+                        t.begin(now);
+                        actions.push(Self::remove_action(t));
+                    }
+                }
+                TState::Cancelling if t.cancel_requested && !t.in_flight => {
+                    // 撤单之后查到仍在簿上（例如单笔 401）：稍后重撤
+                    t.schedule(now + Duration::seconds(2), NextAction::Remove);
+                }
+                // Open 正常；Settling / Final 不因为旧数据回退
+                _ => {}
+            },
+            "FILLED" => {
+                if t.fully_filled() {
+                    if t.state != TState::Final {
+                        t.state = TState::Final;
+                        t.final_at = Some(now);
+                    }
+                    t.next_check = None;
+                    if !t.engine_closed {
+                        // 全部成交：引擎按成交回报已经关单，这里只是兜底（舍入留下的零头）
+                        t.engine_closed = true;
+                        reports.push(ExecReport::Cancelled {
+                            market: t.market.clone(),
+                            client_id: cid,
+                        });
+                    }
+                } else {
+                    // 已撮合、链上还没结算完：不能关单（关了引擎就会在同侧补单），等 amountFilled
+                    if t.state != TState::Settling {
+                        t.state = TState::Settling;
+                        t.settling_since = Some(now);
+                        reports.push(ExecReport::Settling {
+                            market: t.market.clone(),
+                            client_id: cid,
+                        });
+                    }
+                    let since = t.settling_since.unwrap_or(now);
+                    if now - since > settle_watch && !t.faulted {
+                        t.faulted = true;
+                        reports.push(ExecReport::Fault {
+                            market: t.market.clone(),
+                            reason: format!(
+                                "订单 {} 已撮合 {} 秒仍未结算完（已结算 {:.4} / {:.4} 股），请人工核对",
+                                t.hash,
+                                (now - since).num_seconds(),
+                                t.filled_wei as f64 / WEI as f64,
+                                t.qty.shares as f64 / WEI as f64
+                            ),
+                        });
+                    }
+                    let wait = if t.faulted { 10 } else { SETTLING_POLL_SECS };
+                    t.schedule(now + Duration::seconds(wait), NextAction::Query);
                 }
             }
-            "FILLED" | "CANCELLED" | "EXPIRED" | "INVALIDATED" => {
-                let first_time = t.state != TState::Final;
-                if first_time {
+            "CANCELLED" | "EXPIRED" | "INVALIDATED" => {
+                if t.state != TState::Final {
                     t.state = TState::Final;
                     t.final_at = Some(now);
                     t.checks = 0;
@@ -1644,7 +1929,7 @@ impl ExecState {
                 if !t.engine_closed {
                     t.engine_closed = true;
                     let early = now - t.created_at <= Duration::seconds(EARLY_CANCEL_SECS);
-                    if vo.status != "FILLED" && t.filled_wei == 0 && !t.cancel_requested && early {
+                    if t.filled_wei == 0 && !t.cancel_requested && early {
                         // 刚接单就被取消、没有成交、我们也没撤：post-only 会成交 / 余额或授权检查失败
                         reports.push(ExecReport::Rejected {
                             market: t.market.clone(),
@@ -1655,8 +1940,6 @@ impl ExecState {
                             ),
                         });
                     } else {
-                        // 成交完（FILLED）也发一次：成交回报已在前面，引擎先记成交再关单，
-                        // 避免因舍入留下一点“剩余量”而永远不关
                         reports.push(ExecReport::Cancelled {
                             market: t.market.clone(),
                             client_id: cid,
@@ -1664,9 +1947,12 @@ impl ExecState {
                     }
                 }
                 // 撤单前已撮合的部分可能稍后才结算：在观察期内再查几次
-                let watch_until = t.final_at.unwrap_or(now) + self.settle_watch;
-                t.next_check =
-                    (now < watch_until).then(|| now + Duration::seconds(5 * (1 + t.checks as i64)));
+                if t.watching(now, settle_watch) {
+                    let wait = Duration::seconds(5 * (1 + t.checks.min(6) as i64));
+                    t.schedule(now + wait, NextAction::Query);
+                } else {
+                    t.next_check = None;
+                }
             }
             _ => {}
         }
@@ -1682,6 +1968,8 @@ impl ExecState {
         let mut actions = Vec::new();
         let mut seen = HashSet::new();
         let mut orphans = Vec::new();
+        self.orphan_sent
+            .retain(|_, t| now - *t < Duration::seconds(ORPHAN_RESEND_SECS * 6));
         for vo in list {
             let cid = vo
                 .hash
@@ -1696,9 +1984,18 @@ impl ExecState {
             match cid {
                 Some(cid) => {
                     seen.insert(cid);
-                    self.apply_venue(cid, vo, now, &mut reports);
+                    self.apply_venue(cid, vo, now, &mut reports, &mut actions);
                 }
-                None if self.tokens.contains_key(&vo.token_id) => orphans.push(vo.id.clone()),
+                None if self.tokens.contains_key(&vo.token_id) => {
+                    let recent = self
+                        .orphan_sent
+                        .get(&vo.id)
+                        .is_some_and(|t| now - *t < Duration::seconds(ORPHAN_RESEND_SECS));
+                    if !recent {
+                        self.orphan_sent.insert(vo.id.clone(), now);
+                        orphans.push(vo.id.clone());
+                    }
+                }
                 None => {}
             }
         }
@@ -1709,8 +2006,9 @@ impl ExecState {
                 && !seen.contains(&t.client_id)
                 && now - t.created_at > Duration::seconds(OPEN_LIST_GRACE_SECS)
                 && t.next_check.is_none()
+                && !t.in_flight
             {
-                t.next_check = Some(now);
+                t.schedule(now, NextAction::Query);
             }
         }
         if !orphans.is_empty() {
@@ -1729,26 +2027,22 @@ impl ExecState {
         client_id: u64,
         result: Result<Option<VenueOrder>, RestError>,
         now: DateTime<Utc>,
-    ) -> Vec<ExecReport> {
+    ) -> (Vec<ExecReport>, Vec<IoAction>) {
         let mut reports = Vec::new();
+        let mut actions = Vec::new();
+        let settle_watch = self.settle_watch;
         let Some(t) = self.tracked.get_mut(&client_id) else {
-            return reports;
+            return (reports, actions);
         };
+        t.in_flight = false;
         t.checks += 1;
         match result {
             Ok(Some(vo)) => {
+                t.errors = 0;
                 t.next_check = None;
-                self.apply_venue(client_id, &vo, now, &mut reports);
-                if let Some(t) = self.tracked.get_mut(&client_id)
-                    && vo.status == "OPEN"
-                    && t.cancel_requested
-                    && t.state == TState::Open
-                {
-                    // 结果未知的单查到还在簿上，而引擎早就要撤：撤掉
-                    t.state = TState::Cancelling;
-                    t.next_check = Some(now + Duration::seconds(2));
-                }
+                self.apply_venue(client_id, &vo, now, &mut reports, &mut actions);
             }
+            // 只有交易所明确回 404 才会走到这里（格式不对的 200 是错误，见 PredictRest::order_by_hash）
             Ok(None) => match t.state {
                 TState::Unknown | TState::Placing if t.checks >= 3 => {
                     let market = t.market.clone();
@@ -1760,53 +2054,87 @@ impl ExecState {
                     });
                 }
                 TState::Unknown | TState::Placing => {
-                    t.next_check = Some(now + Duration::seconds(3))
+                    t.schedule(now + Duration::seconds(3), NextAction::Query)
                 }
+                // 已结束的单查不到了：不用再看
                 TState::Final => self.forget(client_id),
-                _ => {
-                    // 应在簿上的单查不到：当作已不存在
-                    t.state = TState::Final;
-                    t.final_at = Some(now);
-                    t.next_check = None;
-                    if !t.engine_closed {
-                        t.engine_closed = true;
-                        reports.push(ExecReport::Cancelled {
+                TState::Settling => {
+                    t.not_found += 1;
+                    if t.not_found >= 5 && !t.faulted {
+                        t.faulted = true;
+                        reports.push(ExecReport::Fault {
                             market: t.market.clone(),
-                            client_id,
+                            reason: format!(
+                                "已撮合待结算的订单 {} 按 hash 查不到了，请人工核对成交",
+                                t.hash
+                            ),
                         });
+                    }
+                    t.schedule(now + Duration::seconds(5), NextAction::Query);
+                }
+                TState::Open | TState::Cancelling => {
+                    // 应在簿上的单查不到：连续几次才当作已不存在
+                    t.not_found += 1;
+                    if t.not_found >= NOT_FOUND_CONFIRM {
+                        t.state = TState::Final;
+                        t.final_at = Some(now);
+                        t.next_check = None;
+                        if !t.engine_closed {
+                            t.engine_closed = true;
+                            reports.push(ExecReport::Cancelled {
+                                market: t.market.clone(),
+                                client_id,
+                            });
+                        }
+                    } else {
+                        t.schedule(now + Duration::seconds(2), NextAction::Query);
                     }
                 }
             },
             Err(e) => {
-                debug!(client_id, "按 hash 查单失败：{e}");
-                t.next_check = Some(now + Duration::seconds(5));
+                t.errors += 1;
+                debug!(client_id, errors = t.errors, "按 hash 查单失败：{e}");
+                if t.state == TState::Final && !t.watching(now, settle_watch) {
+                    // 观察期已过：不再查，交给 on_tick 清理
+                    t.next_check = None;
+                } else {
+                    let wait = (5_i64 << t.errors.saturating_sub(1).min(4)).min(60);
+                    t.schedule(now + Duration::seconds(wait), NextAction::Query);
+                }
             }
         }
-        reports
+        (reports, actions)
     }
 
-    /// 定时：到期的按 hash 查询、需要补发的撤单、观察期结束的清理。
+    /// 定时：到期的查询 / 重撤、在途请求的兜底、观察期结束的清理。
     pub fn on_tick(&mut self, now: DateTime<Utc>) -> Vec<IoAction> {
         let mut out = Vec::new();
         let mut drop_ids = Vec::new();
         for t in self.tracked.values_mut() {
+            if t.in_flight
+                && t.in_flight_since
+                    .is_some_and(|s| now - s > Duration::seconds(IN_FLIGHT_TIMEOUT_SECS))
+            {
+                t.in_flight = false;
+                if !(t.state == TState::Final && !t.watching(now, self.settle_watch)) {
+                    t.schedule(now, NextAction::Query);
+                }
+            }
             if t.state == TState::Final
                 && t.next_check.is_none()
-                && t.final_at.is_some_and(|f| now - f > self.settle_watch)
+                && !t.in_flight
+                && !t.watching(now, self.settle_watch)
             {
                 drop_ids.push(t.client_id);
                 continue;
             }
-            if t.next_check.is_some_and(|c| c <= now) {
-                t.next_check = None;
-                if t.state == TState::Cancelling && t.cancel_requested && t.checks > 0 {
-                    out.push(Self::remove_action(t));
-                } else {
-                    out.push(IoAction::QueryHash {
-                        client_id: t.client_id,
-                        hash: t.hash.clone(),
-                    });
-                }
+            if !t.in_flight && t.next_check.is_some_and(|c| c <= now) {
+                let action = t.next_action;
+                t.begin(now);
+                out.push(match action {
+                    NextAction::Query => Self::query_action(t),
+                    NextAction::Remove => Self::remove_action(t),
+                });
             }
         }
         for id in drop_ids {
@@ -1825,9 +2153,10 @@ impl ExecState {
         if self
             .last_block
             .get(market)
-            .is_some_and(|last| block < *last)
+            .is_some_and(|last| block <= *last)
         {
-            return None; // 节点落后：丢弃
+            // 节点落后或卡在同一个区块：旧数据，不参与核对
+            return None;
         }
         self.last_block.insert(market.to_string(), block);
         let Some(&(ea, eb)) = self.expected.get(market) else {
@@ -1942,7 +2271,7 @@ impl PredictExecutor {
         quote_price: f64,
         size: f64,
         expires_at: DateTime<Utc>,
-    ) -> Result<(Value, String)> {
+    ) -> Result<(Value, String, OrderQty)> {
         let token_price = exec.token_price(quote_price);
         let price_wei = price_to_wei(token_price, m.tick)?;
         let qty_wei = shares_to_wei(size);
@@ -1972,14 +2301,23 @@ impl PredictExecutor {
             signature_type: 0,
         };
         let exchange = parse_address(self.contracts.exchange(m.neg_risk, m.yield_bearing))?;
-        signed_order_body(
+        let qty = OrderQty {
+            shares: amounts.quantity,
+            usdt: if exec.is_buy() {
+                amounts.maker_amount
+            } else {
+                amounts.taker_amount
+            },
+        };
+        let (body, hash) = signed_order_body(
             &self.wallet,
             self.chain_id,
             &exchange,
             &order,
             amounts.price_per_share,
             &self.opts,
-        )
+        )?;
+        Ok((body, hash, qty))
     }
 
     /// 读某个市场在同一区块的 A/B 余额。
@@ -2152,7 +2490,14 @@ impl PredictExecutor {
                         }),
                     });
                 }
-                _ => {}
+                // dry-run 没有真实订单：查单一律“不存在”，观察期的单就此清理
+                IoAction::QueryHash { client_id, .. } => {
+                    let _ = itx.send(Internal::OrderStatus {
+                        client_id,
+                        result: Ok(None),
+                    });
+                }
+                IoAction::RemoveOrphans { .. } => {}
             }
             return;
         }
@@ -2407,7 +2752,7 @@ impl PredictExecutor {
                             debug!("拉取自己的挂单失败：{e}");
                             (vec![], vec![])
                         }
-                        Internal::OrderStatus { client_id, result } => (self.state.on_order_status(client_id, result, now), vec![]),
+                        Internal::OrderStatus { client_id, result } => self.state.on_order_status(client_id, result, now),
                         Internal::Balances { market, block, a, b } => {
                             if let Some(reason) = self.state.on_balances(&market, block, a, b) {
                                 error!(market = %market, "{reason}");
@@ -2432,8 +2777,8 @@ impl PredictExecutor {
                                     // 限流额度快用完：把剩下的额度留给撤单
                                     (vec![ExecReport::Rejected { market, client_id, reason: "rate_limit_low: 限流额度不足，暂缓下单".into() }], vec![])
                                 }
-                                Ok((body, hash)) => {
-                                    self.state.track(client_id, market.clone(), exec, price, hash.clone(), now);
+                                Ok((body, hash, qty)) => {
+                                    self.state.track(client_id, market.clone(), exec, price, hash.clone(), qty, now);
                                     if self.dry_run {
                                         info!(market = %market, client_id, "[dry-run] 下单请求体（签名已打码）: {}", redact_body(&body));
                                         let _ = itx.send(Internal::Placed {
@@ -2454,8 +2799,8 @@ impl PredictExecutor {
                                 }
                             }
                         }
-                        VenueCommand::Cancel { market, client_id } => self.state.on_cancel(client_id, &market),
-                        VenueCommand::CancelAll { market } => (vec![], self.state.on_cancel_all(market.as_deref())),
+                        VenueCommand::Cancel { market, client_id } => self.state.on_cancel(client_id, &market, now),
+                        VenueCommand::CancelAll { market } => (vec![], self.state.on_cancel_all(market.as_deref(), now)),
                     }
                 }
                 _ = tick.tick() => (vec![], self.state.on_tick(Utc::now())),
@@ -2818,6 +3163,12 @@ token_b = "222"
         DateTime::from_timestamp(1_800_000_000, 0).unwrap()
     }
 
+    /// 50 股、0.47 的买 A 单（金额 23.5 USDT）
+    const Q50: OrderQty = OrderQty {
+        shares: 50 * WEI,
+        usdt: 23_500_000_000_000_000_000,
+    };
+
     fn vo(id: &str, hash: &str, filled: u128, status: &str) -> VenueOrder {
         VenueOrder {
             id: id.into(),
@@ -2829,10 +3180,40 @@ token_b = "222"
         }
     }
 
+    fn track(s: &mut ExecState, cid: u64, hash: &str) {
+        s.track(
+            cid,
+            "m".into(),
+            Execution::BuyA,
+            0.47,
+            hash.into(),
+            Q50,
+            t0(),
+        );
+    }
+
+    /// 下单并收到 201
+    fn placed(s: &mut ExecState, cid: u64, hash: &str) {
+        track(s, cid, hash);
+        s.on_placed(
+            cid,
+            Ok(CreateResult {
+                order_id: format!("id{cid}"),
+                order_hash: hash.into(),
+            }),
+            t0(),
+        );
+    }
+
+    fn has_cancelled(r: &[ExecReport], cid: u64) -> bool {
+        r.iter()
+            .any(|x| matches!(x, ExecReport::Cancelled { client_id, .. } if *client_id == cid))
+    }
+
     #[test]
     fn place_timeout_is_unknown_not_rejected() {
         let mut s = st();
-        s.track(1, "m".into(), Execution::BuyA, 0.47, "0xaa".into(), t0());
+        track(&mut s, 1, "0xaa");
         let (r, _) = s.on_placed(1, Err(RestError::Transport("timeout".into())), t0());
         assert!(
             matches!(r[0], ExecReport::PlaceUnknown { .. }),
@@ -2847,13 +3228,13 @@ token_b = "222"
                 hash: "0xaa".into()
             }]
         );
-        let r = s.on_order_status(1, Ok(Some(vo("9", "0xaa", 0, "OPEN"))), t0());
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("9", "0xaa", 0, "OPEN"))), t0());
         assert!(matches!(&r[0], ExecReport::Accepted { venue_id, .. } if venue_id == "9"));
         // 另一张：多次查询都不存在 → 才视为未下单
-        s.track(2, "m".into(), Execution::BuyA, 0.47, "0xbb".into(), t0());
+        track(&mut s, 2, "0xbb");
         s.on_placed(2, Err(RestError::Transport("timeout".into())), t0());
         for i in 0..3 {
-            let r = s.on_order_status(2, Ok(None), t0() + Duration::seconds(i));
+            let (r, _) = s.on_order_status(2, Ok(None), t0() + Duration::seconds(i));
             if i < 2 {
                 assert!(r.is_empty());
             } else {
@@ -2863,9 +3244,15 @@ token_b = "222"
     }
 
     #[test]
+    fn http_408_is_outcome_unknown() {
+        assert!(parse_error(408, "{}").outcome_unknown());
+        assert!(!parse_error(400, "{}").outcome_unknown());
+    }
+
+    #[test]
     fn definite_rejection_frees_slot() {
         let mut s = st();
-        s.track(1, "m".into(), Execution::BuyA, 0.47, "0xaa".into(), t0());
+        track(&mut s, 1, "0xaa");
         let (r, _) = s.on_placed(
             1,
             Err(parse_error(
@@ -2884,101 +3271,275 @@ token_b = "222"
     fn remove_response_lists_are_respected() {
         let mut s = st();
         for (cid, h) in [(1, "0xaa"), (2, "0xbb"), (3, "0xcc")] {
-            s.track(cid, "m".into(), Execution::BuyA, 0.47, h.into(), t0());
-            s.on_placed(
-                cid,
-                Ok(CreateResult {
-                    order_id: format!("id{cid}"),
-                    order_hash: h.into(),
-                }),
-                t0(),
-            );
+            placed(&mut s, cid, h);
         }
-        let acts = s.on_cancel_all(None);
+        let acts = s.on_cancel_all(None, t0());
         assert_eq!(acts.len(), 1);
         let rr = RemoveResult {
             removed: vec!["id1".into()],
             noop: vec!["id2".into()],
             rejected: vec!["id3".into()],
         };
-        let (r, _) = s.on_removed(&[1, 2, 3], Ok(rr), t0());
-        assert!(r.contains(&ExecReport::Cancelled {
-            market: "m".into(),
-            client_id: 1
-        }));
-        assert!(r.contains(&ExecReport::Cancelled {
-            market: "m".into(),
-            client_id: 2
-        }));
-        // HTTP 200 里的 rejected：仍在簿上，不能当成已撤
-        assert!(
-            r.iter()
-                .any(|x| matches!(x, ExecReport::CancelRejected { client_id: 3, .. }))
+        let (r, acts) = s.on_removed(&[1, 2, 3], Ok(rr), t0());
+        assert!(has_cancelled(&r, 1));
+        // noop（已成交或已撤）：先查清楚，不能马上告诉引擎“已撤”
+        assert!(!has_cancelled(&r, 2));
+        assert_eq!(
+            acts,
+            vec![IoAction::QueryHash {
+                client_id: 2,
+                hash: "0xbb".into()
+            }]
         );
+        // HTTP 200 里的 rejected：仍在簿上，不能当成已撤
+        assert!(r.iter().any(|x| matches!(
+            x,
+            ExecReport::CancelRejected {
+                client_id: 3,
+                gone: false,
+                ..
+            }
+        )));
         assert_eq!(s.tracked[&3].state, TState::Open);
-        // noop 的单立即按 hash 查最终成交量
-        let acts = s.on_tick(t0());
-        assert!(acts.contains(&IoAction::QueryHash {
-            client_id: 2,
-            hash: "0xbb".into()
-        }));
+    }
+
+    /// P0-3：撤单 noop（撤单途中已经成交）在查清之前不能关单
+    #[test]
+    fn cancel_noop_is_resolved_by_query_before_closing() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        let (_, a) = s.on_cancel(1, "m", t0());
+        assert_eq!(a.len(), 1);
+        let (r, acts) = s.on_removed(
+            &[1],
+            Ok(RemoveResult {
+                noop: vec!["id1".into()],
+                ..Default::default()
+            }),
+            t0(),
+        );
+        assert!(r.is_empty(), "查清前不发 Cancelled：{r:?}");
+        assert!(matches!(acts[0], IoAction::QueryHash { client_id: 1, .. }));
+        // 查到：已撮合但还没结算 → 告诉引擎“结算中”，继续占额度
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "FILLED"))), t0());
+        assert_eq!(
+            r,
+            vec![ExecReport::Settling {
+                market: "m".into(),
+                client_id: 1
+            }]
+        );
+        // 结算到账：记成交、关单
+        let t1 = t0() + Duration::seconds(5);
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 50 * WEI, "FILLED"))), t1);
+        assert!(matches!(&r[0], ExecReport::Fill { shares, .. } if (*shares - 50.0).abs() < 1e-9));
+        assert!(has_cancelled(&r, 1));
+        // 另一张 noop 查到其实是已撤（CANCELLED）→ 这时才关单
+        placed(&mut s, 2, "0xbb");
+        s.on_cancel(2, "m", t0());
+        s.on_removed(
+            &[2],
+            Ok(RemoveResult {
+                noop: vec!["id2".into()],
+                ..Default::default()
+            }),
+            t0(),
+        );
+        let (r, _) = s.on_order_status(2, Ok(Some(vo("id2", "0xbb", 0, "CANCELLED"))), t0());
+        assert!(has_cancelled(&r, 2));
+    }
+
+    /// P0-2：交易所已撮合（FILLED）但 amountFilled 还没到：不能当成已撤，部分结算逐笔记成交
+    #[test]
+    fn filled_but_unsettled_keeps_the_order_and_faults_on_timeout() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        // 不在 OPEN 列表里了 → 查 → FILLED 0
+        let t = t0() + Duration::seconds(4);
+        s.on_open_orders(&[], t);
+        assert!(matches!(s.on_tick(t)[0], IoAction::QueryHash { .. }));
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "FILLED"))), t);
+        assert!(matches!(r[..], [ExecReport::Settling { .. }]));
+        assert_eq!(s.tracked[&1].state, TState::Settling);
+        // 引擎此时想撤：撤不掉，提醒它在结算
+        let (r, a) = s.on_cancel(1, "m", t);
+        assert!(a.is_empty() && matches!(r[0], ExecReport::Settling { .. }));
+        // 结算一部分：记 20 股，仍不关单
+        let t2 = t + Duration::seconds(2);
+        assert!(matches!(s.on_tick(t2)[0], IoAction::QueryHash { .. }));
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 20 * WEI, "FILLED"))), t2);
+        assert!(
+            matches!(&r[..], [ExecReport::Fill { shares, .. }] if (*shares - 20.0).abs() < 1e-9)
+        );
+        // 超过观察期还没结算完 → 熔断（不关单）
+        let late = t + Duration::seconds(61);
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 20 * WEI, "FILLED"))), late);
+        assert!(r.iter().any(|x| matches!(x, ExecReport::Fault { .. })));
+        assert!(!has_cancelled(&r, 1));
+        assert_eq!(s.tracked[&1].state, TState::Settling);
+    }
+
+    /// P0-4：200 但内容不对是错误；应在簿上的单要连续 3 次 404 才当作已不存在
+    #[test]
+    fn malformed_200_is_an_error_and_404_needs_confirmation() {
+        assert!(parse_order_response(&json!({"data": {}})).is_err());
+        assert!(parse_order_response(&json!({"success": false})).is_err());
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        for i in 0..2 {
+            let (r, _) = s.on_order_status(1, Ok(None), t0() + Duration::seconds(i));
+            assert!(r.is_empty(), "第 {} 次 404 不能关单", i + 1);
+        }
+        let (r, _) = s.on_order_status(1, Ok(None), t0() + Duration::seconds(3));
+        assert!(has_cancelled(&r, 1));
+        // 网关异常（解析失败）不算 404：不关单，退避再查
+        placed(&mut s, 2, "0xbb");
+        for i in 0..5 {
+            let (r, _) = s.on_order_status(
+                2,
+                Err(RestError::Parse("bad".into())),
+                t0() + Duration::seconds(i),
+            );
+            assert!(r.is_empty());
+        }
+        assert_eq!(s.tracked[&2].state, TState::Open);
     }
 
     #[test]
-    fn batch_401_is_split() {
+    fn batch_401_is_split_but_not_on_reauth_failure() {
         let mut s = st();
         for (cid, h) in [(1, "0xaa"), (2, "0xbb")] {
-            s.track(cid, "m".into(), Execution::BuyA, 0.47, h.into(), t0());
-            s.on_placed(
-                cid,
-                Ok(CreateResult {
-                    order_id: format!("id{cid}"),
-                    order_hash: h.into(),
-                }),
-                t0(),
-            );
+            placed(&mut s, cid, h);
         }
-        s.on_cancel_all(None);
+        s.on_cancel_all(None, t0());
         let (_, acts) = s.on_removed(
             &[1, 2],
             Err(parse_error(401, r#"{"error":"unauthorized"}"#)),
             t0(),
         );
         assert_eq!(acts.len(), 2, "一个坏 id 会让整批 401：拆成单个重试");
+        // 重新登录本身失败：不拆批（否则 100 张单变成 100 次撤单 + 100 次登录）
+        let mut s = st();
+        for (cid, h) in [(1, "0xaa"), (2, "0xbb")] {
+            placed(&mut s, cid, h);
+        }
+        s.on_cancel_all(None, t0());
+        let (r, acts) = s.on_removed(
+            &[1, 2],
+            Err(RestError::Status {
+                status: 401,
+                code: "reauth_failed".into(),
+                message: "x".into(),
+            }),
+            t0(),
+        );
+        assert!(acts.is_empty());
+        assert_eq!(r.len(), 2);
+    }
+
+    /// P1-6：单笔撤单 401 → 查 → 仍在簿上 → 重撤；查单的重试永远是查单
+    #[test]
+    fn single_401_then_still_open_retries_the_cancel() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        s.on_cancel(1, "m", t0());
+        let (_, acts) = s.on_removed(
+            &[1],
+            Err(parse_error(401, r#"{"error":"unauthorized"}"#)),
+            t0(),
+        );
+        assert!(matches!(
+            acts[..],
+            [IoAction::QueryHash { client_id: 1, .. }]
+        ));
+        // 查询失败一次：重试仍然是查询（不会被当成撤单发出去）
+        let (_, _) = s.on_order_status(1, Err(RestError::Transport("t".into())), t0());
+        let acts = s.on_tick(t0() + Duration::seconds(6));
+        assert!(matches!(acts[..], [IoAction::QueryHash { .. }]), "{acts:?}");
+        // 查到还在簿上 → 2 秒后重撤
+        let t1 = t0() + Duration::seconds(6);
+        let (r, a) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "OPEN"))), t1);
+        assert!(r.is_empty() && a.is_empty());
+        let acts = s.on_tick(t1 + Duration::seconds(2));
+        assert!(matches!(acts[..], [IoAction::RemoveIds { .. }]), "{acts:?}");
+    }
+
+    /// P1-7：终结后的观察期结束，查单出错也不再无限续查
+    #[test]
+    fn final_orders_stop_polling_after_the_watch_window() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        s.on_cancel(1, "m", t0());
+        s.on_removed(
+            &[1],
+            Ok(RemoveResult {
+                removed: vec!["id1".into()],
+                ..Default::default()
+            }),
+            t0(),
+        );
+        let mut t = t0();
+        for _ in 0..30 {
+            t += Duration::seconds(5);
+            for a in s.on_tick(t) {
+                if let IoAction::QueryHash { client_id, .. } = a {
+                    s.on_order_status(client_id, Err(RestError::Transport("x".into())), t);
+                }
+            }
+        }
+        assert!(s.tracked.is_empty(), "观察期过后应清理：{:?}", s.tracked);
+    }
+
+    /// P1-10：amount 以 USDT 计时按金额换算成股；两种单位都对不上就熔断、不记账
+    #[test]
+    fn amount_unit_is_detected_per_order() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        let usdt = |x: f64| (x * WEI as f64) as u128;
+        let v = VenueOrder {
+            amount: usdt(23.5),
+            amount_filled: usdt(4.7),
+            ..vo("id1", "0xaa", 0, "OPEN")
+        };
+        let (r, _) = s.on_open_orders(&[v], t0());
+        assert!(
+            matches!(&r[..], [ExecReport::Fill { shares, .. }] if (*shares - 10.0).abs() < 1e-6),
+            "{r:?}"
+        );
+        placed(&mut s, 2, "0xbb");
+        let weird = VenueOrder {
+            amount: 7 * WEI,
+            amount_filled: WEI,
+            ..vo("id2", "0xbb", 0, "OPEN")
+        };
+        let (r, _) = s.on_open_orders(&[weird], t0());
+        assert!(matches!(&r[..], [ExecReport::Fault { .. }]), "{r:?}");
     }
 
     #[test]
     fn fills_come_from_amount_filled_per_order() {
         let mut s = st();
-        s.track(1, "m".into(), Execution::BuyA, 0.47, "0xaa".into(), t0());
-        s.on_placed(
-            1,
-            Ok(CreateResult {
-                order_id: "9".into(),
-                order_hash: "0xaa".into(),
-            }),
-            t0(),
-        );
-        let (r, _) = s.on_open_orders(&[vo("9", "0xaa", 10 * WEI, "OPEN")], t0());
+        placed(&mut s, 1, "0xaa");
+        let (r, _) = s.on_open_orders(&[vo("id1", "0xaa", 10 * WEI, "OPEN")], t0());
         assert!(
             matches!(&r[0], ExecReport::Fill { shares, fill_id, .. } if (*shares - 10.0).abs() < 1e-9 && fill_id == "0xaa:10000000000000000000")
         );
         // 同一快照再来一次：不重复
-        let (r, _) = s.on_open_orders(&[vo("9", "0xaa", 10 * WEI, "OPEN")], t0());
+        let (r, _) = s.on_open_orders(&[vo("id1", "0xaa", 10 * WEI, "OPEN")], t0());
         assert!(r.is_empty());
         // 先撤（removed），撤单前已撮合的 5 股稍后结算：观察期内按 hash 查到，仍计入原订单
-        s.on_cancel(1, "m");
+        s.on_cancel(1, "m", t0());
         s.on_removed(
             &[1],
             Ok(RemoveResult {
-                removed: vec!["9".into()],
+                removed: vec!["id1".into()],
                 ..Default::default()
             }),
             t0(),
         );
-        let r = s.on_order_status(
+        let (r, _) = s.on_order_status(
             1,
-            Ok(Some(vo("9", "0xaa", 15 * WEI, "CANCELLED"))),
+            Ok(Some(vo("id1", "0xaa", 15 * WEI, "CANCELLED"))),
             t0() + Duration::seconds(4),
         );
         assert!(
@@ -2989,15 +3550,7 @@ token_b = "222"
     #[test]
     fn early_venue_cancel_is_reported_as_rejection() {
         let mut s = st();
-        s.track(1, "m".into(), Execution::BuyA, 0.47, "0xaa".into(), t0());
-        s.on_placed(
-            1,
-            Ok(CreateResult {
-                order_id: "9".into(),
-                order_hash: "0xaa".into(),
-            }),
-            t0(),
-        );
+        placed(&mut s, 1, "0xaa");
         // 4 秒后 OPEN 列表里没有它 → 查 hash → CANCELLED、没成交、我们没撤：post-only 会成交 / 余额不足
         let (_, _) = s.on_open_orders(&[], t0() + Duration::seconds(4));
         let acts = s.on_tick(t0() + Duration::seconds(4));
@@ -3008,9 +3561,9 @@ token_b = "222"
                 hash: "0xaa".into()
             }]
         );
-        let r = s.on_order_status(
+        let (r, _) = s.on_order_status(
             1,
-            Ok(Some(vo("9", "0xaa", 0, "CANCELLED"))),
+            Ok(Some(vo("id1", "0xaa", 0, "CANCELLED"))),
             t0() + Duration::seconds(5),
         );
         assert!(
@@ -3019,44 +3572,43 @@ token_b = "222"
     }
 
     #[test]
-    fn orphans_are_cancelled() {
+    fn orphans_are_cancelled_once() {
         let mut s = st();
-        let (_, acts) = s.on_open_orders(
-            &[
-                vo("77", "0xzz", 0, "OPEN"),
-                VenueOrder {
-                    token_id: "999".into(), // 不是我们管理的 token
-                    ..vo("78", "0xyy", 0, "OPEN")
-                },
-            ],
-            t0(),
-        );
+        let list = [
+            vo("77", "0xzz", 0, "OPEN"),
+            VenueOrder {
+                token_id: "999".into(), // 不是我们管理的 token
+                ..vo("78", "0xyy", 0, "OPEN")
+            },
+        ];
+        let (_, acts) = s.on_open_orders(&list, t0());
         assert_eq!(
             acts,
             vec![IoAction::RemoveOrphans {
                 ids: vec!["77".into()]
             }]
         );
+        // 2 秒后的下一轮：撤单请求还在途，不重复发
+        let (_, acts) = s.on_open_orders(&list, t0() + Duration::seconds(2));
+        assert!(acts.is_empty());
+        // 10 秒后仍在：再撤一次
+        let (_, acts) = s.on_open_orders(&list, t0() + Duration::seconds(11));
+        assert_eq!(acts.len(), 1);
     }
 
     #[test]
     fn balance_guard() {
         let mut s = st();
         s.set_baseline("m", 0, 0);
-        s.track(1, "m".into(), Execution::BuyA, 0.47, "0xaa".into(), t0());
-        s.on_placed(
-            1,
-            Ok(CreateResult {
-                order_id: "9".into(),
-                order_hash: "0xaa".into(),
-            }),
-            t0(),
-        );
-        s.on_open_orders(&[vo("9", "0xaa", 10 * WEI, "OPEN")], t0());
+        placed(&mut s, 1, "0xaa");
+        s.on_open_orders(&[vo("id1", "0xaa", 10 * WEI, "OPEN")], t0());
         // 链上与账本一致
         assert!(s.on_balances("m", 100, 10 * WEI, 0).is_none());
-        // 节点落后（区块回退）：丢弃
+        // 节点落后（区块回退）或卡在同一区块：丢弃，不计入对不上的次数
         assert!(s.on_balances("m", 99, 0, 0).is_none());
+        for _ in 0..5 {
+            assert!(s.on_balances("m", 100, 0, 0).is_none());
+        }
         // 连续 3 次对不上（例如手动卖出了）→ 熔断，只报一次
         assert!(s.on_balances("m", 101, 4 * WEI, 0).is_none());
         assert!(s.on_balances("m", 102, 4 * WEI, 0).is_none());
@@ -3067,8 +3619,8 @@ token_b = "222"
     #[test]
     fn cancel_before_ack_waits_for_ack() {
         let mut s = st();
-        s.track(1, "m".into(), Execution::BuyA, 0.47, "0xaa".into(), t0());
-        let (r, a) = s.on_cancel(1, "m");
+        track(&mut s, 1, "0xaa");
+        let (r, a) = s.on_cancel(1, "m", t0());
         assert!(r.is_empty() && a.is_empty());
         let (r, a) = s.on_placed(
             1,
@@ -3086,5 +3638,42 @@ token_b = "222"
                 ids: vec!["9".into()]
             }]
         );
+    }
+
+    /// P2-1：结果未知的单查到在簿上、而引擎早就要撤：马上撤
+    #[test]
+    fn unknown_then_open_with_pending_cancel_is_removed() {
+        let mut s = st();
+        track(&mut s, 1, "0xaa");
+        s.on_placed(1, Err(RestError::Transport("timeout".into())), t0());
+        s.on_cancel(1, "m", t0());
+        s.on_tick(t0());
+        let (r, a) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "OPEN"))), t0());
+        assert!(matches!(r[0], ExecReport::Accepted { .. }));
+        assert!(matches!(a[..], [IoAction::RemoveIds { .. }]), "{a:?}");
+    }
+
+    /// 同一张单撤单请求在途时，引擎重发撤单不会再发一次
+    #[test]
+    fn duplicate_cancels_are_deduplicated_while_in_flight() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        let (_, a) = s.on_cancel(1, "m", t0());
+        assert_eq!(a.len(), 1);
+        let (_, a) = s.on_cancel(1, "m", t0());
+        assert!(a.is_empty());
+        // 请求丢了（60 秒没回来）：兜底改为查单
+        let acts = s.on_tick(t0() + Duration::seconds(61));
+        assert!(matches!(acts[..], [IoAction::QueryHash { .. }]), "{acts:?}");
+    }
+
+    #[test]
+    fn untracked_cancel_is_definitely_gone() {
+        let mut s = st();
+        let (r, _) = s.on_cancel(42, "m", t0());
+        assert!(matches!(
+            r[0],
+            ExecReport::CancelRejected { gone: true, .. }
+        ));
     }
 }

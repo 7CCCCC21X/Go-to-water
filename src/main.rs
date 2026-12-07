@@ -104,10 +104,10 @@ enum Cmd {
         #[arg(long, env = "PREMATCH_CONFIG")]
         config: Option<PathBuf>,
         /// 实盘确认开关（配置里 engine.mode 也必须是 "live"）
-        #[arg(long, env = "PREMATCH_LIVE", value_parser = clap::builder::FalseyValueParser::new())]
+        #[arg(long, env = "PREMATCH_LIVE", value_parser = parse_switch)]
         live: bool,
         /// 实盘模式下只签名、打印请求体（签名打码），不真正发送
-        #[arg(long, env = "PREMATCH_DRY_RUN", value_parser = clap::builder::FalseyValueParser::new())]
+        #[arg(long, env = "PREMATCH_DRY_RUN", value_parser = parse_switch)]
         dry_run: bool,
     },
     /// 列出 Polymarket 上即将开始的电竞比赛（带比赛等级 1 最高 … 5 最低），可生成配置段
@@ -140,6 +140,18 @@ enum Cmd {
         #[arg(long, env = "PREMATCH_CONFIG")]
         config: Option<PathBuf>,
     },
+}
+
+/// 开关型环境变量（`PREMATCH_LIVE` / `PREMATCH_DRY_RUN`）：只认明确的写法（前后空格忽略），
+/// 其他任何值都报错拒绝启动。绝不能像通用的“非假即真”那样，把 "flase"、"disabled" 当成开。
+fn parse_switch(s: &str) -> std::result::Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" | "" => Ok(false),
+        other => Err(format!(
+            "只能是 true / false（或 1 / 0、yes / no、on / off），收到 {other:?}"
+        )),
+    }
 }
 
 fn parse_odds_list(s: &str) -> Result<Vec<f64>> {
@@ -1114,12 +1126,20 @@ mod tests {
     #[test]
     fn env_flags_accept_common_boolean_spellings() {
         use clap::Parser;
-        // FalseyValueParser：0/false/no/off/空 = false，其余 = true
-        for (v, want) in [("true", true), ("1", true), ("false", false), ("0", false)] {
-            let p = clap::builder::FalseyValueParser::new();
-            let cmd = clap::Command::new("t").arg(clap::Arg::new("x").value_parser(p));
-            let m = cmd.try_get_matches_from(["t", v]).unwrap();
-            assert_eq!(*m.get_one::<bool>("x").unwrap(), want, "{v}");
+        // 实盘开关只认明确写法；拼错 / 别的单词一律报错，绝不当成“开”
+        for (v, want) in [
+            ("true", true),
+            ("1", true),
+            (" Yes ", true),
+            ("false", false),
+            ("false ", false),
+            ("0", false),
+            ("", false),
+        ] {
+            assert_eq!(parse_switch(v), Ok(want), "{v:?}");
+        }
+        for v in ["flase", "disabled", "paper", "ture", "2"] {
+            assert!(parse_switch(v).is_err(), "{v:?} 不能被接受");
         }
         // run 的参数能正常解析
         let cli =

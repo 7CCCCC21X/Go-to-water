@@ -26,6 +26,8 @@ pub enum OrderStatus {
     /// 下单结果未知（超时/断线）：交易所可能已经接单。执行通道负责查明并清理，
     /// 在此之前这张单计入风控、并阻止同侧再下单。
     Unknown,
+    /// 交易所已撮合、链上结算未完成：计入风控、阻止同侧再下单、不能撤（已经成交了）。
+    Settling,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -103,9 +105,12 @@ pub fn reconcile(
     let mut places = Vec::new();
     for side in [QuoteSide::Bid, QuoteSide::Ask] {
         let side_orders: Vec<&OwnOrder> = orders.iter().filter(|o| o.side == side).collect();
-        let busy = side_orders
-            .iter()
-            .any(|o| matches!(o.status, OrderStatus::PendingCancel | OrderStatus::Unknown));
+        let busy = side_orders.iter().any(|o| {
+            matches!(
+                o.status,
+                OrderStatus::PendingCancel | OrderStatus::Unknown | OrderStatus::Settling
+            )
+        });
         let active: Vec<&OwnOrder> = side_orders
             .iter()
             .copied()
@@ -140,7 +145,15 @@ pub fn reconcile(
                 QuoteSide::Ask => o.price >= plan.ask_keep_min - 1e-9,
             };
             let expiry_ok = o.expires_at <= max_expiry && o.expires_at > now;
-            price_ok && size_ok && bound_ok && expiry_ok
+            // 旧单可能比目标价更贵（1 个 tick 容差内）：按旧单自己的价格重新核对风险额度和 USDT 份额
+            let risk_ok = plan.risk.is_none_or(|r| rem <= r.cap(side, o.price) + 1e-9);
+            let budget = match side {
+                QuoteSide::Bid => plan.bid_budget,
+                QuoteSide::Ask => plan.ask_budget,
+            };
+            let budget_ok =
+                !budget.is_finite() || o.exec.collateral_per_share(o.price) * rem <= budget + 1e-6;
+            price_ok && size_ok && bound_ok && expiry_ok && risk_ok && budget_ok
         };
         let keep = active.iter().find(|o| keepable(o)).map(|o| o.client_id);
         let mut cancelled_now = false;
@@ -208,11 +221,37 @@ mod tests {
             ask_keep_min: 0.505,
             bid_max_size: 1e9,
             ask_max_size: 1e9,
+            bid_budget: f64::INFINITY,
+            ask_budget: f64::INFINITY,
+            risk: None,
             notes: vec![],
         }
     }
 
     const T: f64 = 0.01;
+
+    /// P1-4：容差内保留的旧单可能更贵：按旧单自己的价格重新核对风险额度
+    #[test]
+    fn kept_order_is_rechecked_at_its_own_price() {
+        use crate::risk::{Position, RiskView};
+        let mut p = plan(Some((0.03, 300.0)), None);
+        // 剩余额度 10：0.03 能挂 333 股，0.04 只能 250 股
+        p.risk = Some(RiskView::new(
+            &Position::default(),
+            10.0,
+            1000.0,
+            0.0,
+            f64::INFINITY,
+        ));
+        let old = order(1, QuoteSide::Bid, 0.04, 300.0, OrderStatus::Live);
+        let acts = rc(std::slice::from_ref(&old), Some(&p));
+        assert!(acts.contains(&Action::Cancel { client_id: 1 }), "{acts:?}");
+        // 在额度内的旧单照常保留（不为一个 tick 去撤单重挂）
+        let small = order(2, QuoteSide::Bid, 0.04, 240.0, OrderStatus::Live);
+        let mut p2 = plan(Some((0.03, 240.0)), None);
+        p2.risk = p.risk;
+        assert!(rc(&[small], Some(&p2)).is_empty());
+    }
 
     fn rc(orders: &[OwnOrder], p: Option<&QuotePlan>) -> Vec<Action> {
         reconcile(orders, p, T, &ReconcileConfig::default(), now(), far())

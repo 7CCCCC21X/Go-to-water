@@ -191,6 +191,11 @@ pub struct QuotePlan {
     /// 每侧硬上限（风控、净仓余量、只减仓）：已挂单剩余量超过它也必须撤。
     pub bid_max_size: f64,
     pub ask_max_size: f64,
+    /// 两侧都买入、USDT 不够同时挂满时，分给每侧的 USDT（否则为无穷大）。已挂单按它自己的价格核对。
+    pub bid_budget: f64,
+    pub ask_budget: f64,
+    /// 算这份报价用的风险视图：保留旧单时要按旧单自己的价格重新核对额度。
+    pub risk: Option<RiskView>,
     pub notes: Vec<String>,
 }
 
@@ -543,32 +548,81 @@ impl Quoter {
                 return Decision::cancel("只减仓阶段，且没有持仓");
             }
         }
-        let mut size_for =
-            |side_ok: bool, cost: f64, max: f64, label: &str| -> Option<QuoteLevel> {
-                if !side_ok {
+        let mut size_for = |side_ok: bool,
+                            cost: f64,
+                            max: f64,
+                            sellable: f64,
+                            label: &str|
+         -> Option<QuoteLevel> {
+            if !side_ok {
+                return None;
+            }
+            let mut size = floor_step(base.min(max));
+            if size > 0.0 && size <= sellable + 1e-9 {
+                // 整单卖出手上的持仓：不占 USDT；Predict 限价卖单至少 1 股
+                let need = ceil_step(c.min_size.max(1.0));
+                return (size >= need - 1e-9).then_some(QuoteLevel { price: 0.0, size });
+            }
+            // 最小下单额：不够就在硬上限内补足，补不足就不挂
+            let need = ceil_step(c.min_notional / cost.max(1e-6));
+            if size < need {
+                if need <= max + 1e-9 {
+                    size = need;
+                } else {
+                    notes.push(format!(
+                        "{label} 达不到最小下单额 {:.2} USDT，不挂",
+                        c.min_notional
+                    ));
                     return None;
                 }
-                let mut size = floor_step(base.min(max));
-                // 最小下单额：不够就在硬上限内补足，补不足就不挂
-                let need = ceil_step(c.min_notional / cost.max(1e-6));
-                if size < need {
-                    if need <= max + 1e-9 {
-                        size = need;
-                    } else {
-                        notes.push(format!(
-                            "{label} 达不到最小下单额 {:.2} USDT，不挂",
-                            c.min_notional
-                        ));
-                        return None;
-                    }
-                }
-                (size >= c.min_size - 1e-9 && size <= max + 1e-9)
-                    .then_some(QuoteLevel { price: 0.0, size })
+            }
+            (size >= c.min_size - 1e-9 && size <= max + 1e-9)
+                .then_some(QuoteLevel { price: 0.0, size })
+        };
+        let mut bid_level = size_for(bid_ok, bid, bid_max, x.risk.sellable_b, "买单")
+            .map(|l| QuoteLevel { price: bid, ..l });
+        let mut ask_level = size_for(ask_ok, 1.0 - ask, ask_max, x.risk.sellable_a, "卖单")
+            .map(|l| QuoteLevel { price: ask, ..l });
+
+        // 两侧都要买入时共用同一份 USDT：分别按整份额度限量，合计会超出余额（链上结算失败）。
+        // 减仓一侧优先拿够，都不是减仓就按比例分。
+        let mut bid_budget = f64::INFINITY;
+        let mut ask_budget = f64::INFINITY;
+        let room = x.risk.collateral_room;
+        let bid_buy = bid_level
+            .filter(|l| !x.risk.sells(crate::types::QuoteSide::Bid, l.size))
+            .map(|l| l.size * bid);
+        let ask_buy = ask_level
+            .filter(|l| !x.risk.sells(crate::types::QuoteSide::Ask, l.size))
+            .map(|l| l.size * (1.0 - ask));
+        if let (Some(bc), Some(ac)) = (bid_buy, ask_buy)
+            && room.is_finite()
+            && bc + ac > room + 1e-9
+        {
+            let (bb, ab) = if !bid_increases {
+                let b = bc.min(room);
+                (b, room - b)
+            } else if !ask_increases {
+                let a = ac.min(room);
+                (room - a, a)
+            } else {
+                (room * bc / (bc + ac), room * ac / (bc + ac))
             };
-        let bid_level =
-            size_for(bid_ok, bid, bid_max, "买单").map(|l| QuoteLevel { price: bid, ..l });
-        let ask_level =
-            size_for(ask_ok, 1.0 - ask, ask_max, "卖单").map(|l| QuoteLevel { price: ask, ..l });
+            bid_budget = bb.max(0.0);
+            ask_budget = ab.max(0.0);
+            let mut shrink = |lvl: Option<QuoteLevel>, budget: f64, cost: f64, label: &str| {
+                let l = lvl?;
+                let size = floor_step(l.size.min(budget / cost.max(1e-6)));
+                let need = ceil_step(c.min_notional / cost.max(1e-6)).max(c.min_size);
+                if size + 1e-9 < need {
+                    notes.push(format!("USDT 不够两边同时挂满，{label}不挂"));
+                    return None;
+                }
+                Some(QuoteLevel { size, ..l })
+            };
+            bid_level = shrink(bid_level, bid_budget, bid, "买单");
+            ask_level = shrink(ask_level, ask_budget, 1.0 - ask, "卖单");
+        }
         if bid_level.is_none() && ask_level.is_none() {
             notes.push("两边都不满足挂单条件（价格范围/数量/仓位上限/风控）".into());
         }
@@ -592,8 +646,19 @@ impl Quoter {
                 } else {
                     c.reduce_min_edge
                 },
-            bid_max_size: bid_max,
-            ask_max_size: ask_max,
+            bid_max_size: if bid_budget.is_finite() {
+                bid_max.min(bid_budget / bid.max(1e-6))
+            } else {
+                bid_max
+            },
+            ask_max_size: if ask_budget.is_finite() {
+                ask_max.min(ask_budget / (1.0 - ask).max(1e-6))
+            } else {
+                ask_max
+            },
+            bid_budget,
+            ask_budget,
+            risk: Some(x.risk),
             notes,
         })
     }

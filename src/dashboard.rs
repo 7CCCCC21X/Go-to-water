@@ -222,6 +222,7 @@ pub fn status_label(status: OrderStatus) -> &'static str {
         OrderStatus::Live => "在簿",
         OrderStatus::PendingCancel => "撤单中",
         OrderStatus::Unknown => "未知",
+        OrderStatus::Settling => "结算中",
     }
 }
 
