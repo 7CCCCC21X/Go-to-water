@@ -268,8 +268,9 @@ pub fn consensus(
 }
 
 /// 赔率指纹：公司名 + 赔率（精确到 1e-4）。用来判断“锚是不是真的变了”。
+/// 赔率指纹。用 FNV-1a 自己算（不用 `DefaultHasher`：它的算法不保证跨 Rust 版本稳定，
+/// 指纹会存进状态文件，重启后要和新算的比对）。
 pub fn odds_fingerprint<'a>(quotes: impl Iterator<Item = &'a BookQuote>) -> u64 {
-    use std::hash::{Hash, Hasher};
     let mut items: Vec<(String, Vec<i64>)> = quotes
         .map(|q| {
             (
@@ -282,9 +283,22 @@ pub fn odds_fingerprint<'a>(quotes: impl Iterator<Item = &'a BookQuote>) -> u64 
         })
         .collect();
     items.sort();
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    items.hash(&mut h);
-    h.finish()
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for (book, odds) in &items {
+        eat(&(book.len() as u64).to_le_bytes());
+        eat(book.as_bytes());
+        eat(&(odds.len() as u64).to_le_bytes());
+        for o in odds {
+            eat(&o.to_le_bytes());
+        }
+    }
+    h
 }
 
 fn weighted_mean(items: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
@@ -424,6 +438,11 @@ mod tests {
             "只有 last_update 前进，赔率没变"
         );
         assert_ne!(a.fingerprint, c.fingerprint);
+        // 指纹写进状态文件：同样的赔率在任何版本、任何进程里都要得到同一个值
+        assert_eq!(
+            odds_fingerprint([q("pinnacle", 1.9, 1.95, 300, now)].iter()),
+            0xa94c_e110_b62f_2a7d
+        );
     }
 
     #[test]

@@ -83,6 +83,10 @@ pub struct EngineConfig {
     /// 状态摘要打印间隔。
     #[serde(with = "dur")]
     pub status_every: Duration,
+    /// 状态文件（熔断、持仓现金流 / 已实现盈亏、漂移基准），重启后恢复。实盘必须设置，
+    /// 且要放在持久卷上（Railway：`/data/state.json`）。模拟盘、dry-run 自动改名为
+    /// `state.paper.json`、`state.dry_run.json`。环境变量 `PREMATCH_STATE_FILE` 可覆盖。
+    pub state_file: Option<std::path::PathBuf>,
     /// 模拟盘手续费：fee = paper_fee_rate × min(p, 1−p) × 股数。Predict 挂单方不收手续费，默认 0。
     pub paper_fee_rate: f64,
     /// 模拟盘下单/撤单生效延迟（毫秒）。撤单在途期间仍可能成交。
@@ -109,6 +113,7 @@ impl Default for EngineConfig {
             settle_grace: Duration::seconds(20),
             drift_rebase_after: Duration::minutes(15),
             status_every: Duration::seconds(30),
+            state_file: None,
             paper_fee_rate: 0.0,
             paper_latency_ms: 0,
             paper_fill_on_touch: false,
@@ -834,6 +839,13 @@ impl AppConfig {
         }
         if self.markets.is_empty() {
             w.push("没有配置任何市场".into());
+        }
+        if self.engine.state_file.is_none() {
+            w.push(if self.engine.mode == Mode::Live {
+                "live 模式：没有设置 engine.state_file（或环境变量 PREMATCH_STATE_FILE），实盘不会启动。Railway 上写 /data/state.json".into()
+            } else {
+                "没有设置 engine.state_file：重启后熔断状态和已实现盈亏不会保留".into()
+            });
         }
         for m in self.active_markets() {
             if !m.settlement_verified {

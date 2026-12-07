@@ -2520,6 +2520,14 @@ impl PredictExecutor {
                 Self::read_balances(&self.rest, &self.contracts, &self.maker, &m).await?;
             self.state.set_baseline(id, a, b);
             if a == 0 && b == 0 {
+                // 空仓也发：引擎要和重启前的记录对账（记录里有持仓 = 停机期间被卖掉了）
+                let _ = ev_tx.send(Event::PositionSync {
+                    market: id.clone(),
+                    a: 0.0,
+                    b: 0.0,
+                    cost_a: 0.0,
+                    cost_b: 0.0,
+                });
                 continue;
             }
             let pos = self
@@ -2541,12 +2549,14 @@ impl PredictExecutor {
                         market: id.clone(),
                         a: a as f64 / WEI as f64,
                         b: b as f64 / WEI as f64,
-                        cost: ca + cb,
+                        cost_a: ca,
+                        cost_b: cb,
                     });
                 }
                 _ => {
                     let _ = ev_tx.send(Event::Halt {
                         market: Some(id.clone()),
+                        unknown_exposure: true,
                         reason: format!(
                             "链上有持仓（A {:.2} / B {:.2}）但拿不到平均成本，无法计算风险，请人工处理",
                             a as f64 / WEI as f64,
@@ -2888,7 +2898,8 @@ impl PredictExecutor {
                         Internal::Balances { market, block, a, b } => {
                             if let Some(reason) = self.state.on_balances(&market, block, a, b) {
                                 error!(market = %market, "{reason}");
-                                let _ = ev_tx.send(Event::Halt { market: Some(market), reason });
+                                // 链上余额和成交记录对不上：真实敞口未知
+                                let _ = ev_tx.send(Event::Halt { market: Some(market), reason, unknown_exposure: true });
                             }
                             (vec![], vec![])
                         }

@@ -29,16 +29,22 @@ export PREDICT_API_KEY=...                # 主网每个请求都要 x-api-key
 export PREDICT_PRIVATE_KEY=0x...          # 私钥只放环境变量，读取后清零
 $BIN run --config config.toml --live --dry-run   # 需要 engine.mode = "live"
 
-# 5) 运维：撤掉这些市场在 Predict 上的所有挂单
-$BIN cancel-all --config config.toml
+# 5) 运维：撤掉配置里市场（含 enabled = false 的）在 Predict 上的所有挂单
+$BIN cancel-all --config config.toml                 # 可加 --market <id>（可重复）或 --all-account（整个账户）
+
+# 运维：熔断后解除。不带参数列出状态文件里熔断的市场
+$BIN unhalt --config config.toml                     # 列出
+$BIN unhalt --config config.toml <市场 id>           # 解除某场；--all 解除全部
 
 # 6) 找比赛：Polymarket 上未来 48 小时开赛的电竞比赛，按比赛等级筛选，可直接生成配置段
 $BIN discover --game cs2,dota2 --max-tier 3
 $BIN discover --game dota2 --max-tier 1 --toml >> config.toml
 ```
 
-退出码：0 正常；1 出错（含实盘启动对账失败）；2 退出时仍有未确认撤销的挂单（日志会逐张列出，需人工检查）。
-Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”。
+退出码：0 正常；1 出错（含实盘启动对账失败）；2 命令行参数错误；10 退出时仍有未确认撤销的挂单（日志会逐张列出市场、交易所订单 id，需人工检查；`cancel-all` 有暂时撤不掉的单时也是 10）。
+Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”；启动阶段（登录、对账、解析 Polymarket）收到也会立即退出，此时还没挂任何单。
+
+**状态文件**（`[engine] state_file`，或环境变量 `PREMATCH_STATE_FILE`）：记录熔断、持仓现金流（含已实现盈亏、手续费）和漂移基准，重启后恢复——熔断的市场重启后**仍然熔断**，要用 `unhalt` 人工解除；已实现亏损也不会因为重启“回满血”。实盘必须设置（否则拒绝启动），并放在持久卷上；模拟盘 / dry-run 自动改用 `state.paper.json` / `state.dry_run.json`，不会和实盘混在一起。实盘重启时以链上持仓为准：和记录一致就沿用记录；不一致（停机期间遗留挂单成交）就用链上持仓，已实现盈亏沿用记录，减少的持仓按 0 价卖出保守记亏。
 
 配置也可以不用文件：`--config` 可换成环境变量 `PREMATCH_CONFIG`（文件路径），或者把整段配置放进 `PREMATCH_CONFIG_TOML`（两者只能用一个）；`--live` / `--dry-run` 对应 `PREMATCH_LIVE=true` / `PREMATCH_DRY_RUN=true`；`LOG_FORMAT=json` 输出一行一条的 JSON 日志。
 
@@ -63,6 +69,7 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 | `PREDICT_API_KEY`、`PREDICT_PRIVATE_KEY` | | 实盘才需要。**务必 Seal**（封存后控制台和 API 都读不到值）。用专门的热钱包，只放需要的资金 |
 | `PREMATCH_LIVE` | `true` | 实盘开关。配置里 `engine.mode = "live"` 也要满足，两个都满足才会实盘 |
 | `PREMATCH_DRY_RUN` | `true` | 实盘前先只签名、不发送 |
+| `PREMATCH_STATE_FILE` | `/data/state.json` | **实盘必须设**（也可以写在配置的 `[engine] state_file`）。熔断和已实现盈亏存在卷上，重新部署后不丢 |
 | `DASHBOARD_PASSWORD` | 一串长随机密码（≥ 12 个字符） | 可选：启用网页看板（见下文）。建议 Seal |
 
 5. 重启策略用默认的 On Failure 即可；**不要开 Serverless（App Sleeping）**。
@@ -92,6 +99,7 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 - **更新手动赔率（不重启）**：装好 Railway CLI 并 `railway link` 到这个项目后，运行 `railway volume files upload odds.toml /odds.toml`（卷里的 `/odds.toml` 就是容器里的 `/data/odds.toml`，第一次可以用 `railway volume files list /` 确认）。程序每 2 秒检查一次，文件静止 0.3 秒后才读，不会读到上传了一半的文件。也可以用 `railway volume browse` 在终端里直接编辑。
 - **改配置**：改 `PREMATCH_CONFIG_TOML` → 部署这次变更 → 程序重启。
 - **看日志**：JSON 日志可以按 `@level:error`、`@level:warn`、`@market:<市场 id>` 过滤。每 30 秒每场一条状态行（阶段、当前报价、净仓、最坏亏损、挂单状态）；报价细节在 debug 级别（`RUST_LOG=info,prematch_mm::engine=debug`）。
+- **熔断后解除**：先查清原因（日志里 `熔断` 那条，看板卡片上也有）。确认没问题后二选一：上传一个写着市场 id 的文件 `railway volume files upload unhalt.txt /state.unhalt`（一行一个 id，或写 `all`；对应容器里的 `/data/state.unhalt`），或者 `railway ssh` 进容器运行 `prematch-mm unhalt <市场 id>`。程序几秒内处理并删掉这个文件，日志里出现“已人工解除熔断”。持仓对不上导致的熔断，最好先重新部署一次（持仓会从链上重新同步）再解除。
 - **紧急停止**：在 Railway 控制台停掉当前部署，程序收到 SIGTERM 会全撤再退出（前提是设了上面的 draining 30 秒）。程序已经没反应时，在本地用同一份配置和密钥运行 `prematch-mm cancel-all`。
 - **上线顺序**和本地一样：paper（不设 `PREMATCH_LIVE`）→ dry-run（`PREMATCH_LIVE` + `PREMATCH_DRY_RUN`）→ 测试网 → 主网小仓位。
 
@@ -173,7 +181,7 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | P2-2 | 拼错字段被忽略；0 秒间隔 panic；check 对占位符报“有效” | 所有配置段 `deny_unknown_fields`；时长/数值/区间全面校验；实盘拒绝占位符和相同 token；`check` 列出待处理项 |
 | P2-3 | 告警被提前返回吞掉；衰减后不再告警；乱序覆盖；同公司重复 | 告警最先启动冷却；衰减回阈值上方后重新武装；参考盘口/自家盘口/赔率乱序丢弃；同公司只保留最新；锚的突变检查在 Poly 恢复后补做；撤单状态下 markout 用锚 + 漂移 |
 | P2-4 | Gamma 只查一次且不拦截关闭市场；批量增量校验；空侧盲区 | 关闭/不接单的市场不作参考，每 10 分钟复查；同一 token 可对应多个市场；整条消息应用完后按每个 asset 最后一条校验；服务端说某侧已空而本地有档位 → 重新同步；心跳让静止盘口不被误判过期 |
-| P3 | CLI、资源、依赖 | 未撤订单逐张打印 + 退出码 2；状态行区分挂单状态；`cancel-all` 命令；参数校验；定时器 `Skip`；已开赛市场停止轮询（赔率开赛即停，Predict 开赛 1 小时后停）；重复参考价不占内存；reqwest gzip；tokio 精简 feature；salt 用系统随机数；私钥读后清零；数量被截断时拒单；修复 700 股以上订单金额 u128 溢出 |
+| P3 | CLI、资源、依赖 | 未撤订单逐张打印 + 专用退出码（现为 10）；状态行区分挂单状态；`cancel-all` 命令；参数校验；定时器 `Skip`；已开赛市场停止轮询（赔率开赛即停，Predict 开赛 1 小时后停）；重复参考价不占内存；reqwest gzip；tokio 精简 feature；salt 用系统随机数；私钥读后清零；数量被截断时拒单；修复 700 股以上订单金额 u128 溢出 |
 
 审计报告中与官方文档不符、因此没有照做的两点：Predict 挂单方（maker）不收手续费（`makerFeeBps` 恒为 0），所以模拟盘和成交回报对 post-only 单记 0 手续费；The Odds API 额度官方说明是每月 1 日重置（扣费日跟订阅日走，但额度不是）。
 

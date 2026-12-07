@@ -29,6 +29,7 @@ use prematch_mm::logging;
 use prematch_mm::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
 use prematch_mm::pricing::devig::{DevigMethod, devig};
 use prematch_mm::risk::{Position, RiskView};
+use prematch_mm::state::{self, StateStore};
 use prematch_mm::strategy::quoter::{Decision, QuoteInputs, Quoter, QuoterConfig};
 use prematch_mm::strategy::schedule::{ScheduleConfig, format_duration, parse_duration};
 use prematch_mm::types::{Level, Top};
@@ -134,6 +135,21 @@ enum Cmd {
         /// 可选：读配置里的 polymarket.gamma_url、selection.max_tier，并标出已经配置的比赛
         #[arg(long, env = "PREMATCH_CONFIG")]
         config: Option<PathBuf>,
+    },
+    /// 运维：解除熔断。不带参数时列出状态文件里熔断的市场；运行中的程序几秒内处理，
+    /// 没在运行就下次启动时处理
+    Unhalt {
+        /// 要解除的市场 id（可以写多个）
+        markets: Vec<String>,
+        /// 解除全部市场
+        #[arg(long, conflicts_with = "markets")]
+        all: bool,
+        /// 配置文件（也可用环境变量 PREMATCH_CONFIG；或把整段配置放进 PREMATCH_CONFIG_TOML）
+        #[arg(long, env = "PREMATCH_CONFIG")]
+        config: Option<PathBuf>,
+        /// 写给哪个模式的状态文件：live / paper / dry_run。不填按配置的 engine.mode
+        #[arg(long)]
+        mode: Option<String>,
     },
     /// 运维：撤掉配置里市场在 Predict 上的所有挂单（含 enabled = false 的市场；需要私钥和 API key）
     CancelAll {
@@ -661,9 +677,99 @@ async fn cmd_cancel_all(path: Option<PathBuf>, only: Vec<String>, all_account: b
     }
     if !r.rejected.is_empty() {
         println!("撤不掉的订单：{:?}，稍后再运行一次", r.rejected);
-        std::process::exit(2);
+        std::process::exit(EXIT_ORDERS_LEFT);
     }
     Ok(())
+}
+
+/// 状态文件（配置的路径，环境变量 `PREMATCH_STATE_FILE` 优先）。
+fn configured_state_file(cfg: &AppConfig) -> Option<PathBuf> {
+    std::env::var("PREMATCH_STATE_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| cfg.engine.state_file.clone())
+}
+
+/// 退出码：仍有订单没确认撤掉（与 clap 的参数错误 2 区分开）。
+const EXIT_ORDERS_LEFT: i32 = 10;
+
+fn cmd_unhalt(
+    path: Option<PathBuf>,
+    markets: Vec<String>,
+    all: bool,
+    mode: Option<String>,
+) -> Result<()> {
+    let cfg = load_config(path)?;
+    let mode = match mode.as_deref().map(str::trim) {
+        Some(m @ ("live" | "paper" | "dry_run")) => m.to_string(),
+        Some(other) => bail!("--mode 只能是 live / paper / dry_run，收到 {other:?}"),
+        None if cfg.engine.mode == Mode::Live => "live".into(),
+        None => "paper".into(),
+    };
+    let Some(base) = configured_state_file(&cfg) else {
+        bail!("没有设置 engine.state_file（或环境变量 PREMATCH_STATE_FILE），没有可解除的熔断记录");
+    };
+    let path = state::path_for_mode(&base, &mode);
+    let (_, saved) = StateStore::open(path.clone(), &mode)?;
+    if markets.is_empty() && !all {
+        let halted: Vec<_> = saved
+            .markets
+            .iter()
+            .filter(|(_, m)| m.halted.is_some() || m.unknown_exposure)
+            .collect();
+        if halted.is_empty() {
+            println!("{}：没有熔断的市场", path.display());
+        } else {
+            println!("{}：熔断中的市场", path.display());
+            for (id, m) in halted {
+                println!(
+                    "  {id}  {}{}{}",
+                    m.halted.as_deref().unwrap_or("-"),
+                    m.halted_at
+                        .map(|t| format!("（{}）", t.format("%Y-%m-%d %H:%M:%S UTC")))
+                        .unwrap_or_default(),
+                    if m.unknown_exposure {
+                        "  [持仓未核实：按单场亏损上限占用额度]"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            println!("解除：prematch-mm unhalt <市场 id>…  或  prematch-mm unhalt --all");
+        }
+        return Ok(());
+    }
+    let ids = if all {
+        vec!["all".to_string()]
+    } else {
+        markets
+    };
+    for id in &ids {
+        if id != "all" && !cfg.markets.iter().any(|m| m.id == *id) {
+            bail!("配置里没有市场 {id}");
+        }
+    }
+    let req = state::request_unhalt(&path, &ids)?;
+    println!(
+        "已写入解除熔断请求 {}（{}）。运行中的程序几秒内处理，日志里会出现“已人工解除熔断”；没在运行的话下次启动时处理",
+        req.display(),
+        ids.join(", ")
+    );
+    Ok(())
+}
+
+/// 启动阶段的一步：等它完成；先收到停机信号就返回 None（调用方直接退出，还没挂任何单）。
+async fn or_shutdown<T>(
+    shutdown: &mut ShutdownSignal,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = shutdown => None,
+        v = fut => Some(v),
+    }
 }
 
 type ShutdownSignal = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
@@ -795,70 +901,123 @@ async fn cmd_run(
     for w in cfg.lint() {
         warn!("{w}");
     }
+    let mode = match (is_live, dry_run) {
+        (false, _) => "paper",
+        (true, true) => "dry_run",
+        (true, false) => "live",
+    };
+    // 状态文件：熔断、已实现盈亏、漂移基准，重启后恢复。实盘必须有
+    let store = match configured_state_file(&cfg) {
+        Some(base) => Some(StateStore::open(state::path_for_mode(&base, mode), mode)?),
+        None if mode == "live" => bail!(
+            "实盘必须设置 engine.state_file（或环境变量 PREMATCH_STATE_FILE），放在持久卷上，例如 /data/state.json：否则重启后熔断和已实现亏损都会丢失"
+        ),
+        None => None,
+    };
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<VenueCommand>();
+    let mut cmd_rx = Some(cmd_rx);
+
+    // 实盘：先完成启动对账（撤遗留单、读持仓和余额），再启动数据源。这样持仓、余额同步
+    // 一定排在所有行情之前进入引擎，不会按“空仓、余额无限”抢先挂单
+    if is_live {
+        let markets: Vec<PredictMarket> = cfg
+            .active_markets()
+            .map(|m| {
+                PredictMarket::from_config(m, cfg.quoter_for(m)?.tick)
+                    .ok_or_else(|| anyhow::anyhow!("市场 {} 缺少 predict 配置", m.id))
+            })
+            .collect::<Result<_>>()?;
+        let mut exec = PredictExecutor::new(&cfg.predict, markets, dry_run)?;
+        // 启动对账：失败直接退出（非零退出码），不在不确定的状态下做市
+        match or_shutdown(&mut shutdown, exec.startup(&ev_tx)).await {
+            None => {
+                warn!(
+                    "启动对账期间收到退出信号：还没挂任何单，直接退出（如有遗留挂单，运行 prematch-mm cancel-all）"
+                );
+                return Ok(());
+            }
+            Some(r) => r.context("实盘启动对账失败")?,
+        }
+        let rx = cmd_rx.take().expect("cmd_rx");
+        tokio::spawn(exec.run(rx, ev_tx.clone()));
+        warn!(
+            "实盘模式{}已启动",
+            if dry_run {
+                "（dry-run，只打印不发送）"
+            } else {
+                ""
+            }
+        );
+    }
 
     // Polymarket：补全 token / 开赛时间 / 可用性，然后订阅；之后定期复查 Gamma
     if cfg.polymarket.enabled {
         let mut subs = Vec::new();
         let mut slugs = Vec::new();
-        for m in cfg.active_markets() {
-            let Some(p) = &m.polymarket else { continue };
-            let token = match (&p.token_a, &p.slug) {
-                (Some(t), _) => Some(t.clone()),
-                (None, Some(slug)) => {
-                    let name = p
-                        .outcome_a_name
-                        .clone()
-                        .unwrap_or_else(|| m.outcome_a.clone());
-                    match polymarket::resolve_token(&cfg.polymarket, slug, &name).await {
-                        Ok(r) => {
-                            if let Some(start) = r.game_start {
-                                let _ = ev_tx.send(Event::StartTime {
+        let resolve = async {
+            for m in cfg.active_markets() {
+                let Some(p) = &m.polymarket else { continue };
+                let token = match (&p.token_a, &p.slug) {
+                    (Some(t), _) => Some(t.clone()),
+                    (None, Some(slug)) => {
+                        let name = p
+                            .outcome_a_name
+                            .clone()
+                            .unwrap_or_else(|| m.outcome_a.clone());
+                        match polymarket::resolve_token(&cfg.polymarket, slug, &name).await {
+                            Ok(r) => {
+                                if let Some(start) = r.game_start {
+                                    let _ = ev_tx.send(Event::StartTime {
+                                        market: m.id.clone(),
+                                        source: "polymarket".into(),
+                                        start,
+                                    });
+                                }
+                                if let Err(reason) = &r.usable {
+                                    warn!(market = %m.id, "Polymarket 参考不可用：{reason}");
+                                    let _ = ev_tx.send(Event::ReferenceStatus {
+                                        market: m.id.clone(),
+                                        usable: false,
+                                        reason: reason.clone(),
+                                    });
+                                }
+                                info!(
+                                    market = %m.id,
+                                    token = %r.token,
+                                    tier = r.meta.tier.map_or("-".to_string(), |t| t.to_string()),
+                                    league = r.meta.label().as_deref().unwrap_or("-"),
+                                    "已从 Gamma 解析 Polymarket token"
+                                );
+                                let _ = ev_tx.send(Event::PolyMeta {
                                     market: m.id.clone(),
-                                    source: "polymarket".into(),
-                                    start,
+                                    meta: r.meta,
                                 });
+                                Some(r.token)
                             }
-                            if let Err(reason) = &r.usable {
-                                warn!(market = %m.id, "Polymarket 参考不可用：{reason}");
-                                let _ = ev_tx.send(Event::ReferenceStatus {
-                                    market: m.id.clone(),
-                                    usable: false,
-                                    reason: reason.clone(),
-                                });
+                            Err(e) => {
+                                warn!(market = %m.id, "解析 Polymarket token 失败：{e:#}");
+                                None
                             }
-                            info!(
-                                market = %m.id,
-                                token = %r.token,
-                                tier = r.meta.tier.map_or("-".to_string(), |t| t.to_string()),
-                                league = r.meta.label().as_deref().unwrap_or("-"),
-                                "已从 Gamma 解析 Polymarket token"
-                            );
-                            let _ = ev_tx.send(Event::PolyMeta {
-                                market: m.id.clone(),
-                                meta: r.meta,
-                            });
-                            Some(r.token)
-                        }
-                        Err(e) => {
-                            warn!(market = %m.id, "解析 Polymarket token 失败：{e:#}");
-                            None
                         }
                     }
+                    (None, None) => None,
+                };
+                if let Some(slug) = &p.slug {
+                    slugs.push((m.id.clone(), slug.clone()));
                 }
-                (None, None) => None,
-            };
-            if let Some(slug) = &p.slug {
-                slugs.push((m.id.clone(), slug.clone()));
+                if let Some(token_a) = token {
+                    subs.push(polymarket::PolySub {
+                        market: m.id.clone(),
+                        token_a,
+                    });
+                }
             }
-            if let Some(token_a) = token {
-                subs.push(polymarket::PolySub {
-                    market: m.id.clone(),
-                    token_a,
-                });
-            }
+        };
+        if or_shutdown(&mut shutdown, resolve).await.is_none() {
+            warn!("启动期间收到退出信号：还没挂任何单，直接退出");
+            return Ok(());
         }
         tokio::spawn(polymarket::run(cfg.polymarket.clone(), subs, ev_tx.clone()));
         tokio::spawn(polymarket::gamma_watch(
@@ -917,36 +1076,23 @@ async fn cmd_run(
     }
 
     let mut engine = Engine::new(&cfg, cmd_tx, refresh, Utc::now())?;
+    if let Some((store, saved)) = store {
+        engine.attach_store(store, saved, Utc::now())?;
+    }
 
-    // 下单通道
+    // 模拟盘的下单通道
     let mut paper = None;
-    let mut cmd_rx = Some(cmd_rx);
-    if is_live {
-        let markets: Vec<PredictMarket> = cfg
-            .active_markets()
-            .map(|m| {
-                PredictMarket::from_config(m, cfg.quoter_for(m)?.tick)
-                    .ok_or_else(|| anyhow::anyhow!("市场 {} 缺少 predict 配置", m.id))
-            })
-            .collect::<Result<_>>()?;
-        let mut exec = PredictExecutor::new(&cfg.predict, markets, dry_run)?;
-        // 启动对账：失败直接退出（非零退出码），不在不确定的状态下做市
-        exec.startup(&ev_tx).await.context("实盘启动对账失败")?;
-        let rx = cmd_rx.take().expect("cmd_rx");
-        tokio::spawn(exec.run(rx, ev_tx.clone()));
-        warn!(
-            "实盘模式{}已启动",
-            if dry_run {
-                "（dry-run，只打印不发送）"
-            } else {
-                ""
-            }
-        );
-    } else {
+    if !is_live {
         let needs_book = cfg.engine.paper_fill_source == PaperFillSource::Venue
             || cfg.engine.require_venue_book();
         if needs_book {
-            spawn_paper_venue_books(&cfg, ev_tx.clone()).await?;
+            match or_shutdown(&mut shutdown, spawn_paper_venue_books(&cfg, ev_tx.clone())).await {
+                None => {
+                    warn!("启动期间收到退出信号，直接退出");
+                    return Ok(());
+                }
+                Some(r) => r?,
+            }
         }
         paper = Some(
             PaperVenue::new(cfg.engine.paper_fee_rate)
@@ -964,11 +1110,6 @@ async fn cmd_run(
     let commit: Option<String> = std::env::var("RAILWAY_GIT_COMMIT_SHA")
         .ok()
         .map(|s| s.chars().take(7).collect());
-    let mode = match (is_live, dry_run) {
-        (false, _) => "paper",
-        (true, true) => "dry_run",
-        (true, false) => "live",
-    };
     let snapshot_of = |engine: &Engine| {
         let now = Utc::now();
         dashboard::Snapshot {
@@ -1067,12 +1208,19 @@ async fn cmd_run(
 
     engine.cancel_everything(Utc::now());
     if is_live {
-        // 等撤单回执（最多 15 秒）；订单本身的 expiration 不晚于开赛前截止时间，是最后一道保险
+        // 等撤单回执（最多 15 秒）；订单本身的 expiration 不晚于开赛前截止时间，是最后一道保险。
+        // 每 0.5 秒驱动一次 Tick：撤单被拒（removal lock、5xx）后要靠它重试，只等事件可能一直等不到
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut drain_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while engine.open_order_count() > 0 {
-            match tokio::time::timeout_at(deadline, ev_rx.recv()).await {
-                Ok(Some(ev)) => engine.handle(ev, Utc::now()),
-                _ => break,
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                ev = ev_rx.recv() => match ev {
+                    Some(ev) => engine.handle(ev, Utc::now()),
+                    None => break,
+                },
+                _ = drain_tick.tick() => engine.handle(Event::Tick, Utc::now()),
             }
         }
     } else {
@@ -1086,6 +1234,7 @@ async fn cmd_run(
             tokio::time::sleep(step).await;
         }
     }
+    engine.persist_final(Utc::now());
     for line in engine.status_lines(Utc::now()) {
         info!("{line}");
     }
@@ -1111,7 +1260,7 @@ async fn cmd_run(
                 o.expires_at
             );
         }
-        std::process::exit(2);
+        std::process::exit(EXIT_ORDERS_LEFT);
     }
     Ok(())
 }
@@ -1149,6 +1298,12 @@ async fn main() -> Result<()> {
             markets,
             all_account,
         } => cmd_cancel_all(config, markets, all_account).await,
+        Cmd::Unhalt {
+            markets,
+            all,
+            config,
+            mode,
+        } => cmd_unhalt(config, markets, all, mode),
         Cmd::Discover {
             game,
             max_tier,

@@ -16,6 +16,8 @@ allow_sell_inventory = false   # true：有持仓时卖出平仓（省资金，�
 reject_backoff_max = "60s"     # 下单被拒后的指数退避上限
 drift_rebase_after = "15m"     # 赔率一直没变（但持续被确认）多久后，把 Poly 漂移基准移到当前
 status_every = "30s"
+# state_file = "/data/state.json"  # 状态文件（熔断、已实现盈亏、漂移基准），重启后恢复。实盘必须设，放在持久卷上；
+#                                  # 模拟盘 / dry-run 自动改用 state.paper.json / state.dry_run.json。也可用环境变量 PREMATCH_STATE_FILE
 paper_fee_rate = 0.0           # 模拟盘手续费；Predict 挂单方（maker）不收手续费
 paper_latency_ms = 300         # 模拟下单/撤单延迟：撤单在途时仍可能被成交
 paper_fill_on_touch = false    # false：对手价必须穿过挂单价才算成交（更保守）

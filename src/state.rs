@@ -1,0 +1,322 @@
+//! 状态落盘（审计 P1-1）。重启（Railway 重新部署、崩溃、OOM）后保留：
+//!
+//! - **熔断**：上次熔断的市场重启后仍然熔断，要人工解除（`prematch-mm unhalt`）；
+//! - **持仓现金流**（含已实现盈亏、手续费）：亏损限额不会因为重启“回满血”；
+//! - **漂移基准**：锚点时刻的 Polymarket 参考价，重启前发生的漂移不会被抹掉；
+//! - **不可归因敞口**：持仓对不上时按单场亏损上限占用全局额度的标记。
+//!
+//! 文件是一个 JSON，原子替换写入（写临时文件 → fsync → rename）。实盘、模拟盘、dry-run
+//! 各用各的文件（见 [`path_for_mode`]），互不覆盖。
+
+use crate::risk::Position;
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use tracing::{error, warn};
+
+pub const STATE_VERSION: u32 = 1;
+
+/// 一个市场落盘的状态。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedMarket {
+    pub position: Position,
+    /// 熔断原因（None = 没熔断）
+    pub halted: Option<String>,
+    pub halted_at: Option<DateTime<Utc>>,
+    /// 持仓对不上 / 有无法归因的成交：这个市场按单场亏损上限占用全局额度
+    pub unknown_exposure: bool,
+    /// 当前锚（赔率指纹）和它的漂移基准：锚点时刻与当时的 Polymarket 参考价
+    pub anchor_fp: Option<u64>,
+    pub anchor_ref_time: Option<DateTime<Utc>>,
+    pub anchor_ref_value: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedState {
+    pub version: u32,
+    /// "live" / "paper" / "dry_run"
+    pub mode: String,
+    pub saved_at: Option<DateTime<Utc>>,
+    pub markets: BTreeMap<String, SavedMarket>,
+}
+
+/// 不同运行模式用不同的文件：`state.json`（实盘）、`state.paper.json`、`state.dry_run.json`。
+/// 模拟盘的持仓绝不能带进实盘，dry-run 的熔断也不该挡住实盘。
+pub fn path_for_mode(configured: &Path, mode: &str) -> PathBuf {
+    if mode == "live" {
+        return configured.to_path_buf();
+    }
+    let stem = configured
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".into());
+    let name = match configured.extension() {
+        Some(ext) => format!("{stem}.{mode}.{}", ext.to_string_lossy()),
+        None => format!("{stem}.{mode}"),
+    };
+    configured.with_file_name(name)
+}
+
+/// 解除熔断的请求文件：和状态文件放在一起，`state.json` → `state.unhalt`。
+pub fn unhalt_path(state_path: &Path) -> PathBuf {
+    state_path.with_extension("unhalt")
+}
+
+pub struct StateStore {
+    path: PathBuf,
+    mode: String,
+    /// 上次写入的内容（不含 saved_at），没变就不写
+    last: Option<String>,
+    last_error_log: Option<DateTime<Utc>>,
+}
+
+impl StateStore {
+    /// 打开状态文件并读出上次的状态。文件不存在 = 第一次运行；文件损坏或模式不符直接报错，
+    /// 绝不悄悄当成空状态（那正是要防的“重启洗白”）。
+    pub fn open(path: PathBuf, mode: &str) -> Result<(Self, SavedState)> {
+        let saved = match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let s: SavedState = serde_json::from_str(&text).with_context(|| {
+                    format!(
+                        "状态文件 {} 损坏，无法解析。请检查或改名备份后再启动（删掉它会丢失熔断记录和已实现盈亏）",
+                        path.display()
+                    )
+                })?;
+                if s.version > STATE_VERSION {
+                    bail!(
+                        "状态文件 {} 的版本 {} 比程序支持的 {} 新，请升级程序",
+                        path.display(),
+                        s.version,
+                        STATE_VERSION
+                    );
+                }
+                if !s.mode.is_empty() && s.mode != mode {
+                    bail!(
+                        "状态文件 {} 记录的是 {} 模式，现在是 {mode} 模式。请检查 engine.state_file 配置",
+                        path.display(),
+                        s.mode
+                    );
+                }
+                s
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SavedState::default(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("读取状态文件 {} 失败", path.display()));
+            }
+        };
+        Ok((
+            Self {
+                path,
+                mode: mode.to_string(),
+                last: None,
+                last_error_log: None,
+            },
+            saved,
+        ))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 写入（内容没变就跳过）。返回是否真的写了。
+    pub fn save(&mut self, state: &SavedState, now: DateTime<Utc>) -> Result<bool> {
+        let mut s = state.clone();
+        s.version = STATE_VERSION;
+        s.mode = self.mode.clone();
+        s.saved_at = None;
+        let body = serde_json::to_string(&s)?;
+        if self.last.as_deref() == Some(body.as_str()) {
+            return Ok(false);
+        }
+        s.saved_at = Some(now);
+        let text = serde_json::to_string_pretty(&s)?;
+        atomic_write(&self.path, text.as_bytes())?;
+        self.last = Some(body);
+        Ok(true)
+    }
+
+    /// 写入失败只记日志（每分钟最多一次），不中断运行。
+    pub fn save_or_log(&mut self, state: &SavedState, now: DateTime<Utc>) {
+        if let Err(e) = self.save(state, now)
+            && self
+                .last_error_log
+                .is_none_or(|t| now - t > chrono::Duration::minutes(1))
+        {
+            self.last_error_log = Some(now);
+            error!(path = %self.path.display(), "写状态文件失败（重启后会丢失熔断与盈亏记录）：{e:#}");
+        }
+    }
+
+    /// 读取并删除解除熔断的请求。返回请求解除的市场 id（"all" 表示全部）。
+    pub fn take_unhalt_requests(&self) -> Vec<String> {
+        let path = unhalt_path(&self.path);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => {
+                warn!(path = %path.display(), "读取解除熔断请求失败：{e}");
+                return Vec::new();
+            }
+        };
+        if let Err(e) = std::fs::remove_file(&path) {
+            // 删不掉就不处理，免得每次都重复解除
+            warn!(path = %path.display(), "删除解除熔断请求失败，本次不处理：{e}");
+            return Vec::new();
+        }
+        parse_unhalt(&text)
+    }
+}
+
+/// 请求文件：每行一个市场 id，或 `all`；`#` 开头是注释。
+pub fn parse_unhalt(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let id = line.split('#').next().unwrap_or("").trim();
+        if !id.is_empty() && !out.iter().any(|x| x == id) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// 追加解除熔断的请求（`prematch-mm unhalt`）。运行中的程序几秒内处理；没在运行就下次启动时处理。
+pub fn request_unhalt(state_path: &Path, ids: &[String]) -> Result<PathBuf> {
+    let path = unhalt_path(state_path);
+    let mut all = match std::fs::read_to_string(&path) {
+        Ok(t) => parse_unhalt(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("读取 {} 失败", path.display())),
+    };
+    for id in ids {
+        if !all.contains(id) {
+            all.push(id.clone());
+        }
+    }
+    let mut text = String::from("# prematch-mm unhalt：程序处理后会删掉这个文件\n");
+    for id in &all {
+        text.push_str(id);
+        text.push('\n');
+    }
+    atomic_write(&path, text.as_bytes())?;
+    Ok(path)
+}
+
+/// 先写同目录的临时文件并 fsync，再 rename 覆盖：任何时刻文件要么是旧的完整内容，要么是新的。
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir).with_context(|| format!("创建目录 {} 失败", dir.display()))?;
+    }
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension()
+            .map(|e| e.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("创建临时文件 {} 失败", tmp.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| format!("替换 {} 失败", path.display()))?;
+    // rename 本身落盘（目录项）
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        })
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "prematch-state-{name}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn paths_per_mode() {
+        let p = Path::new("/data/state.json");
+        assert_eq!(path_for_mode(p, "live"), PathBuf::from("/data/state.json"));
+        assert_eq!(
+            path_for_mode(p, "paper"),
+            PathBuf::from("/data/state.paper.json")
+        );
+        assert_eq!(
+            path_for_mode(p, "dry_run"),
+            PathBuf::from("/data/state.dry_run.json")
+        );
+        assert_eq!(
+            unhalt_path(&path_for_mode(p, "paper")),
+            PathBuf::from("/data/state.paper.unhalt")
+        );
+        assert_eq!(unhalt_path(p), PathBuf::from("/data/state.unhalt"));
+    }
+
+    #[test]
+    fn roundtrip_skip_unchanged_and_refuse_corrupt() {
+        let dir = tmpdir("rt");
+        let path = dir.join("sub").join("state.json");
+        let (mut store, saved) = StateStore::open(path.clone(), "live").unwrap();
+        assert_eq!(saved, SavedState::default());
+        let mut st = SavedState::default();
+        st.markets.insert(
+            "m1".into(),
+            SavedMarket {
+                halted: Some("持仓对不上".into()),
+                unknown_exposure: true,
+                ..Default::default()
+            },
+        );
+        let now = Utc::now();
+        assert!(store.save(&st, now).unwrap());
+        assert!(!store.save(&st, now).unwrap(), "内容没变不重写");
+        let (_, back) = StateStore::open(path.clone(), "live").unwrap();
+        assert_eq!(back.markets["m1"].halted.as_deref(), Some("持仓对不上"));
+        assert!(back.markets["m1"].unknown_exposure);
+        assert_eq!(back.mode, "live");
+        // 模式不符：拒绝
+        assert!(StateStore::open(path.clone(), "paper").is_err());
+        // 损坏：拒绝，不当成空状态
+        std::fs::write(&path, "{ not json").unwrap();
+        let err = StateStore::open(path, "live").err().unwrap();
+        assert!(format!("{err:#}").contains("损坏"));
+    }
+
+    #[test]
+    fn unhalt_requests_accumulate_and_are_consumed_once() {
+        let dir = tmpdir("unhalt");
+        let path = dir.join("state.json");
+        let (store, _) = StateStore::open(path.clone(), "live").unwrap();
+        assert!(store.take_unhalt_requests().is_empty());
+        request_unhalt(&path, &["m1".into()]).unwrap();
+        request_unhalt(&path, &["m2".into(), "m1".into()]).unwrap();
+        assert_eq!(store.take_unhalt_requests(), vec!["m1", "m2"]);
+        assert!(store.take_unhalt_requests().is_empty(), "处理一次就删掉");
+        assert_eq!(
+            parse_unhalt("# 注释\n m1 \n\nall # 全部\nm1\n"),
+            vec!["m1", "all"]
+        );
+    }
+}

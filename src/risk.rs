@@ -87,6 +87,7 @@ impl Execution {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Position {
     /// A 结果 token 持仓（股）
     pub a: f64,
@@ -97,26 +98,40 @@ pub struct Position {
     pub fees: f64,
     pub volume: f64,
     pub fills: u64,
+    /// 当前 A / B 持仓的成本（平均成本法）。`cash = 已实现盈亏 − basis_a − basis_b`，
+    /// 重启后持仓以链上为准时，靠它把已实现盈亏带过去（见 [`Position::realized`]）。
+    pub basis_a: f64,
+    pub basis_b: f64,
 }
 
 impl Position {
     /// 记录一笔成交。`quote_price` 是 A 计价的报价。
     pub fn apply(&mut self, exec: Execution, quote_price: f64, shares: f64, fee: f64) {
         let px = exec.token_price(quote_price);
+        // 卖出按平均成本减少 basis
+        let reduce = |basis: &mut f64, held: f64| {
+            if held > 1e-12 {
+                *basis -= *basis * (shares / held).min(1.0);
+            }
+        };
         match exec {
             Execution::BuyA => {
                 self.a += shares;
                 self.cash -= px * shares;
+                self.basis_a += px * shares;
             }
             Execution::SellA => {
+                reduce(&mut self.basis_a, self.a);
                 self.a -= shares;
                 self.cash += px * shares;
             }
             Execution::BuyB => {
                 self.b += shares;
                 self.cash -= px * shares;
+                self.basis_b += px * shares;
             }
             Execution::SellB => {
+                reduce(&mut self.basis_b, self.b);
                 self.b -= shares;
                 self.cash += px * shares;
             }
@@ -129,6 +144,23 @@ impl Position {
 
     pub fn net(&self) -> f64 {
         self.a - self.b
+    }
+
+    /// 已实现盈亏（已扣手续费）：平掉的部分赚的/亏的钱，不含当前持仓。
+    pub fn realized(&self) -> f64 {
+        self.cash + self.basis_a + self.basis_b
+    }
+
+    /// 从链上持仓重建：`cost_*` 是当前持仓的成本，`realized` 是要带过来的已实现盈亏。
+    pub fn rebuilt(a: f64, b: f64, cost_a: f64, cost_b: f64, realized: f64) -> Self {
+        Self {
+            a,
+            b,
+            basis_a: cost_a,
+            basis_b: cost_b,
+            cash: realized - cost_a - cost_b,
+            ..Default::default()
+        }
     }
 
     pub fn pnl_if_a_wins(&self) -> f64 {
@@ -337,6 +369,18 @@ mod tests {
         assert!(close(x.pnl_if_a_wins(), y.pnl_if_a_wins()));
         assert!(close(x.pnl_if_b_wins(), y.pnl_if_b_wins()));
         assert!(close(x.pnl_if_a_wins(), 2.5));
+        // 已实现盈亏 = 平掉部分的盈亏（平均成本法），不含当前持仓
+        let mut r = Position::default();
+        r.apply(Execution::BuyA, 0.40, 100.0, 0.0);
+        r.apply(Execution::BuyA, 0.60, 100.0, 0.0);
+        assert!(close(r.realized(), 0.0));
+        r.apply(Execution::SellA, 0.45, 50.0, 0.1);
+        // 平均成本 0.50，卖 50 股 @0.45：-2.5，再减手续费 0.1
+        assert!(close(r.realized(), -2.6));
+        assert!(close(r.basis_a, 75.0));
+        let back = Position::rebuilt(r.a, r.b, r.basis_a, r.basis_b, r.realized());
+        assert!(close(back.cash, r.cash));
+        assert!(close(back.pnl_if_a_wins(), r.pnl_if_a_wins()));
     }
 
     #[test]

@@ -20,6 +20,7 @@ use crate::pricing::book::{L2Book, RefSignal, SeriesBuffer};
 use crate::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
 use crate::risk::{Execution, Position, RiskConfig, RiskView, committed_worst_case};
 use crate::selection::{PolyMeta, exclusion};
+use crate::state::{SavedMarket, SavedState, StateStore};
 use crate::strategy::quoter::{Decision, QuoteInputs, Quoter, QuoterConfig};
 use crate::strategy::schedule::{
     Phase, ScheduleConfig, active_blackout, max_allowed_expiry, order_expiry,
@@ -27,7 +28,7 @@ use crate::strategy::schedule::{
 use crate::strategy::toxicity::{Toxicity, ToxicityConfig};
 use crate::types::{MarketId, QuoteSide, Top};
 use crate::venue::{ExecReport, VenueCommand};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc::UnboundedSender;
@@ -91,17 +92,20 @@ pub enum Event {
     Collateral {
         usdt: f64,
     },
-    /// 启动时从交易所/链上恢复的持仓。
+    /// 启动时从链上恢复的持仓（实盘每个市场都发，包括空仓）。`cost_*` 是当前持仓的成本。
     PositionSync {
         market: MarketId,
         a: f64,
         b: f64,
-        cost: f64,
+        cost_a: f64,
+        cost_b: f64,
     },
-    /// 外部要求熔断（持仓对不上等）。market = None 表示全部。
+    /// 外部要求熔断。market = None 表示全部。`unknown_exposure`：持仓对不上 / 拿不到成本，
+    /// 真实敞口未知，这个市场按单场亏损上限占用全局额度，直到人工解除。
     Halt {
         market: Option<MarketId>,
         reason: String,
+        unknown_exposure: bool,
     },
     Exec(ExecReport),
     Tick,
@@ -112,6 +116,7 @@ struct ClosedOrder {
     client_id: u64,
     side: QuoteSide,
     exec: Execution,
+    at: DateTime<Utc>,
 }
 
 /// 实盘撤单后暂留的风险占用：撤单前可能已撮合、尚未结算的部分。
@@ -169,6 +174,11 @@ pub struct MarketState {
     pub poly_meta: Option<PolyMeta>,
     /// 按 [selection] 规则不做这场的原因。
     pub excluded: Option<String>,
+    /// 真实敞口未知（持仓对不上、无法归因的成交、拿不到成本）：committed 至少按这个数算，
+    /// 免得其他市场把全局额度用满。0 = 没有。人工解除熔断或链上持仓重新同步后清零。
+    unknown_floor: f64,
+    /// 重启前保存的持仓（实盘等链上持仓同步时对账用）。
+    restored_position: Option<Position>,
 }
 
 /// 影子单保留时间。
@@ -179,6 +189,15 @@ const EXPIRED_CANCEL_GRACE_SECS: i64 = 60;
 const FUTURE_QUOTE_TOLERANCE_SECS: i64 = 60;
 /// 订单在簿上活过这么久才清掉这一侧的拒单退避（交易所 201 之后仍可能异步取消）。
 const BACKOFF_CLEAR_SECS: i64 = 20;
+/// 撤掉 / 成交完的订单记多久（迟到的成交要靠它归因）。按时间淘汰，数量上限只防内存失控。
+const RECENTLY_CLOSED_SECS: i64 = 600;
+const RECENTLY_CLOSED_MAX: usize = 20_000;
+/// 状态文件最多每隔这么久检查一次是否需要写（成交、熔断等会立刻写）。
+const PERSIST_EVERY_SECS: i64 = 5;
+/// 解除熔断请求文件的检查间隔。
+const UNHALT_CHECK_SECS: i64 = 2;
+/// 链上持仓与重启前记录的容差（股）。
+const POSITION_MATCH_TOL: f64 = 1e-3;
 
 impl MarketState {
     /// 开赛时间：配置值与所有数据源中最早的一个（保守，宁可早撤）。
@@ -196,7 +215,12 @@ impl MarketState {
     }
 
     /// 已承诺的最坏亏损（持仓 + 所有未终结订单 + 撤单后暂留的占用）。
+    /// 真实敞口未知时至少按单场亏损上限算（见 `unknown_floor`）。
     pub fn committed(&self) -> f64 {
+        self.computed_committed().max(self.unknown_floor)
+    }
+
+    fn computed_committed(&self) -> f64 {
         committed_worst_case(
             &self.position,
             self.orders
@@ -262,6 +286,17 @@ impl MarketState {
         now: DateTime<Utc>,
         shadow: Duration,
     ) -> Option<OwnOrder> {
+        self.remove_order(client_id, now, shadow, true)
+    }
+
+    /// `remember = false`：被拒的单从没进簿、不会有成交，不占“最近关闭”的位置。
+    fn remove_order(
+        &mut self,
+        client_id: u64,
+        now: DateTime<Utc>,
+        shadow: Duration,
+        remember: bool,
+    ) -> Option<OwnOrder> {
         let idx = self.orders.iter().position(|o| o.client_id == client_id)?;
         let o = self.orders.remove(idx);
         if shadow > Duration::zero() && o.remaining() > 1e-9 {
@@ -274,12 +309,21 @@ impl MarketState {
                 until: now + shadow,
             });
         }
-        self.recently_closed.push_back(ClosedOrder {
-            client_id: o.client_id,
-            side: o.side,
-            exec: o.exec,
-        });
-        if self.recently_closed.len() > 256 {
+        if remember {
+            self.recently_closed.push_back(ClosedOrder {
+                client_id: o.client_id,
+                side: o.side,
+                exec: o.exec,
+                at: now,
+            });
+        }
+        let keep = Duration::seconds(RECENTLY_CLOSED_SECS);
+        while self
+            .recently_closed
+            .front()
+            .is_some_and(|c| now - c.at > keep)
+            || self.recently_closed.len() > RECENTLY_CLOSED_MAX
+        {
             self.recently_closed.pop_front();
         }
         if matches!(o.status, OrderStatus::Live | OrderStatus::PendingCancel) {
@@ -335,6 +379,12 @@ pub struct Engine {
     selection: SelectionConfig,
     /// 全局 [quoter]：等级变化时重新叠加等级覆盖和市场覆盖。
     base_quoter: QuoterConfig,
+    /// 状态落盘（没配 state_file 时为 None）。
+    store: Option<StateStore>,
+    /// 上次落盘的内容（含不在当前配置里的市场，原样保留）。
+    saved: SavedState,
+    last_persist: Option<DateTime<Utc>>,
+    last_unhalt_check: Option<DateTime<Utc>>,
 }
 
 /// 看板保留的最近成交条数。
@@ -405,6 +455,72 @@ pub struct OpenOrderInfo {
     pub expires_at: DateTime<Utc>,
 }
 
+/// 重启后的持仓对账：链上持仓（`a`、`b`）与重启前的记录一致 → 沿用记录（现金流里含
+/// 已实现盈亏和手续费）；不一致 → 以链上为准，已实现盈亏带过来。停机期间持仓减少（遗留卖单
+/// 成交，价格不明）按 0 价卖出保守记亏。没有记录 → 按链上成本重建（已实现盈亏未知，记 0）。
+pub fn reconcile_position(
+    market: &str,
+    restored: Option<Position>,
+    a: f64,
+    b: f64,
+    cost_a: f64,
+    cost_b: f64,
+) -> Position {
+    let close =
+        |x: f64, y: f64| (x - y).abs() <= POSITION_MATCH_TOL * x.abs().max(y.abs()).max(1.0);
+    match restored {
+        Some(prev) if close(prev.a, a) && close(prev.b, b) => {
+            info!(
+                market,
+                a,
+                b,
+                realized = prev.realized(),
+                "链上持仓与重启前的记录一致，沿用记录（含已实现盈亏）"
+            );
+            Position { a, b, ..prev }
+        }
+        Some(prev) => {
+            let mut realized = prev.realized();
+            let lost = |held: f64, now_held: f64, basis: f64| {
+                if held > 1e-9 && now_held < held - 1e-9 {
+                    basis * ((held - now_held) / held).min(1.0)
+                } else {
+                    0.0
+                }
+            };
+            let assumed_loss = lost(prev.a, a, prev.basis_a) + lost(prev.b, b, prev.basis_b);
+            realized -= assumed_loss;
+            warn!(
+                market,
+                prev_a = prev.a,
+                prev_b = prev.b,
+                a,
+                b,
+                realized,
+                assumed_loss,
+                "链上持仓与重启前的记录不一致（停机期间可能有遗留挂单成交）：以链上为准，已实现盈亏沿用记录，减少的持仓按 0 价卖出保守记亏"
+            );
+            let mut p = Position::rebuilt(a, b, cost_a, cost_b, realized);
+            p.fees = prev.fees;
+            p.volume = prev.volume;
+            p.fills = prev.fills;
+            p
+        }
+        None => {
+            if a > 0.0 || b > 0.0 {
+                info!(
+                    market,
+                    a,
+                    b,
+                    cost = cost_a + cost_b,
+                    "从链上恢复持仓（没有重启前的记录，已实现盈亏按 0 计）"
+                );
+            }
+            Position::rebuilt(a, b, cost_a, cost_b, 0.0)
+        }
+    }
+}
+
 impl Engine {
     pub fn new(
         cfg: &AppConfig,
@@ -456,6 +572,8 @@ impl Engine {
                     shadows: Vec::new(),
                     poly_meta: None,
                     excluded: exclusion(&cfg.selection, m, None),
+                    unknown_floor: 0.0,
+                    restored_position: None,
                 },
             );
         }
@@ -476,7 +594,139 @@ impl Engine {
             recent_fills: VecDeque::new(),
             selection: cfg.selection.clone(),
             base_quoter: cfg.quoter.clone(),
+            store: None,
+            saved: SavedState::default(),
+            last_persist: None,
+            last_unhalt_check: None,
         })
+    }
+
+    /// 接上状态文件：恢复上次的熔断、持仓现金流、漂移基准，处理积压的解除熔断请求，
+    /// 然后立刻写一次（确认文件可写；写不进去直接报错，不带着“重启会失忆”的状态运行）。
+    pub fn attach_store(
+        &mut self,
+        mut store: StateStore,
+        saved: SavedState,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let max_event_loss = self.risk_cfg.max_event_loss;
+        for (id, sm) in &saved.markets {
+            let Some(m) = self.markets.get_mut(id) else {
+                continue;
+            };
+            m.position = sm.position.clone();
+            m.restored_position = Some(sm.position.clone());
+            if let Some(reason) = &sm.halted {
+                warn!(market = %id, since = ?sm.halted_at, "重启前已熔断：{reason}。确认无误后运行 prematch-mm unhalt {id} 解除");
+                m.quoter.halt(reason.clone());
+            }
+            if sm.unknown_exposure {
+                m.unknown_floor = max_event_loss;
+            }
+            if let (Some(fp), Some(t), Some(v)) =
+                (sm.anchor_fp, sm.anchor_ref_time, sm.anchor_ref_value)
+            {
+                // 漂移基准：新进程拿到同一组赔率（指纹相同）时沿用，重启前的漂移不会被抹掉
+                m.anchor_fp = Some(fp);
+                m.anchor_ref_time = Some(t);
+                m.ref_series.seed(t, v);
+            }
+            if sm.position.fills > 0 || sm.position.a.abs() > 1e-9 || sm.position.b.abs() > 1e-9 {
+                info!(
+                    market = %id,
+                    a = sm.position.a,
+                    b = sm.position.b,
+                    realized = sm.position.realized(),
+                    fees = sm.position.fees,
+                    "恢复重启前的持仓记录"
+                );
+            }
+        }
+        info!(path = %store.path().display(), markets = saved.markets.len(), "已读取状态文件");
+        self.saved = saved;
+        for id in store.take_unhalt_requests() {
+            self.unhalt(&id, now);
+        }
+        let snapshot = self.state_snapshot(now);
+        store
+            .save(&snapshot, now)
+            .with_context(|| format!("状态文件 {} 写不进去", store.path().display()))?;
+        self.saved = snapshot;
+        self.store = Some(store);
+        self.last_persist = Some(now);
+        Ok(())
+    }
+
+    /// 当前要落盘的状态。不在配置里的市场原样保留。
+    fn state_snapshot(&self, now: DateTime<Utc>) -> SavedState {
+        let mut out = self.saved.clone();
+        for (id, m) in &self.markets {
+            let prev = self.saved.markets.get(id);
+            let halted = m.quoter.halted().map(String::from);
+            let halted_at = match (&halted, prev) {
+                (Some(h), Some(p)) if p.halted.as_ref() == Some(h) => p.halted_at.or(Some(now)),
+                (Some(_), _) => Some(now),
+                (None, _) => None,
+            };
+            let anchor_ref_value = m.anchor_ref_time.and_then(|t| m.ref_series.reference_at(t));
+            out.markets.insert(
+                id.clone(),
+                SavedMarket {
+                    position: m.position.clone(),
+                    halted,
+                    halted_at,
+                    unknown_exposure: m.unknown_floor > 0.0,
+                    anchor_fp: m.anchor_fp.filter(|_| anchor_ref_value.is_some()),
+                    anchor_ref_time: m.anchor_ref_time.filter(|_| anchor_ref_value.is_some()),
+                    anchor_ref_value,
+                },
+            );
+        }
+        out
+    }
+
+    /// 落盘（内容没变不写）。成交、熔断、解除、持仓同步后立即调用；其余靠定时检查。
+    fn persist(&mut self, now: DateTime<Utc>) {
+        if self.store.is_none() {
+            return;
+        }
+        let snapshot = self.state_snapshot(now);
+        if let Some(store) = self.store.as_mut() {
+            store.save_or_log(&snapshot, now);
+        }
+        self.saved = snapshot;
+        self.last_persist = Some(now);
+    }
+
+    /// 解除熔断（`id = "all"` 表示全部）。也清掉“敞口未知”的占位和交易所异常暂停。
+    pub fn unhalt(&mut self, id: &str, now: DateTime<Utc>) {
+        let ids: Vec<MarketId> = if id.eq_ignore_ascii_case("all") {
+            self.markets.keys().cloned().collect()
+        } else if self.markets.contains_key(id) {
+            vec![id.to_string()]
+        } else {
+            warn!(market = %id, "解除熔断：配置里没有这个市场（或没启用），忽略");
+            return;
+        };
+        for id in ids {
+            let Some(m) = self.markets.get_mut(&id) else {
+                continue;
+            };
+            let was = m.quoter.halted().map(String::from);
+            if was.is_none() && m.unknown_floor == 0.0 {
+                continue;
+            }
+            if m.unknown_floor > 0.0 {
+                warn!(market = %id, "解除的市场之前持仓未核实：建议重启一次，让持仓从链上重新同步");
+            }
+            m.quoter.reset_halt();
+            m.unknown_floor = 0.0;
+            m.venue_unhealthy_until = None;
+            m.reject_backoff.clear();
+            warn!(market = %id, was = was.as_deref().unwrap_or("-"), "已人工解除熔断");
+        }
+        self.persist(now);
+        self.evaluate_all(now);
     }
 
     fn evaluate_all(&mut self, now: DateTime<Utc>) {
@@ -682,29 +932,49 @@ impl Engine {
                 self.usdt_balance = Some(usdt);
                 self.evaluate_all(now);
             }
-            Event::PositionSync { market, a, b, cost } => {
+            Event::PositionSync {
+                market,
+                a,
+                b,
+                cost_a,
+                cost_b,
+            } => {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
-                info!(market = %market, a, b, cost, "从交易所恢复持仓");
-                m.position.a = a;
-                m.position.b = b;
-                m.position.cash = -cost;
+                m.position =
+                    reconcile_position(&market, m.restored_position.take(), a, b, cost_a, cost_b);
+                // 链上持仓是真实值：敞口不再“未知”（熔断本身保留，等人工解除）
+                m.unknown_floor = 0.0;
+                self.persist(now);
                 self.evaluate_all(now);
             }
-            Event::Halt { market, reason } => {
+            Event::Halt {
+                market,
+                reason,
+                unknown_exposure,
+            } => {
+                let floor = self.risk_cfg.max_event_loss;
                 for m in self.markets.values_mut() {
                     if market.as_ref().is_none_or(|id| *id == m.id) {
                         error!(market = %m.id, "熔断：{reason}");
                         m.quoter.halt(reason.clone());
+                        if unknown_exposure {
+                            m.unknown_floor = floor;
+                        }
                     }
                 }
+                self.persist(now);
                 self.evaluate_all(now);
             }
             Event::Exec(r) => {
                 let market = r.market().to_string();
                 let is_fill = matches!(r, ExecReport::Fill { .. });
+                let may_halt = matches!(r, ExecReport::Fault { .. } | ExecReport::Rejected { .. });
                 self.on_exec(r, now);
+                if is_fill || may_halt {
+                    self.persist(now);
+                }
                 if is_fill {
                     // 成交改变了全局额度：所有市场都要重新评估、必要时撤掉超限挂单
                     self.evaluate_all(now);
@@ -715,6 +985,28 @@ impl Engine {
             Event::Tick => {
                 self.housekeeping(now);
                 self.evaluate_all(now);
+                if self.store.is_some() {
+                    if self
+                        .last_unhalt_check
+                        .is_none_or(|t| now - t >= Duration::seconds(UNHALT_CHECK_SECS))
+                    {
+                        self.last_unhalt_check = Some(now);
+                        let ids = self
+                            .store
+                            .as_ref()
+                            .map(|s| s.take_unhalt_requests())
+                            .unwrap_or_default();
+                        for id in ids {
+                            self.unhalt(&id, now);
+                        }
+                    }
+                    if self
+                        .last_persist
+                        .is_none_or(|t| now - t >= Duration::seconds(PERSIST_EVERY_SECS))
+                    {
+                        self.persist(now);
+                    }
+                }
             }
         }
     }
@@ -786,7 +1078,7 @@ impl Engine {
                     .iter()
                     .find(|o| o.client_id == client_id)
                     .map(|o| o.side);
-                m.close_order(client_id, now, Duration::zero());
+                m.remove_order(client_id, now, Duration::zero(), false);
                 let class = classify_reject(&reason);
                 match class {
                     RejectClass::Fatal => {
@@ -884,11 +1176,13 @@ impl Engine {
                 {
                     (c.side, c.exec)
                 } else {
-                    // 持仓是真实的：不能丢。无法归因 → 熔断等人核对
+                    // 持仓是真实的：不能丢。无法归因 → 熔断等人核对；真实敞口未知，
+                    // 按单场上限占住全局额度，免得其他市场把总额度用满
                     error!(market = %m.id, client_id, shares, "收到未知订单的成交，无法记入持仓，熔断");
                     m.quoter.halt(format!(
                         "收到无法归因的成交（client_id {client_id}，{shares} 股），请人工核对持仓"
                     ));
+                    m.unknown_floor = self.risk_cfg.max_event_loss;
                     return;
                 };
                 m.position.apply(exec, price, shares, fee);
@@ -1026,6 +1320,9 @@ impl Engine {
             Decision::cancel(why.clone())
         } else if !m.cfg.settlement_verified {
             Decision::halt("结算规则未核对（settlement_verified = false），不挂单")
+        } else if self.own_orders_on_book && self.usdt_balance.is_none() {
+            // 实盘：还没读到链上 USDT 余额（启动对账没完成）时不挂单，不能按“余额无限”报价
+            Decision::cancel("还没读到链上 USDT 余额，暂不挂单")
         } else if m.venue_unhealthy_until.is_some_and(|t| now < t) {
             Decision::cancel("交易所确认超时，暂停挂单")
         } else if !m.venue_tradable {
@@ -1232,7 +1529,13 @@ impl Engine {
     pub fn reset_halt(&mut self, id: &str) {
         if let Some(m) = self.markets.get_mut(id) {
             m.quoter.reset_halt();
+            m.unknown_floor = 0.0;
         }
+    }
+
+    /// 退出前最后写一次状态文件。
+    pub fn persist_final(&mut self, now: DateTime<Utc>) {
+        self.persist(now);
     }
 
     pub fn total_committed(&self) -> f64 {
@@ -1557,7 +1860,13 @@ token_b = "222"
     }
 
     impl Live {
+        /// 默认已读到一个很大的 USDT 余额（实盘没有余额不挂单）；关心余额的测试自己再发。
         fn new(cfg: &str, now: DateTime<Utc>) -> Self {
+            let mut l = Self::without_balance(cfg, now);
+            l.e.handle(Event::Collateral { usdt: 1e9 }, now);
+            l
+        }
+        fn without_balance(cfg: &str, now: DateTime<Utc>) -> Self {
             let cfg = AppConfig::parse(cfg).unwrap();
             let (tx, rx) = mpsc::unbounded_channel();
             Self {
@@ -2234,6 +2543,7 @@ token_b = "222"
             format!("{CFG}\n").replace("[engine]\n", "[engine]\nrequire_venue_book = false\n");
         let mut h = Harness::new(&cfg, t0);
         h.engine.own_orders_on_book = true; // 模拟实盘：自己的单在自家盘口里
+        h.engine.usdt_balance = Some(1e9);
         h.send(odds(t0, 1.95, 1.95), t0);
         let (bid, ask) = h.quotes();
         assert!(approx(bid, 0.48) && approx(ask, 0.53), "{bid:?} {ask:?}");
@@ -2656,5 +2966,293 @@ token_b = "222"
             t0,
         );
         assert_eq!(h.quotes(), (None, None));
+    }
+
+    // ───── 审计 P1-1 / P1-12：状态落盘、重启对账、未知敞口、实盘等余额 ─────
+
+    fn tmp_state(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "prematch-engine-{name}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("state.json")
+    }
+
+    fn with_store(e: &mut Engine, path: &std::path::Path, mode: &str, now: DateTime<Utc>) {
+        let (store, saved) = StateStore::open(path.to_path_buf(), mode).unwrap();
+        e.attach_store(store, saved, now).unwrap();
+    }
+
+    #[test]
+    fn halts_and_realized_loss_survive_a_restart() {
+        let path = tmp_state("restart");
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        with_store(&mut l.e, &path, "live", t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let cmds = l.accept_all(t0);
+        let bid = cmds
+            .iter()
+            .find_map(|c| match c {
+                VenueCommand::Place {
+                    client_id,
+                    side: QuoteSide::Bid,
+                    ..
+                } => Some(*client_id),
+                _ => None,
+            })
+            .unwrap();
+        // 买 50 股 @0.48，再以 0.40 卖掉一半（亏 4）
+        l.exec(
+            ExecReport::Fill {
+                market: "m".into(),
+                client_id: bid,
+                fill_id: "f1".into(),
+                price: 0.48,
+                shares: 50.0,
+                fee: 0.0,
+                ts: t0,
+            },
+            t0,
+        );
+        l.e.markets
+            .get_mut("m")
+            .unwrap()
+            .position
+            .apply(Execution::SellA, 0.40, 25.0, 0.0);
+        let realized = l.m().position.realized();
+        assert!((realized + 2.0).abs() < 1e-9, "{realized}");
+        l.e.handle(
+            Event::Halt {
+                market: Some("m".into()),
+                reason: "余额核对不一致".into(),
+                unknown_exposure: true,
+            },
+            t0,
+        );
+        l.e.persist_final(t0);
+
+        // 重启：熔断仍在，持仓记录恢复
+        let t1 = t0 + Duration::minutes(5);
+        let mut l2 = Live::new(CFG_LIVE, t1);
+        with_store(&mut l2.e, &path, "live", t1);
+        assert_eq!(l2.m().quoter.halted(), Some("余额核对不一致"));
+        assert!(
+            l2.m().committed() >= 100.0 - 1e-9,
+            "敞口未知：按单场上限占用"
+        );
+        // 链上持仓与记录一致 → 沿用记录（含已实现亏损）
+        l2.e.handle(
+            Event::PositionSync {
+                market: "m".into(),
+                a: 25.0,
+                b: 0.0,
+                cost_a: 12.0,
+                cost_b: 0.0,
+            },
+            t1,
+        );
+        assert!((l2.m().position.realized() - realized).abs() < 1e-9);
+        assert_eq!(l2.m().unknown_floor, 0.0, "链上持仓同步后敞口已知");
+        assert!(l2.m().quoter.halted().is_some(), "熔断要人工解除");
+        l2.e.handle(odds(t1, 1.95, 1.95), t1);
+        assert!(
+            l2.cmds()
+                .iter()
+                .all(|c| !matches!(c, VenueCommand::Place { .. })),
+            "熔断中不挂单"
+        );
+        // 人工解除（请求文件）→ 下一个 Tick 生效并恢复报价
+        crate::state::request_unhalt(&path, &["m".into()]).unwrap();
+        let t2 = t1 + Duration::seconds(3);
+        l2.e.handle(Event::Tick, t2);
+        assert!(l2.m().quoter.halted().is_none());
+        assert!(
+            l2.cmds()
+                .iter()
+                .any(|c| matches!(c, VenueCommand::Place { .. })),
+            "解除后恢复报价"
+        );
+        // 解除也落盘了
+        let (_, saved) = StateStore::open(path.clone(), "live").unwrap();
+        assert!(saved.markets["m"].halted.is_none());
+    }
+
+    #[test]
+    fn restart_reconciliation_trusts_chain_but_keeps_realized() {
+        let mut prev = Position::default();
+        prev.apply(Execution::BuyA, 0.50, 100.0, 0.0);
+        prev.apply(Execution::SellA, 0.40, 50.0, 0.5); // 已实现 -5.5
+        assert!((prev.realized() + 5.5).abs() < 1e-9);
+        // 一致：原样沿用
+        let same = reconcile_position("m", Some(prev.clone()), 50.0, 0.0, 99.0, 0.0);
+        assert_eq!(same, prev);
+        // 停机期间又少了 20 股（遗留卖单成交、价格不明）：按 0 价卖出，多记 20×0.5 = 10 的亏损
+        let less = reconcile_position("m", Some(prev.clone()), 30.0, 0.0, 15.0, 0.0);
+        assert!((less.a - 30.0).abs() < 1e-9);
+        assert!((less.realized() + 15.5).abs() < 1e-9, "{}", less.realized());
+        assert!((less.basis_a - 15.0).abs() < 1e-9);
+        // 停机期间多了（遗留买单成交）：成本用交易所的平均价，已实现不变
+        let more = reconcile_position("m", Some(prev.clone()), 80.0, 0.0, 41.0, 0.0);
+        assert!((more.realized() + 5.5).abs() < 1e-9);
+        assert!((more.pnl_if_b_wins() - (-5.5 - 41.0)).abs() < 1e-9);
+        // 没有记录：只按链上成本
+        let fresh = reconcile_position("m", None, 10.0, 0.0, 4.0, 0.0);
+        assert!((fresh.cash + 4.0).abs() < 1e-9);
+        assert_eq!(fresh.realized(), 0.0);
+    }
+
+    #[test]
+    fn drift_baseline_survives_a_restart() {
+        let path = tmp_state("drift");
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        with_store(&mut h.engine, &path, "paper", t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert!(h.quotes().0.is_some());
+        // Poly 在重启前已经涨到 0.54（漂移 +4¢）
+        let t1 = t0 + Duration::seconds(30);
+        h.send(reference(t1, 0.53, 0.55, 1000.0), t1);
+        assert_eq!(h.quotes(), (None, None));
+        h.engine.persist_final(t1);
+        // 重启：同样的赔率、Poly 仍是 0.54 —— 漂移基准必须还是 0.50，不能当成 0
+        let t2 = t1 + Duration::minutes(2);
+        let mut h2 = Harness::new(CFG, t2);
+        with_store(&mut h2.engine, &path, "paper", t2);
+        h2.send(reference(t2, 0.53, 0.55, 1000.0), t2);
+        h2.send(odds(t2, 1.95, 1.95), t2);
+        assert_eq!(
+            h2.quotes(),
+            (None, None),
+            "重启不能抹掉漂移：{:?}",
+            h2.market().last_decision
+        );
+        let why = format!("{:?}", h2.market().last_decision);
+        assert!(why.contains("自锚定后移动"), "{why}");
+        // 对照：没有状态文件的新进程会把漂移当成 0 照常报价（这正是要修的问题）
+        let mut h3 = Harness::new(CFG, t2);
+        h3.send(reference(t2, 0.53, 0.55, 1000.0), t2);
+        h3.send(odds(t2, 1.95, 1.95), t2);
+        assert!(h3.quotes().0.is_some(), "{:?}", h3.market().last_decision);
+    }
+
+    #[test]
+    fn unattributable_fill_reserves_the_event_limit_globally() {
+        let mut cfg = String::from("[risk]\nmax_event_loss = 100\nmax_total_loss = 150\n");
+        for i in 0..2 {
+            cfg.push_str(&format!(
+                "\n[[markets]]\nid = \"m{i}\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T12:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\nsettlement_verified = true\n"
+            ));
+        }
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        h.engine.handle(
+            Event::Exec(ExecReport::Fill {
+                market: "m0".into(),
+                client_id: 999_999,
+                fill_id: "ghost".into(),
+                price: 0.5,
+                shares: 10.0,
+                fee: 0.0,
+                ts: t0,
+            }),
+            t0,
+        );
+        assert!(h.engine.markets["m0"].quoter.halted().is_some());
+        assert!((h.engine.markets["m0"].committed() - 100.0).abs() < 1e-9);
+        // m1 只剩 150 − 100 = 50 的全局额度
+        h.engine.handle(odds_for("m1", t0, 1.95, 1.95), t0);
+        h.pump(vec![], t0);
+        assert!(
+            h.engine.total_committed() <= 150.0 + 1e-6,
+            "{}",
+            h.engine.total_committed()
+        );
+        assert!(h.engine.markets["m1"].committed() <= 50.0 + 1e-6);
+    }
+
+    #[test]
+    fn late_fills_are_attributed_for_ten_minutes_and_rejects_do_not_crowd_them_out() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let cmds = l.accept_all(t0);
+        let cid = cmds
+            .iter()
+            .find_map(|c| match c {
+                VenueCommand::Place { client_id, .. } => Some(*client_id),
+                _ => None,
+            })
+            .unwrap();
+        l.exec(
+            ExecReport::Cancelled {
+                market: "m".into(),
+                client_id: cid,
+            },
+            t0,
+        );
+        let before = l.m().recently_closed.len();
+        // 大量被拒的单不进“最近关闭”
+        for i in 0..300 {
+            let m = l.e.markets.get_mut("m").unwrap();
+            let mut o = m
+                .orders
+                .first()
+                .cloned()
+                .unwrap_or_else(|| panic!("需要一张单来复制：{:?}", m.last_decision));
+            o.client_id = 5_000_000 + i;
+            m.orders.push(o);
+            l.exec(
+                ExecReport::Rejected {
+                    market: "m".into(),
+                    client_id: 5_000_000 + i,
+                    reason: "x".into(),
+                },
+                t0,
+            );
+        }
+        assert_eq!(l.m().recently_closed.len(), before);
+        // 5 分钟后迟到的成交仍能归因
+        let t1 = t0 + Duration::minutes(5);
+        l.exec(
+            ExecReport::Fill {
+                market: "m".into(),
+                client_id: cid,
+                fill_id: "late".into(),
+                price: 0.48,
+                shares: 1.0,
+                fee: 0.0,
+                ts: t1,
+            },
+            t1,
+        );
+        assert!(
+            l.m().quoter.halted().is_none(),
+            "{:?}",
+            l.m().quoter.halted()
+        );
+        assert!(l.m().position.fills >= 1);
+    }
+
+    #[test]
+    fn live_waits_for_usdt_balance_before_quoting() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::without_balance(CFG_LIVE, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        assert!(
+            l.cmds()
+                .iter()
+                .all(|c| !matches!(c, VenueCommand::Place { .. })),
+            "没读到余额不能按“余额无限”挂单"
+        );
+        l.e.handle(Event::Collateral { usdt: 100.0 }, t0);
+        assert!(
+            l.cmds()
+                .iter()
+                .any(|c| matches!(c, VenueCommand::Place { .. }))
+        );
     }
 }

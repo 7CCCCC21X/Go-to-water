@@ -15,6 +15,7 @@
 //! - [`dashboard`]：只读网页看板（需要密码）
 //! - [`selection`]：按 Polymarket 的比赛等级挑比赛
 //! - [`discover`]：列出 Polymarket 上即将开始的电竞比赛（带等级），生成配置段
+//! - [`state`]：状态落盘（熔断、已实现盈亏、漂移基准），重启后恢复
 
 pub mod config;
 pub mod dashboard;
@@ -26,6 +27,7 @@ pub mod oms;
 pub mod pricing;
 pub mod risk;
 pub mod selection;
+pub mod state;
 pub mod strategy;
 pub mod types;
 pub mod venue;

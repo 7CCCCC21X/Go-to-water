@@ -224,6 +224,14 @@ impl SeriesBuffer {
         }
     }
 
+    /// 补一个比现有数据都早的点（重启后恢复的漂移基准）。已经有更早或同一时刻的点就不补。
+    pub fn seed(&mut self, t: DateTime<Utc>, v: f64) {
+        if !v.is_finite() || self.buf.front().is_some_and(|(t0, _)| *t0 <= t) {
+            return;
+        }
+        self.buf.push_front((t, v));
+    }
+
     /// 时刻 t 的值：t 之前（含）最后一个点。t 早于全部数据时返回 None。
     pub fn at(&self, t: DateTime<Utc>) -> Option<f64> {
         let idx = self.buf.partition_point(|(ts, _)| *ts <= t);
