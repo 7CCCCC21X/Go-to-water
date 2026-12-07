@@ -484,6 +484,8 @@ impl Quoter {
             }
             self.cooldown_until = None;
         }
+        // 融合 Poly 漂移后公允价可能越出 (0, 1)：截回来（之后的报价还受 min/max_price 约束）
+        let fair = fair.clamp(0.001, 0.999);
 
         // —— 半价差 ——
         let stale_pen = ((age - c.stale_grace_secs).max(0.0) / 60.0) * c.stale_per_min;
@@ -513,8 +515,21 @@ impl Quoter {
         let reservation = fair - c.max_skew * inv;
 
         // —— 优势保护 ——
-        let bid_increases = net >= 0.0;
-        let ask_increases = net <= 0.0;
+        // 只有整笔单都在减仓（不会越过零变成反向持仓）时才用较低的减仓门槛：
+        // 净仓 +1 股时，50 股的卖单有 49 股是在开新空仓。浮点尘埃（1e-16）也不算持仓
+        let mult = if x.phase == Phase::Caution {
+            c.caution_size_mult
+        } else {
+            1.0
+        };
+        let base = c.base_size * mult;
+        let reducing_size = if x.phase == Phase::ReduceOnly {
+            1e-9 // 只减仓阶段数量本来就不超过净仓
+        } else {
+            base.max(1e-9)
+        };
+        let bid_increases = net > -reducing_size + 1e-9;
+        let ask_increases = net < reducing_size - 1e-9;
         let bid_edge = if bid_increases {
             c.min_edge
         } else {
@@ -562,12 +577,6 @@ impl Quoter {
         let step = c.size_step.max(0.01);
         let floor_step = |s: f64| ((s / step) + 1e-9).floor() * step;
         let ceil_step = |s: f64| ((s / step) - 1e-9).ceil() * step;
-        let mult = if x.phase == Phase::Caution {
-            c.caution_size_mult
-        } else {
-            1.0
-        };
-        let base = c.base_size * mult;
         // 硬上限：净仓余量 + 风控（按实际挂单价）+ 只减仓
         let mut bid_max = (c.max_net_shares - net)
             .max(0.0)
@@ -576,10 +585,10 @@ impl Quoter {
             .max(0.0)
             .min(x.risk.cap(crate::types::QuoteSide::Ask, ask));
         if x.phase == Phase::ReduceOnly {
-            if net > 0.0 {
+            if net > 1e-9 {
                 bid_max = 0.0;
                 ask_max = ask_max.min(net);
-            } else if net < 0.0 {
+            } else if net < -1e-9 {
                 ask_max = 0.0;
                 bid_max = bid_max.min(-net);
             } else {
@@ -614,9 +623,12 @@ impl Quoter {
                     return None;
                 }
             }
-            (size >= c.min_size - 1e-9 && size <= max + 1e-9)
+            (size > 1e-9 && size >= c.min_size - 1e-9 && size <= max + 1e-9)
                 .then_some(QuoteLevel { price: 0.0, size })
         };
+        // 最终价格落回 tick 网格的精确表示（避免 0.47000000000000003 这种浮点尾巴）
+        let snap = |p: f64| (p / c.tick).round() * c.tick;
+        let (bid, ask) = (snap(bid), snap(ask));
         let mut bid_level = size_for(bid_ok, bid, bid_max, x.risk.sellable_b, "买单")
             .map(|l| QuoteLevel { price: bid, ..l });
         let mut ask_level = size_for(ask_ok, 1.0 - ask, ask_max, x.risk.sellable_a, "卖单")
@@ -652,7 +664,7 @@ impl Quoter {
                 let l = lvl?;
                 let size = floor_step(l.size.min(budget / cost.max(1e-6)));
                 let need = ceil_step(c.min_notional / cost.max(1e-6)).max(c.min_size);
-                if size + 1e-9 < need {
+                if size <= 1e-9 || size + 1e-9 < need {
                     notes.push(format!("USDT 不够两边同时挂满，{label}不挂"));
                     return None;
                 }
@@ -1165,5 +1177,54 @@ mod tests {
         let p = plan(q.decide(&inputs(0.96)));
         assert!(p.ask.is_none(), "卖价 > max_price");
         assert!(p.bid.is_some());
+    }
+
+    #[test]
+    fn reduce_edge_only_when_the_whole_order_reduces() {
+        let c = QuoterConfig::default();
+        let keep = c.min_edge * c.keep_edge_frac;
+        // 浮点尘埃不算持仓：两边都用正常门槛
+        let p = plan(Quoter::new(c.clone()).decide(&with_net(inputs(0.5), 1e-16)));
+        assert!(approx(p.ask_keep_min, 0.5 + keep), "{}", p.ask_keep_min);
+        assert!(approx(p.bid_keep_max, 0.5 - keep), "{}", p.bid_keep_max);
+        // 净仓 +1 股、每次挂 50 股：卖单大部分是在开空仓，不能用 0 门槛
+        let p = plan(Quoter::new(c.clone()).decide(&with_net(inputs(0.5), 1.0)));
+        assert!(approx(p.ask_keep_min, 0.5 + keep), "{}", p.ask_keep_min);
+        // 净仓 +100 ≥ 一笔单：卖单整笔都在减仓，用减仓门槛
+        let p = plan(Quoter::new(c.clone()).decide(&with_net(inputs(0.5), 100.0)));
+        assert!(
+            approx(p.ask_keep_min, 0.5 + c.reduce_min_edge),
+            "{}",
+            p.ask_keep_min
+        );
+    }
+
+    #[test]
+    fn fair_is_clamped_and_sizes_are_never_zero() {
+        // 公允 0.995 + Poly 上漂：融合后不能超过 1
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.995);
+        x.poly_now = Some(poly(0.999));
+        x.poly_at_anchor = Some(0.985);
+        if let Decision::Quote(p) = q.decide(&x) {
+            assert!(p.fair < 1.0, "{}", p.fair);
+        }
+        // min_size = 0、min_notional = 0 且风控余量为 0：不能发 0 股的单
+        let cfg = QuoterConfig {
+            min_size: 0.0,
+            min_notional: 0.0,
+            ..Default::default()
+        };
+        let mut q = Quoter::new(cfg.clone());
+        let mut x = with_net(inputs(0.5), cfg.max_net_shares);
+        x.risk = RiskView::unlimited(&pos_net(cfg.max_net_shares));
+        if let Decision::Quote(p) = q.decide(&x) {
+            assert!(p.bid.is_none_or(|l| l.size > 0.0), "{:?}", p.bid);
+            assert!(p.ask.is_none_or(|l| l.size > 0.0), "{:?}", p.ask);
+        }
+        // 价格是 tick 网格的精确表示
+        let p = plan(Quoter::new(QuoterConfig::default()).decide(&inputs(0.47)));
+        let b = p.bid.unwrap().price;
+        assert_eq!(b, (b / 0.01).round() * 0.01);
     }
 }

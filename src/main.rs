@@ -918,6 +918,8 @@ async fn cmd_run(
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Event>();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<VenueCommand>();
     let mut cmd_rx = Some(cmd_rx);
+    // 实盘执行任务：它意外退出（panic）后既不能下单也不能撤单，主循环要立刻知道
+    let mut exec_task: Option<tokio::task::JoinHandle<()>> = None;
 
     // 实盘：先完成启动对账（撤遗留单、读持仓和余额），再启动数据源。这样持仓、余额同步
     // 一定排在所有行情之前进入引擎，不会按“空仓、余额无限”抢先挂单
@@ -941,7 +943,7 @@ async fn cmd_run(
             Some(r) => r.context("实盘启动对账失败")?,
         }
         let rx = cmd_rx.take().expect("cmd_rx");
-        tokio::spawn(exec.run(rx, ev_tx.clone()));
+        exec_task = Some(tokio::spawn(exec.run(rx, ev_tx.clone())));
         warn!(
             "实盘模式{}已启动",
             if dry_run {
@@ -956,11 +958,15 @@ async fn cmd_run(
     if cfg.polymarket.enabled {
         let mut subs = Vec::new();
         let mut slugs = Vec::new();
+        // 启动时解析失败的市场：后台重试，成功后补订阅
+        let (sub_tx, sub_rx) = mpsc::unbounded_channel::<polymarket::PolySub>();
         let resolve = async {
             for m in cfg.active_markets() {
                 let Some(p) = &m.polymarket else { continue };
                 let token = match (&p.token_a, &p.slug) {
-                    (Some(t), _) => Some(t.clone()),
+                    (Some(t), _) => Some(t.trim().to_string()),
+                    // 占位符 slug（还没填）：check 已经提示过，不去查 Gamma，也不后台重试
+                    (None, Some(slug)) if prematch_mm::config::is_placeholder(slug) => None,
                     (None, Some(slug)) => {
                         let name = p
                             .outcome_a_name
@@ -997,14 +1003,24 @@ async fn cmd_run(
                                 Some(r.token)
                             }
                             Err(e) => {
-                                warn!(market = %m.id, "解析 Polymarket token 失败：{e:#}");
+                                warn!(market = %m.id, "解析 Polymarket token 失败（后台继续重试）：{e:#}");
+                                tokio::spawn(polymarket::resolve_later(
+                                    cfg.polymarket.clone(),
+                                    m.id.clone(),
+                                    slug.clone(),
+                                    name,
+                                    ev_tx.clone(),
+                                    sub_tx.clone(),
+                                ));
                                 None
                             }
                         }
                     }
                     (None, None) => None,
                 };
-                if let Some(slug) = &p.slug {
+                if let Some(slug) = &p.slug
+                    && !prematch_mm::config::is_placeholder(slug)
+                {
                     slugs.push((m.id.clone(), slug.clone()));
                 }
                 if let Some(token_a) = token {
@@ -1019,7 +1035,12 @@ async fn cmd_run(
             warn!("启动期间收到退出信号：还没挂任何单，直接退出");
             return Ok(());
         }
-        tokio::spawn(polymarket::run(cfg.polymarket.clone(), subs, ev_tx.clone()));
+        tokio::spawn(polymarket::run(
+            cfg.polymarket.clone(),
+            subs,
+            ev_tx.clone(),
+            sub_rx,
+        ));
         tokio::spawn(polymarket::gamma_watch(
             cfg.polymarket.clone(),
             slugs,
@@ -1183,31 +1204,40 @@ async fn cmd_run(
         }
     };
 
+    let mut exec_done = Box::pin(async move {
+        match exec_task {
+            Some(h) => h.await,
+            None => std::future::pending().await,
+        }
+    });
+    let mut exec_alive = true;
     loop {
         tokio::select! {
-            // 停机信号优先：启动期间收到的信号要在第一次挂单之前处理
+            // 停机信号优先：启动期间收到的信号要在第一次挂单之前处理。
+            // 定时器排在行情之前：行情再密集，也不能把定时维护（到期撤单、重试撤单）饿死
             biased;
             _ = &mut shutdown => {
                 warn!("收到退出信号（Ctrl-C / SIGTERM），全撤后退出");
                 break;
             }
-            Some(ev) = ev_rx.recv() => process(&mut engine, ev, &mut paper, &mut cmd_rx),
-            _ = tick.tick() => process(&mut engine, Event::Tick, &mut paper, &mut cmd_rx),
-            _ = status.tick() => {
-                for line in engine.status_lines(Utc::now()) {
-                    info!("{line}");
-                }
+            r = &mut exec_done => {
+                error!("实盘执行任务意外退出（{r:?}）：无法再下单或撤单，立即停机。请检查日志并运行 prematch-mm cancel-all");
+                exec_alive = false;
+                break;
             }
+            _ = tick.tick() => process(&mut engine, Event::Tick, &mut paper, &mut cmd_rx),
+            _ = status.tick() => engine.log_status(Utc::now()),
             _ = dash_tick.tick(), if publisher.is_some() => {
                 if let Some(p) = &publisher {
                     p.publish(&snapshot_of(&engine));
                 }
             }
+            Some(ev) = ev_rx.recv() => process(&mut engine, ev, &mut paper, &mut cmd_rx),
         }
     }
 
     engine.cancel_everything(Utc::now());
-    if is_live {
+    if is_live && exec_alive {
         // 等撤单回执（最多 15 秒）；订单本身的 expiration 不晚于开赛前截止时间，是最后一道保险。
         // 每 0.5 秒驱动一次 Tick：撤单被拒（removal lock、5xx）后要靠它重试，只等事件可能一直等不到
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -1235,9 +1265,7 @@ async fn cmd_run(
         }
     }
     engine.persist_final(Utc::now());
-    for line in engine.status_lines(Utc::now()) {
-        info!("{line}");
-    }
+    engine.log_status(Utc::now());
     if let Some(p) = &publisher {
         p.publish(&snapshot_of(&engine));
     }
@@ -1249,26 +1277,55 @@ async fn cmd_run(
         );
         for o in &left {
             error!(
-                "  市场 {} | client_id {} | 交易所 id {} | {} {:.3} × {:.2} | 状态 {:?} | 签名过期 {}",
-                o.market,
-                o.client_id,
+                market = %o.market,
+                client_id = o.client_id,
+                order_id = o.venue_id.as_deref().unwrap_or("-"),
+                exec = ?o.exec,
+                side = o.side.label(),
+                price = o.price,
+                remaining = o.remaining,
+                status = ?o.status,
+                expires_at = %o.expires_at,
+                "未确认撤销的订单：交易所 id {} | {:?} {:.3} × {:.2} | 签名过期 {}",
                 o.venue_id.as_deref().unwrap_or("-"),
-                o.side.label(),
+                o.exec,
                 o.price,
                 o.remaining,
-                o.status,
                 o.expires_at
             );
         }
         std::process::exit(EXIT_ORDERS_LEFT);
     }
+    if !exec_alive {
+        bail!("实盘执行任务意外退出");
+    }
     Ok(())
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
-    let alerts = logging::init(logging::LogFormat::from_env()?);
+async fn main() {
+    let alerts = match logging::LogFormat::from_env() {
+        Ok(f) => logging::init(f),
+        Err(e) => {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+    };
+    // panic 也写进日志（JSON 模式下纯文本的 panic 信息会被当成普通输出，告警过滤不到）
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        error!(panic = %info, "程序内部错误（panic）");
+        default_hook(info);
+    }));
     let cli = Cli::parse();
+    // 顶层错误走日志（JSON 模式下也是一行 level=error 的 JSON），再以退出码 1 退出
+    if let Err(e) = run_cli(cli, alerts).await {
+        error!("{e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run_cli(cli: Cli, alerts: logging::Alerts) -> Result<()> {
     match cli.cmd {
         Cmd::Devig {
             odds,

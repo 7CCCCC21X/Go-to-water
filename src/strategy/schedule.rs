@@ -153,41 +153,63 @@ pub fn order_expiry(
 }
 
 /// 解析 "36h"、"1h30m"、"90s"、"2d" 这类时长；纯数字按秒。不接受负数。
+/// 时长上限（100 年）：再大就是写错了，而且会让时间运算溢出。
+const MAX_DURATION_SECS: i64 = 100 * 365 * 86_400;
+
+/// 秒数 → Duration，超出范围报错（chrono 对超大值会直接 panic）。
+pub fn checked_seconds(secs: i64) -> Result<Duration, String> {
+    if secs < 0 {
+        return Err(format!("时长不能为负: {secs}"));
+    }
+    if secs > MAX_DURATION_SECS {
+        return Err(format!("时长太长: {secs} 秒"));
+    }
+    Ok(Duration::seconds(secs))
+}
+
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
     if s.is_empty() {
         return Err("空时长".into());
     }
     if let Ok(secs) = s.parse::<i64>() {
-        if secs < 0 {
-            return Err(format!("时长不能为负: {s}"));
-        }
-        return Ok(Duration::seconds(secs));
+        return checked_seconds(secs);
     }
-    let mut total = Duration::zero();
+    let mut total: i64 = 0;
     let mut num = String::new();
+    // 数字和单位之间可以有空格（"1h 30m"），数字内部不行（"1 30m" 不能读成 130m）
+    let mut gap_after_digit = false;
     for ch in s.chars() {
         if ch.is_ascii_digit() {
+            if gap_after_digit {
+                return Err(format!("时长格式错误（数字中间有空格）: {s}"));
+            }
             num.push(ch);
             continue;
         }
         if ch.is_whitespace() {
+            gap_after_digit = !num.is_empty();
             continue;
         }
+        gap_after_digit = false;
         let n: i64 = num.parse().map_err(|_| format!("时长格式错误: {s}"))?;
         num.clear();
-        total += match ch {
-            'd' => Duration::days(n),
-            'h' => Duration::hours(n),
-            'm' => Duration::minutes(n),
-            's' => Duration::seconds(n),
+        let unit: i64 = match ch {
+            'd' => 86_400,
+            'h' => 3_600,
+            'm' => 60,
+            's' => 1,
             _ => return Err(format!("未知时长单位 '{ch}'（支持 d/h/m/s）: {s}")),
         };
+        total = n
+            .checked_mul(unit)
+            .and_then(|x| total.checked_add(x))
+            .ok_or_else(|| format!("时长太长: {s}"))?;
     }
     if !num.is_empty() {
         return Err(format!("时长缺少单位: {s}"));
     }
-    Ok(total)
+    checked_seconds(total).map_err(|e| format!("{e}（{s}）"))
 }
 
 pub fn format_duration(d: Duration) -> String {
@@ -227,8 +249,7 @@ pub mod dur {
             Text(String),
         }
         match Raw::deserialize(d)? {
-            Raw::Secs(s) if s < 0 => Err(serde::de::Error::custom(format!("时长不能为负: {s}"))),
-            Raw::Secs(s) => Ok(Duration::seconds(s)),
+            Raw::Secs(s) => super::checked_seconds(s).map_err(serde::de::Error::custom),
             Raw::Text(t) => parse_duration(&t).map_err(serde::de::Error::custom),
         }
     }
@@ -340,5 +361,16 @@ mod tests {
             .is_err(),
             "未知字段必须报错"
         );
+    }
+
+    #[test]
+    fn duration_parsing_is_strict_and_never_panics() {
+        assert_eq!(parse_duration("1h 30m").unwrap(), Duration::minutes(90));
+        assert_eq!(parse_duration(" 45 s ").unwrap(), Duration::seconds(45));
+        assert!(parse_duration("1 30m").is_err(), "不能读成 130m");
+        assert!(parse_duration("99999999999999d").is_err());
+        assert!(parse_duration("9223372036854775807").is_err());
+        assert!(parse_duration("-5").is_err());
+        assert!(checked_seconds(i64::MAX).is_err());
     }
 }

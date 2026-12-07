@@ -270,7 +270,8 @@ pub struct PredictConfig {
     pub orders_path: String,
     pub order_by_hash_path: String,
     pub positions_path: String,
-    /// 读链上余额（持仓核对、USDT 余额）的 BNB RPC。
+    /// 读链上余额（持仓核对、USDT 余额）的 BNB RPC。为空则按 chain_id 用公共节点
+    /// （56 主网、97 测试网）；启动时会用 eth_chainId 核对节点所在的链。
     pub rpc_url: String,
     /// USDT 合约地址；为空则按 chain_id 用官方地址。
     pub usdt_address: String,
@@ -301,6 +302,21 @@ pub struct PredictConfig {
     pub cancel_concurrency: usize,
 }
 
+impl PredictConfig {
+    /// 实际使用的 RPC：配置了就用配置的；否则按 chain_id 选公共节点。
+    pub fn effective_rpc_url(&self) -> anyhow::Result<String> {
+        let url = self.rpc_url.trim();
+        if !url.is_empty() {
+            return Ok(url.to_string());
+        }
+        match self.chain_id {
+            56 => Ok("https://bsc-dataseed.bnbchain.org/".into()),
+            97 => Ok("https://data-seed-prebsc-1-s1.bnbchain.org:8545/".into()),
+            other => anyhow::bail!("chain_id = {other}：没有默认 RPC，请设置 predict.rpc_url"),
+        }
+    }
+}
+
 impl Default for PredictConfig {
     fn default() -> Self {
         Self {
@@ -322,7 +338,7 @@ impl Default for PredictConfig {
             orders_path: "/v1/orders".into(),
             order_by_hash_path: "/v1/orders/{hash}".into(),
             positions_path: "/v1/positions".into(),
-            rpc_url: "https://bsc-dataseed.bnbchain.org/".into(),
+            rpc_url: String::new(),
             usdt_address: String::new(),
             nonce: 0,
             post_only: true,
@@ -731,6 +747,20 @@ impl AppConfig {
         }
 
         let mut ids = HashSet::new();
+        if !matches!(p.chain_id, 56 | 97) && p.rpc_url.trim().is_empty() {
+            bail!(
+                "predict.chain_id = {}：只有 56（主网）/ 97（测试网）有默认 RPC，其他链请设置 predict.rpc_url",
+                p.chain_id
+            );
+        }
+        let maker = p.maker_address.trim();
+        if !maker.is_empty()
+            && !(maker.len() == 42
+                && maker.starts_with("0x")
+                && maker[2..].chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            bail!("predict.maker_address 必须是 0x 开头的 40 位十六进制地址");
+        }
         // 同一个 Predict 市场 / token 配给两场：余额核对、持仓同步和单场额度都会串
         let mut predict_ids: std::collections::HashMap<String, &str> = Default::default();
         for m in &self.markets {
@@ -961,6 +991,10 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
     if q.min_edge < 0.0 || q.reduce_min_edge < 0.0 {
         bail!("quoter: min_edge / reduce_min_edge 不能为负");
     }
+    // 半价差至少 min_edge：min_edge 比上限还大时永远“所需半价差超过上限”，一单都挂不出去
+    if q.min_edge > q.max_half_spread {
+        bail!("quoter: min_edge 不能大于 max_half_spread");
+    }
     if !(0.0..=1.0).contains(&q.keep_edge_frac) || !(0.0..=1.0).contains(&q.poly_beta) {
         bail!("quoter: keep_edge_frac 和 poly_beta 必须在 [0, 1]");
     }
@@ -1071,6 +1105,15 @@ mod tests {
         assert!(msg(quoter("min_price = 0.035")).contains("tick"));
         let r = AppConfig::parse(&format!("{SAMPLE}\n[polymarket]\ndepth_band = 0\n")).map(|_| ());
         assert!(msg(r).contains("depth_band"));
+        // 审计 P3-3：min_edge 大于半价差上限（永远挂不出单）
+        assert!(msg(quoter("min_edge = 0.2")).contains("min_edge"));
+        // 地址格式、没有默认 RPC 的链
+        let predict =
+            |line: &str| AppConfig::parse(&format!("{SAMPLE}\n[predict]\n{line}\n")).map(|_| ());
+        assert!(msg(predict("maker_address = \"0x1234\"")).contains("maker_address"));
+        assert!(msg(predict("chain_id = 1")).contains("rpc_url"));
+        predict("chain_id = 97").unwrap();
+        predict("chain_id = 1\nrpc_url = \"https://example.invalid\"").unwrap();
         let two = |a: &str, b: &str| {
             format!(
                 "[[markets]]\nid = \"x1\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T00:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\n[markets.predict]\nmarket_id = \"{a}\"\ntoken_a = \"1{a}\"\ntoken_b = \"2{a}\"\n\n[[markets]]\nid = \"x2\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T00:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\n[markets.predict]\nmarket_id = \"{b}\"\ntoken_a = \"1{b}\"\ntoken_b = \"2{b}\"\n"

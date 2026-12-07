@@ -60,6 +60,9 @@ pub struct Toxicity {
     pub samples: u64,
 }
 
+/// 待结算成交最多记这么多笔（防止长时间没有公允价时无限增长）。
+const MAX_PENDING: usize = 1000;
+
 impl Toxicity {
     pub fn on_fill(
         &mut self,
@@ -68,19 +71,24 @@ impl Toxicity {
         side: QuoteSide,
         fair_at_fill: f64,
     ) {
-        self.pending.push_back(PendingFill {
-            ts,
-            side,
-            fair_at_fill,
-        });
-        self.recent.push_back((ts, side));
-        while let Some((t, _)) = self.recent.front() {
-            if (ts - *t).num_seconds() > cfg.burst_window_secs {
-                self.recent.pop_front();
-            } else {
-                break;
-            }
+        // 按时间有序插入：乱序到达的成交不能堵在队头，也不能让扫单窗口裁剪失效
+        let at = self.pending.partition_point(|f| f.ts <= ts);
+        self.pending.insert(
+            at,
+            PendingFill {
+                ts,
+                side,
+                fair_at_fill,
+            },
+        );
+        while self.pending.len() > MAX_PENDING {
+            self.pending.pop_front();
         }
+        let at = self.recent.partition_point(|(t, _)| *t <= ts);
+        self.recent.insert(at, (ts, side));
+        let newest = self.recent.back().map_or(ts, |(t, _)| *t);
+        self.recent
+            .retain(|(t, _)| (newest - *t).num_seconds() <= cfg.burst_window_secs);
         let same = self.recent.iter().filter(|(_, s)| *s == side).count();
         if same >= cfg.burst_fills {
             self.alarm = Some(format!(
@@ -94,12 +102,18 @@ impl Toxicity {
     }
 
     /// 用最新公允价结算到期的成交。
+    /// 超过 `2 × horizon` 才结算的成交直接丢弃：例如数据源断了两小时，恢复后的价格变化
+    /// 不能当成“成交后 2 分钟的逆向选择”。
     pub fn on_fair(&mut self, cfg: &ToxicityConfig, now: DateTime<Utc>, fair: f64) {
         while let Some(f) = self.pending.front() {
-            if (now - f.ts).num_seconds() < cfg.horizon_secs {
+            let age = (now - f.ts).num_seconds();
+            if age < cfg.horizon_secs {
                 break;
             }
             let f = self.pending.pop_front().expect("front 已检查");
+            if age > 2 * cfg.horizon_secs.max(1) {
+                continue;
+            }
             let markout = f.side.sign() * (fair - f.fair_at_fill);
             self.update(cfg, now, markout);
         }
@@ -172,15 +186,18 @@ mod tests {
             tox.on_fill(&cfg, t(i * 100), QuoteSide::Bid, 0.50);
         }
         assert!(tox.take_alarm().is_none(), "间隔 100s，不算扫单");
-        tox.on_fair(&cfg, t(400), 0.45);
+        // 引擎每次评估都会调用 on_fair：各笔在到期后不久结算
+        for s in [130, 230, 330] {
+            tox.on_fair(&cfg, t(s), 0.45);
+        }
         assert_eq!(tox.samples, 3);
-        assert!(tox.markout(&cfg, t(400)) < -0.02);
-        assert!(tox.penalty(&cfg, t(400)) > 0.0);
+        assert!(tox.markout(&cfg, t(330)) < -0.02);
+        assert!(tox.penalty(&cfg, t(330)) > 0.0);
         assert!(tox.take_alarm().is_some());
         assert!(tox.take_alarm().is_none(), "告警只触发一次");
         // 时间衰减
-        let later = t(400) + Duration::hours(3);
-        assert!(tox.penalty(&cfg, later) < tox.penalty(&cfg, t(400)) / 10.0);
+        let later = t(330) + Duration::hours(3);
+        assert!(tox.penalty(&cfg, later) < tox.penalty(&cfg, t(330)) / 10.0);
     }
 
     #[test]
@@ -203,15 +220,19 @@ mod tests {
         for i in 0..3 {
             tox.on_fill(&cfg, t(i * 100), QuoteSide::Bid, 0.50);
         }
-        tox.on_fair(&cfg, t(400), 0.45);
+        for s in [130, 230, 330] {
+            tox.on_fair(&cfg, t(s), 0.45);
+        }
         assert!(tox.take_alarm().is_some());
         // 4 小时没有成交，EWMA 衰减回接近 0；随后再次被毒单打穿阈值，必须再告警一次
         let later = 400 + 4 * 3600;
         for i in 0..3 {
             tox.on_fill(&cfg, t(later + i * 100), QuoteSide::Bid, 0.50);
         }
-        tox.on_fair(&cfg, t(later + 400), 0.43);
-        assert!(tox.markout(&cfg, t(later + 400)) < cfg.alarm_threshold);
+        for s in [130, 230, 330] {
+            tox.on_fair(&cfg, t(later + s), 0.43);
+        }
+        assert!(tox.markout(&cfg, t(later + 330)) < cfg.alarm_threshold);
         assert!(tox.take_alarm().is_some(), "衰减后应重新武装告警");
     }
 
@@ -225,5 +246,28 @@ mod tests {
         assert!(tox.take_alarm().is_none());
         tox.on_fill(&cfg, t(30), QuoteSide::Ask, 0.5);
         assert!(tox.take_alarm().unwrap().contains("ask"));
+    }
+
+    #[test]
+    fn stale_and_out_of_order_fills() {
+        let cfg = ToxicityConfig::default();
+        let t0: DateTime<Utc> = "2030-01-01T00:00:00Z".parse().unwrap();
+        // 断源 2 小时后才有公允价：这笔成交不计入毒性
+        let mut t = Toxicity::default();
+        t.on_fill(&cfg, t0, QuoteSide::Bid, 0.50);
+        t.on_fair(&cfg, t0 + chrono::Duration::hours(2), 0.30);
+        assert_eq!(t.samples, 0);
+        assert_eq!(t.penalty(&cfg, t0 + chrono::Duration::hours(2)), 0.0);
+        // 乱序到达：先到的是晚的那笔，早的那笔不能被堵在后面
+        let mut t = Toxicity::default();
+        t.on_fill(
+            &cfg,
+            t0 + chrono::Duration::seconds(100),
+            QuoteSide::Bid,
+            0.50,
+        );
+        t.on_fill(&cfg, t0, QuoteSide::Bid, 0.50);
+        t.on_fair(&cfg, t0 + chrono::Duration::seconds(130), 0.48);
+        assert_eq!(t.samples, 1, "早的那笔已到期");
     }
 }

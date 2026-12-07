@@ -143,6 +143,12 @@ impl PaperVenue {
     /// 盘口更新（A 计价）：对手价穿过我们的挂单价时成交，每档流动性只算一次。
     pub fn on_book(&mut self, market: &str, top: &Top, now: DateTime<Utc>) -> Vec<ExecReport> {
         let mut out = self.expire(now);
+        // 倒挂 / 交叉的盘口是脏数据：拿它撮合会让买单卖单同时成交，凭空造出套利利润
+        if let (Some(b), Some(a)) = (top.bid, top.ask)
+            && b.price >= a.price
+        {
+            return out;
+        }
         // 对手档位变了（价格不同）→ 该档的已消耗量清零
         for (opp, level) in [(QuoteSide::Ask, top.ask), (QuoteSide::Bid, top.bid)] {
             let k = (market.to_string(), opp);
@@ -311,6 +317,17 @@ mod tests {
         // 卖一 0.47 < 0.48：成交 30（该档只有 30）
         let r = v.on_book("m", &top((0.45, 100.0), (0.47, 30.0)), now());
         assert_eq!(filled(&r), 30.0);
+        assert_eq!(v.open_orders(), 2);
+    }
+
+    #[test]
+    fn crossed_reference_book_never_fills() {
+        // 审计 P2-8：倒挂的脏盘口（买一 0.55 ≥ 卖一 0.45）不能同时成交两边
+        let mut v = PaperVenue::new(0.0);
+        place(&mut v, 1, QuoteSide::Bid, 0.48, 50.0, Duration::minutes(5));
+        place(&mut v, 2, QuoteSide::Ask, 0.53, 50.0, Duration::minutes(5));
+        let r = v.on_book("m", &top((0.55, 100.0), (0.45, 100.0)), now());
+        assert_eq!(filled(&r), 0.0);
         assert_eq!(v.open_orders(), 2);
     }
 

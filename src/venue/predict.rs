@@ -247,14 +247,28 @@ pub fn retain_significant_digits(num: u128, digits: u32) -> u128 {
     (num / divisor) * divisor
 }
 
-/// A 计价的报价（已在 tick 网格上）→ token 价格的 wei。按 tick 网格取整，避免浮点误差。
+/// tick 的精确 wei 值：找到 tick 的十进制位数，用整数算（`0.07 × 1e18` 的浮点结果会差几十 wei）。
+pub fn tick_wei(tick: f64) -> Result<u128> {
+    if !(tick > 0.0 && tick < 1.0) {
+        bail!("tick 越界: {tick}");
+    }
+    for d in 0..=12u32 {
+        let scaled = tick * 10f64.powi(d as i32);
+        let units = scaled.round();
+        if units >= 1.0 && (scaled - units).abs() < 1e-9 * scaled.max(1.0) {
+            return Ok(units as u128 * 10u128.pow(18 - d));
+        }
+    }
+    bail!("tick {tick} 的小数位太多（最多 12 位）")
+}
+
+/// A 计价的报价（已在 tick 网格上）→ token 价格的 wei。按 tick 网格取整，全程整数，没有浮点误差。
 pub fn price_to_wei(price: f64, tick: f64) -> Result<u128> {
     if !(price > 0.0 && price < 1.0) {
         bail!("价格越界: {price}");
     }
-    let tick_wei = (tick * 1e18).round() as u128;
     let ticks = (price / tick).round() as u128;
-    Ok(ticks * tick_wei)
+    Ok(ticks * tick_wei(tick)?)
 }
 
 /// 股数 → wei，向下取到 0.01 股。
@@ -435,15 +449,16 @@ pub fn redact_body(body: &Value) -> Value {
     b
 }
 
-/// salt：官方要求小于 2^63（SDK 用小于 2^31 的随机数）。用系统随机数。
+/// salt：官方要求小于 2^63（SDK 用小于 2^31 的随机数）。用系统随机数，取 53 位：
+/// 即使服务端把它当成 JavaScript 数字解析也不会丢精度（丢了签名就对不上）。
 pub fn new_salt() -> u64 {
     match getrandom::u64() {
-        Ok(v) => v >> 1,
+        Ok(v) => v >> 11,
         // 系统随机数不可用的极端情况：退回时间 + 计数器（同进程内仍唯一）
         Err(_) => {
             static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            ((Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64) ^ (n << 32)) >> 1
+            ((Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64) ^ (n << 32)) >> 11
         }
     }
 }
@@ -470,7 +485,8 @@ pub fn erc20_balance_calldata(owner: &Address) -> String {
 /// 严格解析 eth_call 返回的 uint256：必须是 32 字节的十六进制，缺失/空/null 一律报错
 /// （以前把缺失当成 0，一次异常响应就会“造”出一笔卖出成交）。
 pub fn parse_uint_result(v: &Value) -> Result<u128> {
-    if let Some(err) = v.get("error") {
+    // JSON-RPC 允许带 `"error": null`：只有非 null 才是错误
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         bail!("eth_call 出错: {err}");
     }
     let s = v
@@ -598,28 +614,39 @@ fn wei(v: Option<&Value>) -> Option<u128> {
 }
 
 /// 解析订单簿：`data.bids` / `data.asks` 为 `[[price, size], ...]`，`data.updateTimestampMs` 为服务端时间。
-pub fn parse_orderbook(v: &Value, now: DateTime<Utc>) -> L2Book {
+/// 缺 `bids` / `asks` 数组（网关异常的 200）是错误：绝不能当成“新鲜的空盘口”——那会让防吃单检查失效。
+/// 时间戳不晚于本地时间：一个未来时间戳会让之后所有正常盘口都被当成“旧数据”丢掉。
+pub fn parse_orderbook(v: &Value, now: DateTime<Utc>) -> Result<L2Book, RestError> {
     let root = v.get("data").unwrap_or(v);
-    let levels = |x: Option<&Value>| -> Vec<(f64, f64)> {
-        let Some(Value::Array(items)) = x else {
-            return vec![];
+    let levels = |name: &str| -> Result<Vec<(f64, f64)>, RestError> {
+        let Some(Value::Array(items)) = root.get(name) else {
+            return Err(RestError::Parse(format!("盘口响应里没有 {name} 数组")));
         };
-        items
+        Ok(items
             .iter()
             .filter_map(|it| match it {
                 Value::Array(pair) if pair.len() >= 2 => Some((num(&pair[0])?, num(&pair[1])?)),
                 _ => None,
             })
-            .collect()
+            .filter(|(p, s)| p.is_finite() && s.is_finite() && *s > 0.0)
+            .collect())
     };
-    let ts = root
+    let (bids, asks) = (levels("bids")?, levels("asks")?);
+    let ts = match root
         .get("updateTimestampMs")
         .and_then(Value::as_i64)
         .and_then(DateTime::from_timestamp_millis)
-        .unwrap_or(now);
+    {
+        Some(t) if t > now + Duration::seconds(60) => {
+            warn!(ts = %t, "Predict 盘口时间戳在未来，改用本地时间");
+            now
+        }
+        Some(t) => t.min(now),
+        None => now,
+    };
     let mut book = L2Book::new();
-    book.replace(levels(root.get("bids")), levels(root.get("asks")), ts);
-    book
+    book.replace(bids, asks, ts);
+    Ok(book)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -738,20 +765,32 @@ pub fn parse_venue_order(v: &Value) -> Option<VenueOrder> {
     })
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct RateState {
     remaining: Option<u32>,
     reset_at: Option<DateTime<Utc>>,
 }
 
+/// 限流按接口族分开记：交易所对下单、撤单 / 一般请求、读取用的是不同的桶，
+/// 混在一起时，读接口的余量会让下单“让路”判断失真。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RateFamily {
+    Create,
+    Cancel,
+    Read,
+    Other,
+}
+
 pub struct PredictRest {
     http: reqwest::Client,
     cfg: PredictConfig,
+    /// 实际使用的 RPC（配置为空时按 chain_id 选）
+    rpc_url: String,
     api_key: Option<String>,
     wallet: Option<Arc<Wallet>>,
     jwt: tokio::sync::RwLock<Option<(String, DateTime<Utc>)>>,
     auth_lock: tokio::sync::Mutex<()>,
-    rate: Mutex<RateState>,
+    rate: Mutex<HashMap<RateFamily, RateState>>,
 }
 
 impl PredictRest {
@@ -759,7 +798,9 @@ impl PredictRest {
         let api_key = std::env::var(&cfg.api_key_env)
             .ok()
             .filter(|s| !s.is_empty());
+        let rpc_url = cfg.effective_rpc_url()?;
         Ok(Self {
+            rpc_url,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()?,
@@ -768,7 +809,7 @@ impl PredictRest {
             wallet,
             jwt: tokio::sync::RwLock::new(None),
             auth_lock: tokio::sync::Mutex::new(()),
-            rate: Mutex::new(RateState::default()),
+            rate: Mutex::new(HashMap::new()),
         })
     }
 
@@ -776,14 +817,28 @@ impl PredictRest {
         format!("{}{}", self.cfg.base_url.trim_end_matches('/'), path)
     }
 
-    fn note_rate_limit(&self, headers: &reqwest::header::HeaderMap) {
+    fn family(&self, method: &reqwest::Method, path: &str) -> RateFamily {
+        let base = path.split('?').next().unwrap_or(path);
+        if *method == reqwest::Method::GET {
+            RateFamily::Read
+        } else if base == self.cfg.create_order_path {
+            RateFamily::Create
+        } else if base == self.cfg.cancel_orders_path || base == self.cfg.cancel_by_hash_path {
+            RateFamily::Cancel
+        } else {
+            RateFamily::Other
+        }
+    }
+
+    fn note_rate_limit(&self, family: RateFamily, headers: &reqwest::header::HeaderMap) {
         let get = |k: &str| {
             headers
                 .get(k)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.trim().parse::<u32>().ok())
         };
-        let mut r = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        let r = map.entry(family).or_default();
         if let Some(rem) = get("ratelimit-remaining") {
             r.remaining = Some(rem);
         }
@@ -792,17 +847,23 @@ impl PredictRest {
         }
     }
 
-    /// 限流额度快用完时，下单要让路给撤单。返回需要等待的时间。
+    fn rate_of(&self, family: RateFamily) -> RateState {
+        let map = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&family).copied().unwrap_or_default()
+    }
+
+    /// 下单的限流额度快用完时，下单要让路给撤单。返回需要等待的时间。
     pub fn place_wait(&self) -> Option<Duration> {
-        let r = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.rate_of(RateFamily::Create);
         match (r.remaining, r.reset_at) {
             (Some(rem), Some(reset)) if rem <= 5 && reset > Utc::now() => Some(reset - Utc::now()),
             _ => None,
         }
     }
 
+    /// 撤单被限流后要等多久（撤单这一族的窗口重置时间）。
     fn reset_wait(&self) -> std::time::Duration {
-        let r = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.rate_of(RateFamily::Cancel);
         r.reset_at
             .map(|t| (t - Utc::now()).to_std().unwrap_or_default())
             .unwrap_or(std::time::Duration::from_secs(1))
@@ -838,7 +899,7 @@ impl PredictRest {
             .send()
             .await
             .map_err(|e| RestError::Transport(e.without_url().to_string()))?;
-        self.note_rate_limit(resp.headers());
+        self.note_rate_limit(self.family(method, path), resp.headers());
         let status = resp.status().as_u16();
         let text = resp
             .text()
@@ -968,7 +1029,7 @@ impl PredictRest {
     ) -> Result<L2Book, RestError> {
         let path = self.cfg.orderbook_path.replace("{market_id}", market_id);
         let v = self.request(reqwest::Method::GET, &path, None).await?;
-        Ok(parse_orderbook(&v, now))
+        parse_orderbook(&v, now)
     }
 
     pub async fn create_order(&self, body: &Value) -> Result<CreateResult, RestError> {
@@ -1102,35 +1163,55 @@ impl PredictRest {
         }
     }
 
-    /// 某个市场的持仓：token id → (股数 wei, 平均买入价 USD)。
+    /// 某个市场的持仓：token id → (股数 wei, 平均买入价 USD)。按游标翻页；平均价不是正数当作拿不到。
     pub async fn positions(
         &self,
         market_id: &str,
     ) -> Result<HashMap<String, (u128, Option<f64>)>, RestError> {
-        let path = format!("{}?marketId={market_id}&first=150", self.cfg.positions_path);
-        let v = self.request(reqwest::Method::GET, &path, None).await?;
         let mut out = HashMap::new();
-        for row in v
-            .get("data")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(token) = row.pointer("/outcome/onChainId").and_then(as_string) else {
-                continue;
-            };
-            let amount = wei(row.get("amount")).unwrap_or(0);
-            let avg = row.get("averageBuyPriceUsd").and_then(num);
-            out.insert(token, (amount, avg));
+        let mut after: Option<String> = None;
+        for _ in 0..OPEN_ORDER_PAGES {
+            let mut path = format!(
+                "{}?marketId={}&first=150",
+                self.cfg.positions_path,
+                url_encode(market_id)
+            );
+            if let Some(c) = &after {
+                path.push_str(&format!("&after={}", url_encode(c)));
+            }
+            let v = self.request(reqwest::Method::GET, &path, None).await?;
+            let items = v.get("data").and_then(Value::as_array).ok_or_else(|| {
+                RestError::Parse("GET /v1/positions 的响应里没有 data 数组".into())
+            })?;
+            for row in items {
+                let Some(token) = row.pointer("/outcome/onChainId").and_then(as_string) else {
+                    continue;
+                };
+                let amount = wei(row.get("amount")).unwrap_or(0);
+                let avg = row
+                    .get("averageBuyPriceUsd")
+                    .and_then(num)
+                    .filter(|a| a.is_finite() && *a > 0.0 && *a <= 1.0);
+                out.insert(token, (amount, avg));
+            }
+            after = v
+                .get("cursor")
+                .and_then(as_string)
+                .filter(|c| !c.is_empty());
+            if after.is_none() || items.is_empty() {
+                return Ok(out);
+            }
         }
-        Ok(out)
+        Err(RestError::Parse(format!(
+            "持仓超过 {OPEN_ORDER_PAGES} 页仍没拉完"
+        )))
     }
 
     async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let resp = self
             .http
-            .post(&self.cfg.rpc_url)
+            .post(&self.rpc_url)
             .json(&body)
             .send()
             .await
@@ -1144,6 +1225,12 @@ impl PredictRest {
 
     pub async fn block_number(&self) -> Result<u64> {
         parse_block_number(&self.rpc("eth_blockNumber", json!([])).await?)
+    }
+
+    /// RPC 节点所在链的 id（`eth_chainId`）。
+    pub async fn chain_id(&self) -> Result<u64> {
+        parse_block_number(&self.rpc("eth_chainId", json!([])).await?)
+            .context("解析 eth_chainId 失败")
     }
 
     /// 在指定区块读余额（同一区块读 A、B 两个 token，避免两次读取跨区块）。
@@ -2375,7 +2462,9 @@ impl PredictExecutor {
     ) -> Result<(Value, String, OrderQty)> {
         let token_price = exec.token_price(quote_price);
         let price_wei = price_to_wei(token_price, m.tick)?;
-        let qty_wei = shares_to_wei(size);
+        // 数量最多 5 位有效数字（与 SDK 一致）：先自己向下取整，宁可少挂一点，
+        // 也不要每次都因为“会被截断”被拒、然后无限重试
+        let qty_wei = retain_significant_digits(shares_to_wei(size), 5);
         let amounts = limit_amounts(exec.is_buy(), price_wei, qty_wei)?;
         if amounts.price_per_share != price_wei {
             bail!("价格 {token_price} 超过 3 位有效数字，会被截断，拒绝下单");
@@ -2460,6 +2549,18 @@ impl PredictExecutor {
                 }
             }
             return Ok(());
+        }
+        // RPC 必须和签名用的链一致：测试网配置却读主网余额（或反过来），持仓核对全错
+        let rpc_chain = self
+            .rest
+            .chain_id()
+            .await
+            .context("读取 RPC 节点的 eth_chainId 失败")?;
+        if rpc_chain != self.chain_id {
+            bail!(
+                "RPC 节点在链 {rpc_chain} 上，但配置的 chain_id 是 {}：请检查 predict.rpc_url / chain_id",
+                self.chain_id
+            );
         }
         if self.cfg.use_jwt {
             self.rest.authenticate().await.context("Predict 登录失败")?;
@@ -2575,6 +2676,90 @@ impl PredictExecutor {
             usdt: usdt as f64 / WEI as f64,
         });
         Ok(())
+    }
+
+    /// 处理一条引擎命令。
+    fn on_command(
+        &mut self,
+        cmd: VenueCommand,
+        itx: &mpsc::UnboundedSender<Internal>,
+        place_permits: &Arc<Semaphore>,
+    ) -> (Vec<ExecReport>, Vec<IoAction>) {
+        let now = Utc::now();
+        match cmd {
+            VenueCommand::Place {
+                market,
+                client_id,
+                exec,
+                price,
+                size,
+                expires_at,
+                ..
+            } => {
+                let built = match self.markets.get(&market) {
+                    None => Err(anyhow!("该市场没有 predict 配置")),
+                    Some(m) => self.build_order(m, exec, price, size, expires_at),
+                };
+                match built {
+                    Err(e) => (
+                        vec![ExecReport::Rejected {
+                            market,
+                            client_id,
+                            reason: format!("build_order_failed: {e:#}"),
+                        }],
+                        vec![],
+                    ),
+                    Ok(_) if !self.dry_run && self.rest.place_wait().is_some() => {
+                        // 限流额度快用完：把剩下的额度留给撤单
+                        (
+                            vec![ExecReport::Rejected {
+                                market,
+                                client_id,
+                                reason: "rate_limit_low: 限流额度不足，暂缓下单".into(),
+                            }],
+                            vec![],
+                        )
+                    }
+                    Ok((body, hash, qty)) => {
+                        self.state.track(
+                            client_id,
+                            market.clone(),
+                            exec,
+                            price,
+                            hash.clone(),
+                            qty,
+                            now,
+                        );
+                        if self.dry_run {
+                            info!(market = %market, client_id, "[dry-run] 下单请求体（签名已打码）: {}", redact_body(&body));
+                            let _ = itx.send(Internal::Placed {
+                                client_id,
+                                result: Ok(CreateResult {
+                                    order_id: hash.clone(),
+                                    order_hash: hash,
+                                }),
+                            });
+                        } else {
+                            let rest = self.rest.clone();
+                            let itx = itx.clone();
+                            let permits = place_permits.clone();
+                            tokio::spawn(async move {
+                                let _p = permits.acquire_owned().await;
+                                let result = rest.create_order(&body).await;
+                                let _ = itx.send(Internal::Placed { client_id, result });
+                            });
+                        }
+                        (vec![], vec![])
+                    }
+                }
+            }
+            VenueCommand::Cancel { market, client_id } => {
+                self.state.on_cancel(client_id, &market, now)
+            }
+            VenueCommand::CancelAll { market } => {
+                (vec![], self.state.on_cancel_all(market.as_deref(), now))
+            }
+        }
     }
 
     fn spawn_io(
@@ -2882,8 +3067,15 @@ impl PredictExecutor {
             let _ = ev_tx.send(Event::Exec(r));
         };
         loop {
+            // 引擎的命令（尤其撤单）优先，其次定时器，最后才是 I/O 回执：
+            // 回执再多也不能把撤单和定时检查挤在后面
             let (reports, actions): (Vec<ExecReport>, Vec<IoAction>) = tokio::select! {
                 biased;
+                cmd = cmd_rx.recv() => match cmd {
+                    None => break,
+                    Some(cmd) => self.on_command(cmd, &itx, &place_permits),
+                },
+                _ = tick.tick() => (vec![], self.state.on_tick(Utc::now())),
                 Some(msg) = irx.recv() => {
                     let now = Utc::now();
                     match msg {
@@ -2905,48 +3097,6 @@ impl PredictExecutor {
                         }
                     }
                 }
-                cmd = cmd_rx.recv() => {
-                    let Some(cmd) = cmd else { break };
-                    let now = Utc::now();
-                    match cmd {
-                        VenueCommand::Place { market, client_id, exec, price, size, expires_at, .. } => {
-                            let built = match self.markets.get(&market) {
-                                None => Err(anyhow!("该市场没有 predict 配置")),
-                                Some(m) => self.build_order(m, exec, price, size, expires_at),
-                            };
-                            match built {
-                                Err(e) => (vec![ExecReport::Rejected { market, client_id, reason: format!("build_order_failed: {e:#}") }], vec![]),
-                                Ok(_) if !self.dry_run && self.rest.place_wait().is_some() => {
-                                    // 限流额度快用完：把剩下的额度留给撤单
-                                    (vec![ExecReport::Rejected { market, client_id, reason: "rate_limit_low: 限流额度不足，暂缓下单".into() }], vec![])
-                                }
-                                Ok((body, hash, qty)) => {
-                                    self.state.track(client_id, market.clone(), exec, price, hash.clone(), qty, now);
-                                    if self.dry_run {
-                                        info!(market = %market, client_id, "[dry-run] 下单请求体（签名已打码）: {}", redact_body(&body));
-                                        let _ = itx.send(Internal::Placed {
-                                            client_id,
-                                            result: Ok(CreateResult { order_id: hash.clone(), order_hash: hash }),
-                                        });
-                                    } else {
-                                        let rest = self.rest.clone();
-                                        let itx = itx.clone();
-                                        let permits = place_permits.clone();
-                                        tokio::spawn(async move {
-                                            let _p = permits.acquire_owned().await;
-                                            let result = rest.create_order(&body).await;
-                                            let _ = itx.send(Internal::Placed { client_id, result });
-                                        });
-                                    }
-                                    (vec![], vec![])
-                                }
-                            }
-                        }
-                        VenueCommand::Cancel { market, client_id } => self.state.on_cancel(client_id, &market, now),
-                        VenueCommand::CancelAll { market } => (vec![], self.state.on_cancel_all(market.as_deref(), now)),
-                    }
-                }
-                _ = tick.tick() => (vec![], self.state.on_tick(Utc::now())),
             };
             for r in reports {
                 send(r);
@@ -3222,10 +3372,39 @@ mod tests {
     fn response_parsing() {
         let now = Utc::now();
         let v: Value = serde_json::from_str(r#"{"success":true,"data":{"marketId":1,"updateTimestampMs":1700000000123,"bids":[[0.45,100],[0.44,20]],"asks":[[0.55,10]]}}"#).unwrap();
-        let b = parse_orderbook(&v, now);
+        let b = parse_orderbook(&v, now).unwrap();
         assert_eq!(b.best_bid().unwrap().price, 0.45);
         assert_eq!(b.best_ask().unwrap().size, 10.0);
         assert_eq!(b.updated_at.unwrap().timestamp_millis(), 1_700_000_000_123);
+        // 审计 P2-1：缺 bids/asks 的 200 不能当成新鲜的空盘口
+        let broken: Value =
+            serde_json::from_str(r#"{"success":true,"data":{"marketId":1}}"#).unwrap();
+        assert!(parse_orderbook(&broken, now).is_err());
+        let empty: Value =
+            serde_json::from_str(r#"{"success":true,"data":{"bids":[],"asks":[]}}"#).unwrap();
+        assert!(parse_orderbook(&empty, now).unwrap().best_bid().is_none());
+        // 审计 P2-7：未来时间戳截到现在
+        let future = (now + Duration::hours(3)).timestamp_millis();
+        let f: Value = serde_json::from_str(&format!(
+            r#"{{"data":{{"updateTimestampMs":{future},"bids":[[0.45,1]],"asks":[]}}}}"#
+        ))
+        .unwrap();
+        assert_eq!(parse_orderbook(&f, now).unwrap().updated_at, Some(now));
+        // RPC 带 "error": null 是正常响应
+        let ok: Value = serde_json::from_str(
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"result":"0x0000000000000000000000000000000000000000000000000de0b6b3a7640000"}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_uint_result(&ok).unwrap(), WEI);
+        // 非标准 tick 的 wei 精确（浮点算会差几十 wei）
+        assert_eq!(tick_wei(0.07).unwrap(), 70_000_000_000_000_000);
+        assert_eq!(price_to_wei(0.63, 0.07).unwrap(), 630_000_000_000_000_000);
+        assert_eq!(price_to_wei(0.477, 0.001).unwrap(), 477_000_000_000_000_000);
+        assert_eq!(
+            price_to_wei(0.009 * 37.0, 0.009).unwrap(),
+            333_000_000_000_000_000
+        );
+        assert!(new_salt() < (1u64 << 53));
         let c: Value = serde_json::from_str(r#"{"success":true,"data":{"code":"OK","orderId":"123","orderHash":"0xAB","removalLockedUntil":null}}"#).unwrap();
         assert_eq!(
             parse_create_result(&c),

@@ -125,6 +125,11 @@ pub fn quotes_for(event: &OddsEvent, names: &[String], now: DateTime<Utc>) -> Ve
         if now - updated > Duration::hours(6) {
             continue;
         }
+        // 明显在未来的 last_update（数据源时钟或数据异常）：不可信。以前截成“现在”，
+        // 会让卡住的报价每一轮都显得刚刚更新、永远不过期
+        if updated > now + Duration::seconds(60) {
+            continue;
+        }
         if mkt.outcomes.len() != want.len() {
             continue;
         }
@@ -148,6 +153,9 @@ pub fn quotes_for(event: &OddsEvent, names: &[String], now: DateTime<Utc>) -> Ve
     }
     out
 }
+
+/// 提前刷新的请求多久没被执行就作废（分钟）。
+const FORCED_TTL_MINS: i64 = 10;
 
 /// 额度预算。
 #[derive(Debug, Clone, Default)]
@@ -189,9 +197,11 @@ impl Budget {
         }
     }
 
+    /// 再拉一次就会动用保留额度（按上一次请求的实际消耗算：多区域、多盘口一次要扣好几点）。
     pub fn exhausted(&self, cfg: &OddsApiConfig) -> bool {
+        let cost = self.last_cost.unwrap_or(1.0);
         self.remaining
-            .is_some_and(|r| r <= cfg.reserve_credits as f64)
+            .is_some_and(|r| r - cost < cfg.reserve_credits as f64)
     }
 
     /// 余量是上个月（或更早）读到的：额度已经重置，要先用免费接口刷新。
@@ -214,10 +224,10 @@ impl Budget {
             return Some(cfg.min_interval);
         }
         let usable = remaining - cfg.reserve_credits as f64;
-        if usable <= 0.0 {
+        let cost = self.last_cost.unwrap_or(1.0);
+        if usable < cost {
             return None;
         }
-        let cost = self.last_cost.unwrap_or(1.0);
         let calls = (usable / cost / streams.max(1) as f64).max(1.0);
         let secs_left = (month_end(now) - now).num_seconds().max(60) as f64;
         let by_budget = Duration::seconds((secs_left / calls).ceil() as i64);
@@ -313,9 +323,13 @@ async fn get(
     key: &str,
     budget: &mut Budget,
 ) -> Result<String, ApiError> {
+    let mut key_header = reqwest::header::HeaderValue::from_str(key)
+        .map_err(|_| ApiError::Other("API key 含有非法字符".into()))?;
+    // 标记为敏感：调试输出（Debug）里不会打印出来
+    key_header.set_sensitive(true);
     let resp = http
         .get(url)
-        .header("x-api-key", key)
+        .header("x-api-key", key_header)
         .send()
         .await
         // without_url：错误信息里不带 URL
@@ -383,7 +397,11 @@ pub async fn run(
         .flat_map(|(s, ms)| ms.iter().map(move |m| (m.id.clone(), s.clone())))
         .collect();
     let mut last_fetch: HashMap<String, DateTime<Utc>> = HashMap::new();
-    let mut forced: HashSet<String> = HashSet::new();
+    // 提前刷新的请求（sport → 请求时间）：过期作废，免得永远挂着
+    let mut forced: HashMap<String, DateTime<Utc>> = HashMap::new();
+    // 被限流后暂停到这个时间（指数退避）
+    let mut paused_until: Option<DateTime<Utc>> = None;
+    let mut rate_backoff = Duration::seconds(30);
     let mut misses: HashMap<MarketId, u32> = HashMap::new();
     let mut lost: HashSet<MarketId> = HashSet::new();
     let mut budget = Budget::default();
@@ -393,8 +411,16 @@ pub async fn run(
         let now = Utc::now();
         for id in refresh.take() {
             if let Some(s) = sport_of.get(&id) {
-                forced.insert(s.clone());
+                forced.entry(s.clone()).or_insert(now);
             }
+        }
+        forced.retain(|_, t| now - *t < Duration::minutes(FORCED_TTL_MINS));
+        if let Some(until) = paused_until {
+            if now < until {
+                tokio::time::sleep((until - now).to_std().unwrap_or_default()).await;
+                continue;
+            }
+            paused_until = None;
         }
         if budget.from_previous_month(now) {
             // 新的一个月：额度已重置，先用免费接口刷新余量，否则旧的低余量会让轮询停半个月
@@ -413,7 +439,15 @@ pub async fn run(
                 }
             }
         }
-        let streams = by_sport.len();
+        // 只算现在真的需要轮询的 sport：已开赛 / 离开赛还早的不占预算
+        let streams = by_sport
+            .values()
+            .filter(|ms| {
+                ms.iter()
+                    .any(|m| tier_interval(&cfg, m.start, now).is_some())
+            })
+            .count()
+            .max(1);
         let Some(budget_min) = budget.min_interval(&cfg, now, streams) else {
             // 额度用完：低频用免费接口探测是否恢复（每月 1 日重置），期间引擎会因锚过期自动撤单
             if last_probe.is_none_or(|t| now - t >= cfg.probe_every) {
@@ -432,10 +466,8 @@ pub async fn run(
                     Err(e) => warn!("探测 The Odds API 额度失败：{e:?}"),
                 }
             }
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
-                _ = refresh.notified() => {}
-            }
+            // 额度用完时不理会提前刷新的请求（反正拉不了），只按时探测
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             continue;
         };
         let mut next_wake = now + Duration::seconds(60);
@@ -445,7 +477,7 @@ pub async fn run(
                 .filter_map(|m| tier_interval(&cfg, m.start, now))
                 .min();
             let Some(desired) = desired else { continue };
-            let force = forced.contains(sport);
+            let force = forced.contains_key(sport);
             let interval = if force {
                 budget_min
             } else {
@@ -457,6 +489,8 @@ pub async fn run(
                 continue;
             }
             forced.remove(sport);
+            // 这次拉完之后的下一次时间（不更新的话，再短的间隔也要等满 60 秒）
+            next_wake = next_wake.min(now + desired.max(budget_min));
             let ids: Vec<String> = ms.iter().filter_map(|m| m.cfg.event_id.clone()).collect();
             let ids = if ids.len() == ms.len() { ids } else { vec![] };
             let url = build_url(&cfg, sport, &ids);
@@ -517,19 +551,24 @@ pub async fn run(
                             });
                         }
                     }
+                    rate_backoff = Duration::seconds(30);
                     info!(sport = %sport, remaining = ?budget.remaining, cost = ?budget.last_cost,
                         "The Odds API 已刷新，下次间隔约 {} 秒", desired.max(budget_min).num_seconds());
                 }
                 Err(ApiError::OutOfCredits) => {
                     error!("The Odds API 本月额度已用完，暂停轮询并定期探测恢复");
                     budget.remaining = Some(0.0);
+                    break;
                 }
                 Err(ApiError::BadKey(code)) => {
                     error!("The Odds API key 无效（{code}），停止轮询");
                     return;
                 }
                 Err(ApiError::RateLimited) => {
-                    warn!(sport = %sport, "The Odds API 限流（429），稍后重试")
+                    warn!(sport = %sport, "The Odds API 限流（429），{} 秒后再试", rate_backoff.num_seconds());
+                    paused_until = Some(Utc::now() + rate_backoff);
+                    rate_backoff = (rate_backoff * 2).min(Duration::minutes(10));
+                    break;
                 }
                 Err(ApiError::Other(e)) => warn!(sport = %sport, "The Odds API 请求失败：{e}"),
             }
@@ -538,9 +577,12 @@ pub async fn run(
             .to_std()
             .unwrap_or_default()
             .max(std::time::Duration::from_millis(200));
+        // 已经有待处理的提前刷新时不再被通知唤醒：它的时间已经算进 next_wake 了，
+        // 每来一条 Poly 行情就醒一次只是空转
+        let listen = forced.is_empty();
         tokio::select! {
             _ = tokio::time::sleep(sleep) => {}
-            _ = refresh.notified() => {}
+            _ = refresh.notified(), if listen => {}
         }
     }
 }
@@ -604,6 +646,9 @@ mod tests {
             "2026-12-05T20:00:00Z".parse::<DateTime<Utc>>().unwrap()
         );
         assert_eq!(q[0].source, SOURCE);
+        // 审计 P2-6：last_update 在未来 10 分钟（数据异常）→ 不可信，丢弃，而不是截成“现在”
+        let early: DateTime<Utc> = "2026-12-05T19:50:00Z".parse().unwrap();
+        assert!(quotes_for(ev, &mcfg(None).names, early).is_empty());
     }
 
     #[test]
@@ -670,6 +715,12 @@ mod tests {
         b.remaining = Some(15.0);
         assert_eq!(b.min_interval(&cfg, now, 1), None);
         assert!(b.exhausted(&cfg));
+        // 一次要扣 3 点（多区域）：剩 22、保留 20 时再拉一次就动用保留额度了
+        b.remaining = Some(22.0);
+        b.last_cost = Some(3.0);
+        assert!(b.exhausted(&cfg));
+        assert_eq!(b.min_interval(&cfg, now, 1), None);
+        b.last_cost = Some(1.0);
         // 跨月后探测拿到新额度 → 恢复
         b.remaining = Some(500.0);
         assert!(!b.exhausted(&cfg));

@@ -45,9 +45,11 @@ pub enum DrawRule {
 }
 
 /// 去水后的多路概率 → A token 的公允概率。三路盘没有平局规则时返回 None。
+/// 有平局的市场（`not_a` / `split`）只认三路赔率：两路赔率（平局退款 DNB）里没有平局的概率，
+/// 直接拿来定价会差 7–20¢。`void`（平局作废退款）正好就是两路的含义，两路三路都可以。
 pub fn binary_prob(probs: &[f64], rule: Option<DrawRule>) -> Option<f64> {
     match (probs.len(), rule) {
-        (2, _) => Some(probs[0]),
+        (2, None | Some(DrawRule::Void)) => Some(probs[0]),
         (3, Some(DrawRule::NotA)) => Some(probs[0]),
         (3, Some(DrawRule::Split)) => Some(probs[0] + probs[2] / 2.0),
         (3, Some(DrawRule::Void)) => {
@@ -231,7 +233,12 @@ pub fn consensus(
                     }
                     Some(p) => {
                         bf.p = p;
-                        let w_book = cfg.weights.get(&key).copied().unwrap_or(cfg.default_weight);
+                        let w_book = cfg
+                            .weights
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                            .map(|(_, w)| *w)
+                            .unwrap_or(cfg.default_weight);
                         let freshness = 0.5_f64.powf(age_secs / cfg.half_life_secs.max(1.0));
                         let margin_factor = 1.0 / (d.margin.max(0.02) + 0.04);
                         bf.weight = w_book * freshness * margin_factor;
@@ -269,6 +276,7 @@ pub fn consensus(
         .filter(|b| has_anchor && in_group(b))
         .map(|b| (b.p, b.weight))
         .collect();
+    let candidates_before = books.iter().filter(|b| in_group(b)).count();
 
     // 第二步：剔除偏离过大的公司
     for b in books.iter_mut().filter(|b| b.used) {
@@ -285,8 +293,9 @@ pub fn consensus(
     }
     let pricing: Vec<&BookFair> = books.iter().filter(|b| b.priced).collect();
     let n_used = pricing.len();
-    // 锚之间严重分歧、剔除后只剩一个锚：没有多数，判断不了谁对，不报价
-    if has_anchor && anchors_before.len() >= 2 && n_used < 2 {
+    // 参与定价的来源严重分歧、剔除后只剩一个：没有多数，判断不了谁对，不报价
+    // （有锚时看锚，无锚时看全部；例如两家软庄一个说 20% 一个说 80%）
+    if candidates_before >= 2 && n_used < 2 {
         return None;
     }
     let p = if has_anchor {
@@ -713,5 +722,39 @@ mod tests {
             fv.books.iter().any(|b| b.bookmaker == "betfair_ex_uk"),
             "保留最新的一条"
         );
+    }
+
+    #[test]
+    fn two_soft_books_disagreeing_means_no_price() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        assert!(
+            consensus(
+                &[
+                    qp("book1", 0.20, 0.05, 0, now),
+                    qp("book2", 0.80, 0.05, 0, now)
+                ],
+                &cfg,
+                now,
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn draw_markets_need_three_way_odds_and_weights_ignore_case() {
+        // 平局规则 not_a / split 下，两路赔率没有平局概率：不能定价
+        assert_eq!(binary_prob(&[0.6, 0.4], Some(DrawRule::NotA)), None);
+        assert_eq!(binary_prob(&[0.6, 0.4], Some(DrawRule::Split)), None);
+        assert_eq!(binary_prob(&[0.6, 0.4], Some(DrawRule::Void)), Some(0.6));
+        assert_eq!(binary_prob(&[0.6, 0.4], None), Some(0.6));
+        let now = Utc::now();
+        let mut cfg = ConsensusConfig::default();
+        cfg.weights.insert("Pinnacle".into(), 50.0);
+        cfg.weights.remove("pinnacle");
+        let fv = consensus(&[qp("pinnacle", 0.5, 0.03, 0, now)], &cfg, now, None).unwrap();
+        let w = fv.books[0].weight;
+        assert!(w > 40.0 * 10.0, "配置写 Pinnacle 也要生效：{w}");
     }
 }

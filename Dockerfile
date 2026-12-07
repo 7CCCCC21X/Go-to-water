@@ -32,6 +32,6 @@ COPY config/example.toml config/odds.example.toml ./config/
 ENV LOG_FORMAT=json \
     RUST_LOG=info
 
-# 以 root 运行：Railway 的卷以 root 挂载，非 root 用户写不进 /data。
+# 以 root 运行：Railway 的卷以 root 挂载，非 root 用户写不进 /data（状态文件 state.json、解除熔断请求都写在那里）。
 # exec 形式启动：程序就是 PID 1，能直接收到平台停机时发的 SIGTERM，全撤后退出。
 CMD ["prematch-mm", "run"]

@@ -198,6 +198,8 @@ const RECENTLY_CLOSED_MAX: usize = 20_000;
 const PERSIST_EVERY_SECS: i64 = 5;
 /// 解除熔断请求文件的检查间隔。
 const UNHALT_CHECK_SECS: i64 = 2;
+/// 没有新赔率时，每隔这么久重算一次公允价（让过期报价按时退出、新鲜度权重衰减）。
+const FAIR_REFRESH_SECS: i64 = 10;
 /// 链上持仓与重启前记录的容差（股）。
 const POSITION_MATCH_TOL: f64 = 1e-3;
 
@@ -328,13 +330,12 @@ impl MarketState {
         {
             self.recently_closed.pop_front();
         }
-        if matches!(o.status, OrderStatus::Live | OrderStatus::PendingCancel) {
-            let shown = if o.remaining() <= 1e-9 {
-                o.size
-            } else {
-                o.remaining()
-            };
-            self.ghosts.push_back((o.side, o.price, shown, now));
+        // 影子单只记还没成交的部分：已经成交的量不会再出现在盘口上，按原始数量扣会把
+        // 同价位别人真实的挂单也扣掉
+        if matches!(o.status, OrderStatus::Live | OrderStatus::PendingCancel)
+            && o.remaining() > 1e-9
+        {
+            self.ghosts.push_back((o.side, o.price, o.remaining(), now));
         }
         let ttl = Duration::seconds(GHOST_TTL_SECS);
         while self
@@ -387,6 +388,7 @@ pub struct Engine {
     saved: SavedState,
     last_persist: Option<DateTime<Utc>>,
     last_unhalt_check: Option<DateTime<Utc>>,
+    last_fair_refresh: Option<DateTime<Utc>>,
 }
 
 /// 看板保留的最近成交条数。
@@ -435,7 +437,14 @@ pub fn classify_reject(reason: &str) -> RejectClass {
         "create_order_insufficient_shares_balance",
         "create_order_max_orders_per_market_exceeded",
     ];
-    if FATAL.iter().any(|c| reason.contains(c)) {
+    let reason = reason.to_ascii_lowercase();
+    // 本地组单 / 签名失败（配置或程序问题，重试没用）、HTTP 403（IP 被封、没有权限）也是致命的
+    let fatal_extra = ["build_order_failed", "http_403", "403 forbidden"];
+    if FATAL
+        .iter()
+        .chain(fatal_extra.iter())
+        .any(|c| reason.contains(c))
+    {
         RejectClass::Fatal
     } else if PAUSE.iter().any(|c| reason.contains(c)) {
         RejectClass::Pause
@@ -451,10 +460,42 @@ pub struct OpenOrderInfo {
     pub client_id: u64,
     pub venue_id: Option<String>,
     pub side: QuoteSide,
+    /// 实际在交易所的操作（买 A / 卖 A / 买 B / 卖 B）
+    pub exec: Execution,
     pub price: f64,
     pub remaining: f64,
     pub status: OrderStatus,
     pub expires_at: DateTime<Utc>,
+}
+
+/// 全局占用汇总（各市场的最坏亏损、买单占用的 USDT 及其合计）。
+struct Totals {
+    committed: HashMap<MarketId, f64>,
+    buy: HashMap<MarketId, f64>,
+    total_committed: f64,
+    total_buy: f64,
+}
+
+impl Totals {
+    fn of(markets: &BTreeMap<MarketId, MarketState>) -> Self {
+        let mut t = Totals {
+            committed: HashMap::with_capacity(markets.len()),
+            buy: HashMap::with_capacity(markets.len()),
+            total_committed: 0.0,
+            total_buy: 0.0,
+        };
+        for m in markets.values() {
+            t.update(m);
+        }
+        t
+    }
+
+    fn update(&mut self, m: &MarketState) {
+        let c = m.committed();
+        let b = m.buy_collateral();
+        self.total_committed += c - self.committed.insert(m.id.clone(), c).unwrap_or(0.0);
+        self.total_buy += b - self.buy.insert(m.id.clone(), b).unwrap_or(0.0);
+    }
 }
 
 /// 重启后的持仓对账：链上持仓（`a`、`b`）与重启前的记录一致 → 沿用记录（现金流里含
@@ -600,6 +641,7 @@ impl Engine {
             saved: SavedState::default(),
             last_persist: None,
             last_unhalt_check: None,
+            last_fair_refresh: None,
         })
     }
 
@@ -732,9 +774,11 @@ impl Engine {
     }
 
     fn evaluate_all(&mut self, now: DateTime<Utc>) {
+        // 全局占用只算一次，每评估完一个市场只更新它那一项（以前每个市场都全量重算，O(M²)）
+        let mut totals = Totals::of(&self.markets);
         let ids: Vec<MarketId> = self.markets.keys().cloned().collect();
         for id in ids {
-            self.evaluate(&id, now);
+            self.evaluate_with(&id, now, &mut totals);
         }
     }
 
@@ -933,6 +977,13 @@ impl Engine {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
+                if book
+                    .updated_at
+                    .is_some_and(|t| t > now + Duration::seconds(FUTURE_QUOTE_TOLERANCE_SECS))
+                {
+                    warn!(market = %market, ts = ?book.updated_at, "自家盘口时间在未来，丢弃");
+                    return;
+                }
                 if let (Some(new_t), Some(old_t)) = (
                     book.updated_at,
                     m.venue_book.as_ref().and_then(|b| b.updated_at),
@@ -1016,6 +1067,20 @@ impl Engine {
             }
             Event::Tick => {
                 self.housekeeping(now);
+                // 定期重算公允价：没有新赔率时，过期的报价（超过 max_age）也要按时退出共识，
+                // 新鲜度权重也要随时间衰减，不能冻结在最后一次收到赔率时的结果
+                if self
+                    .last_fair_refresh
+                    .is_none_or(|t| now - t >= Duration::seconds(FAIR_REFRESH_SECS))
+                {
+                    self.last_fair_refresh = Some(now);
+                    let ids: Vec<MarketId> = self.markets.keys().cloned().collect();
+                    for id in ids {
+                        if !self.markets[&id].quotes.is_empty() {
+                            self.recompute_fair(&id, now);
+                        }
+                    }
+                }
                 self.evaluate_all(now);
                 if self.store.is_some() {
                     if self
@@ -1316,14 +1381,15 @@ impl Engine {
     }
 
     pub fn evaluate(&mut self, id: &str, now: DateTime<Utc>) {
-        let committed: HashMap<MarketId, f64> = self
-            .markets
-            .iter()
-            .map(|(k, m)| (k.clone(), m.committed()))
-            .collect();
-        let total_committed: f64 = committed.values().sum();
-        let total_buy_collateral: f64 = self.markets.values().map(|m| m.buy_collateral()).sum();
-        let own_buy_collateral = self.markets.get(id).map_or(0.0, |m| m.buy_collateral());
+        let mut totals = Totals::of(&self.markets);
+        self.evaluate_with(id, now, &mut totals);
+    }
+
+    fn evaluate_with(&mut self, id: &str, now: DateTime<Utc>, totals: &mut Totals) {
+        let total_committed = totals.total_committed;
+        let own_committed = totals.committed.get(id).copied().unwrap_or(0.0);
+        let total_buy_collateral = totals.total_buy;
+        let own_buy_collateral = totals.buy.get(id).copied().unwrap_or(0.0);
         // 本市场能用的 USDT = 可用余额 − 其他市场买单占用。不扣本市场自己的挂单（和风控
         // `others` 的口径一致），否则刚挂上的单会因为“占了自己的额度”被撤掉，撤完又挂，循环不停
         let collateral_room = match self.usdt_balance {
@@ -1387,11 +1453,11 @@ impl Engine {
         } else {
             let venue_raw = fresh_book.map(L2Book::top).unwrap_or_default();
             let venue_top = match fresh_book {
-                Some(b) if own_on_book => b.without(&m.own_book_levels(now)).top(),
+                Some(b) if own_on_book => b.top_without(&m.own_book_levels(now)),
                 Some(b) => b.top(),
                 None => Top::default(),
             };
-            let others = total_committed - committed.get(id).copied().unwrap_or(0.0);
+            let others = total_committed - own_committed;
             let (sell_a, sell_b) = if allow_sell { m.sellable() } else { (0.0, 0.0) };
             let risk = RiskView::new(
                 &m.position,
@@ -1518,6 +1584,8 @@ impl Engine {
             debug!(market = %m.id, "{}", decision.summary());
         }
         m.last_decision = Some(decision);
+        // 这个市场的挂单可能变了：更新汇总，后面评估的市场看到的是最新的全局占用
+        totals.update(m);
     }
 
     /// 全撤（退出前调用）。
@@ -1545,6 +1613,7 @@ impl Engine {
                     client_id: o.client_id,
                     venue_id: o.venue_id.clone(),
                     side: o.side,
+                    exec: o.exec,
                     price: o.price,
                     remaining: o.remaining(),
                     status: o.status,
@@ -1697,6 +1766,46 @@ impl Engine {
     }
 
     /// 状态摘要（定期打印）。
+    /// 打印状态（每场一条、再加一条全局），带结构化字段：JSON 日志里可以按
+    /// `@market:<id>`、`@phase:…` 过滤，看板之外也能直接查。
+    pub fn log_status(&self, now: DateTime<Utc>) {
+        for (m, line) in self.markets.values().zip(self.status_lines(now)) {
+            let count = |s: OrderStatus| m.orders.iter().filter(|o| o.status == s).count();
+            info!(
+                market = %m.id,
+                phase = m.phase(now).label(),
+                halted = m.quoter.halted().is_some(),
+                net = m.position.net(),
+                worst = m.position.worst_case_loss(),
+                committed = m.committed(),
+                realized = m.position.realized(),
+                live = count(OrderStatus::Live),
+                pending = count(OrderStatus::PendingNew),
+                cancelling = count(OrderStatus::PendingCancel),
+                settling = count(OrderStatus::Settling),
+                unknown = count(OrderStatus::Unknown),
+                "{line}"
+            );
+        }
+        let locked: f64 = self.markets.values().map(|m| m.buy_collateral()).sum();
+        let global = self.status_lines(now).pop().unwrap_or_default();
+        match self.usdt_balance {
+            Some(u) => info!(
+                total_committed = self.total_committed(),
+                max_total_loss = self.risk_cfg.max_total_loss,
+                usdt = u,
+                usdt_locked = locked,
+                usdt_free = (u - locked).max(0.0),
+                "{global}"
+            ),
+            None => info!(
+                total_committed = self.total_committed(),
+                max_total_loss = self.risk_cfg.max_total_loss,
+                "{global}"
+            ),
+        }
+    }
+
     pub fn status_lines(&self, now: DateTime<Utc>) -> Vec<String> {
         let mut out: Vec<String> = self
             .markets
@@ -1708,7 +1817,7 @@ impl Engine {
                     .map(|p| m.position.mark(p));
                 let count = |s: OrderStatus| m.orders.iter().filter(|o| o.status == s).count();
                 format!(
-                    "{} | {} | 距开赛 {} | {} | 净仓 {:+.0} | 最坏亏损 {:.2}（含挂单 {:.2}）| 估值盈亏 {} | 挂单 在簿{} 待确认{} 撤单中{} 未知{}",
+                    "{} | {} | 距开赛 {} | {} | 净仓 {:+.0} | 最坏亏损 {:.2}（含挂单 {:.2}）| 估值盈亏 {} | 挂单 在簿{} 待确认{} 撤单中{} 待结算{} 未知{}",
                     m.id,
                     m.phase(now).label(),
                     crate::strategy::schedule::format_duration(m.effective_start() - now),
@@ -1720,16 +1829,20 @@ impl Engine {
                     count(OrderStatus::Live),
                     count(OrderStatus::PendingNew),
                     count(OrderStatus::PendingCancel),
+                    count(OrderStatus::Settling),
                     count(OrderStatus::Unknown),
                 )
             })
             .collect();
+        let locked: f64 = self.markets.values().map(|m| m.buy_collateral()).sum();
         out.push(format!(
             "全局：已承诺最坏亏损 {:.2} / 上限 {:.2}{}",
             self.total_committed(),
             self.risk_cfg.max_total_loss,
-            self.usdt_balance
-                .map_or(String::new(), |u| format!("，USDT 余额 {u:.2}"))
+            self.usdt_balance.map_or(String::new(), |u| format!(
+                "，USDT 余额 {u:.2}（挂单占用 {locked:.2}，可用 {:.2}）",
+                (u - locked).max(0.0)
+            ))
         ));
         out
     }
@@ -3358,5 +3471,45 @@ token_b = "222"
         );
         assert!(h.market().fair.is_none());
         assert_eq!(h.quotes(), (None, None));
+    }
+
+    #[test]
+    fn expired_quotes_leave_the_consensus_without_new_odds() {
+        // 审计 P2-3：没有新赔率时，超过 max_age 的报价也要按时退出共识
+        let t0 = start() - Duration::hours(8);
+        let mut h = Harness::new(CFG, t0);
+        h.send(
+            Event::Odds {
+                market: "m".into(),
+                source: "odds_api".into(),
+                quotes: vec![
+                    quote("pinnacle", 1.95, 1.95, t0 - Duration::minutes(359)),
+                    quote("betfair_ex_eu", 1.96, 1.97, t0 - Duration::minutes(357)),
+                ],
+            },
+            t0,
+        );
+        assert_eq!(h.market().fair.as_ref().unwrap().n_used, 2);
+        h.send(Event::Tick, t0 + Duration::minutes(2));
+        assert_eq!(
+            h.market().fair.as_ref().unwrap().n_used,
+            1,
+            "6 小时前的 Pinnacle 已经过期"
+        );
+    }
+
+    #[test]
+    fn reject_classification_is_case_insensitive() {
+        assert_eq!(classify_reject("Forbidden"), RejectClass::Fatal);
+        assert_eq!(classify_reject("http_403: blocked"), RejectClass::Fatal);
+        assert_eq!(
+            classify_reject("build_order_failed: 价格超过 3 位有效数字"),
+            RejectClass::Fatal
+        );
+        assert_eq!(
+            classify_reject("CREATE_ORDER_INSUFFICIENT_COLLATERAL_BALANCE"),
+            RejectClass::Pause
+        );
+        assert_eq!(classify_reject("http_500: oops"), RejectClass::Transient);
     }
 }

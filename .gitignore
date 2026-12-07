@@ -1,6 +1,13 @@
 /target
-# 你自己的配置和赔率文件（可能含市场映射、仓位信息）
+# 你自己的配置、赔率文件、状态文件（可能含市场映射、仓位、密钥）。仓库是公开的，绝不能提交
 /config.toml
 /odds.toml
+/data/
+/config/*.toml
+!/config/example.toml
+!/config/odds.example.toml
+state*.json
+*.unhalt
 .env
+.env.*
 *.log

@@ -183,6 +183,13 @@ fn json_line(event: &Event<'_>) -> String {
     fields.retain(|k, _| !k.starts_with("log."));
 
     let mut obj = Map::new();
+    // 自带时间戳：日志被导出到别处（不经 Railway）时也知道是什么时候发生的
+    obj.insert(
+        "ts".into(),
+        Utc::now()
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            .into(),
+    );
     obj.insert("level".into(), level_name(*meta.level()).into());
     obj.insert(
         "message".into(),

@@ -276,12 +276,21 @@ pub async fn run(
         if stamp(&path) != Some(st) {
             continue; // 还在写，下个周期再看
         }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                // 暂时读不了（权限、正在替换）：不记下这个版本，下个周期重试
+                warn!(path = %path.display(), "读取手动赔率文件失败，稍后重试：{e}");
+                continue;
+            }
+        };
+        // 读的过程中文件又被改了：这次读到的可能是混合的内容，下个周期再读
+        if stamp(&path) != Some(st) {
+            continue;
+        }
         last = Some(st);
         let saved_at: DateTime<Utc> = st.0.into();
-        match std::fs::read_to_string(&path)
-            .context("读取文件")
-            .and_then(|t| parse(&t, saved_at, Utc::now(), &names))
-        {
+        match parse(&text, saved_at, Utc::now(), &names) {
             Ok((map, notes)) => {
                 for n in notes {
                     warn!(path = %path.display(), "{n}");

@@ -4,7 +4,14 @@ target
 .github
 *.log
 .env
+.env.*
 
-# 本地的真实配置 / 赔率文件不能打进镜像
+# 本地的真实配置 / 赔率 / 状态文件不能打进镜像
 config.toml
 odds.toml
+data
+config/*.toml
+!config/example.toml
+!config/odds.example.toml
+state*.json
+*.unhalt

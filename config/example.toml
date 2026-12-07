@@ -180,7 +180,7 @@ market_poll_every = "30s"      # 市场状态（tradingStatus / status）
 balance_poll_every = "10s"     # 链上持仓核对 + USDT 余额
 jwt_refresh_every = "20h"      # JWT 有效期 24 小时
 settle_watch = "60s"           # 订单终结后继续跟踪多久（撤单前已撮合部分的链上结算）
-rpc_url = "https://bsc-dataseed.bnbchain.org/"
+rpc_url = ""                   # 为空：chain_id 56 用 https://bsc-dataseed.bnbchain.org/，97 用测试网公共节点；启动时用 eth_chainId 核对
 
 # ───────────────────────── 比赛 ─────────────────────────
 

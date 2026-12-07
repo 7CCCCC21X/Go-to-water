@@ -23,7 +23,7 @@ use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
@@ -145,6 +145,10 @@ pub fn apply_message(
                     let Some(book) = books.get_mut(asset) else {
                         continue;
                     };
+                    if book.updated_at.is_none() {
+                        // 还没收到这个 asset 的全量快照：增量没有基准，忽略（快照马上就到）
+                        continue;
+                    }
                     let side = match c.get("side").and_then(Value::as_str) {
                         Some("BUY") => QuoteSide::Bid,
                         Some("SELL") => QuoteSide::Ask,
@@ -232,8 +236,20 @@ fn json_string_list(v: Option<&Value>) -> Vec<String> {
 
 /// gameStartTime 格式不固定：先试 RFC3339，再试 "YYYY-MM-DD HH:MM:SS[+00]"（按 UTC）。
 pub fn parse_start_time(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
         return Some(t.with_timezone(&Utc));
+    }
+    // 带非零短偏移的写法："2026-12-05 12:00:00-05"、"+0530"、"+05:30"
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%#z",
+        "%Y-%m-%dT%H:%M:%S%#z",
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%dT%H:%M:%S%.f%#z",
+    ] {
+        if let Ok(t) = DateTime::parse_from_str(s, fmt) {
+            return Some(t.with_timezone(&Utc));
+        }
     }
     let trimmed = s
         .trim()
@@ -289,6 +305,10 @@ impl GammaMarket {
 
     /// 能否当参考价用：已关闭、未激活、不再接单的市场价格没有意义。
     pub fn usable(&self) -> Result<(), String> {
+        if self.closed.is_none() && self.active.is_none() && self.accepting_orders.is_none() {
+            // 一个状态字段都没有：响应格式变了或不完整，不能当作“正常”
+            return Err("Gamma 没返回市场状态（closed / active / acceptingOrders）".into());
+        }
         if self.closed == Some(true) {
             return Err("Polymarket 市场已关闭（closed）".into());
         }
@@ -308,9 +328,17 @@ pub async fn fetch_gamma_market(cfg: &PolymarketConfig, slug: &str) -> Result<Ga
         cfg.gamma_url.trim_end_matches('/'),
         slug
     );
-    let v: Value = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?
+    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let http = match HTTP.get() {
+        Some(c) => c,
+        None => {
+            let c = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?;
+            HTTP.get_or_init(|| c)
+        }
+    };
+    let v: Value = http
         .get(&url)
         .send()
         .await
@@ -328,15 +356,31 @@ pub struct PolySub {
     pub token_a: String,
 }
 
-pub async fn run(cfg: PolymarketConfig, subs: Vec<PolySub>, ev_tx: UnboundedSender<Event>) {
-    if subs.is_empty() {
-        return;
-    }
+/// WS 订阅任务。`new_subs`：启动时没解析出来、之后补上的订阅（加进来后立刻重连订阅全部）。
+pub async fn run(
+    cfg: PolymarketConfig,
+    mut subs: Vec<PolySub>,
+    ev_tx: UnboundedSender<Event>,
+    mut new_subs: UnboundedReceiver<PolySub>,
+) {
     let mut backoff = std::time::Duration::from_secs(1);
     loop {
+        if subs.is_empty() {
+            // 还没有可订阅的：等后台解析补上
+            match new_subs.recv().await {
+                Some(sub) => subs.push(sub),
+                None => return,
+            }
+            continue;
+        }
         let started = std::time::Instant::now();
-        match session(&cfg, &subs, &ev_tx).await {
-            Ok(()) => info!("Polymarket WS 连接关闭，准备重连"),
+        match session(&cfg, &subs, &ev_tx, &mut new_subs).await {
+            Ok(Some(sub)) => {
+                info!(market = %sub.market, "补上 Polymarket 订阅，重新连接");
+                subs.push(sub);
+                continue;
+            }
+            Ok(None) => info!("Polymarket WS 连接关闭，准备重连"),
             Err(e) => warn!("Polymarket WS 异常：{e:#}"),
         }
         for s in &subs {
@@ -370,11 +414,13 @@ where
         .context("Polymarket WS 发送失败")
 }
 
+/// 一次连接。返回 `Ok(Some(sub))` 表示有新订阅要加入（调用方加上后重连）。
 async fn session(
     cfg: &PolymarketConfig,
     subs: &[PolySub],
     ev_tx: &UnboundedSender<Event>,
-) -> Result<()> {
+    new_subs: &mut UnboundedReceiver<PolySub>,
+) -> Result<Option<PolySub>> {
     // 建连（含 TLS 握手）和每次发送都限时：卡住的握手 / 发送不能让整个采集任务永远挂住
     let (mut ws, _) = tokio::time::timeout(
         WS_IO_TIMEOUT,
@@ -395,23 +441,26 @@ async fn session(
     info!(n = assets.len(), "Polymarket WS 已订阅");
     let mut books: HashMap<String, L2Book> =
         assets.iter().map(|a| (a.clone(), L2Book::new())).collect();
-    let mut ping = tokio::time::interval(
-        cfg.ping_every
-            .to_std()
-            .unwrap_or(std::time::Duration::from_secs(5)),
-    );
+    let ping_every = cfg
+        .ping_every
+        .to_std()
+        .unwrap_or(std::time::Duration::from_secs(5));
+    let mut ping = tokio::time::interval(ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_msg = std::time::Instant::now();
+    // 看门狗至少容忍两个心跳周期（心跳间隔配得比 15 秒长时，30 秒会误判健康连接）
+    let watchdog = (ping_every * 2).max(std::time::Duration::from_secs(30));
     loop {
         tokio::select! {
+            Some(sub) = new_subs.recv() => return Ok(Some(sub)),
             _ = ping.tick() => {
-                if last_msg.elapsed() > std::time::Duration::from_secs(30) {
-                    bail!("30 秒没有收到任何消息（含 PONG），重连");
+                if last_msg.elapsed() > watchdog {
+                    bail!("{} 秒没有收到任何消息（含 PONG），重连", watchdog.as_secs());
                 }
                 send_timeout(&mut ws, Message::Text("PING".into())).await?;
             }
             msg = ws.next() => {
-                let Some(msg) = msg else { return Ok(()) };
+                let Some(msg) = msg else { return Ok(None) };
                 match msg? {
                     Message::Text(t) => {
                         last_msg = std::time::Instant::now();
@@ -438,13 +487,13 @@ async fn session(
                                     top: book.top(),
                                 };
                                 if ev_tx.send(ev).is_err() {
-                                    return Ok(());
+                                    return Ok(None);
                                 }
                             }
                         }
                     }
                     Message::Ping(p) => send_timeout(&mut ws, Message::Pong(p)).await?,
-                    Message::Close(_) => return Ok(()),
+                    Message::Close(_) => return Ok(None),
                     _ => debug!("忽略非文本 WS 消息"),
                 }
             }
@@ -481,6 +530,56 @@ pub async fn resolve_token(
     })
 }
 
+/// 启动时解析失败（Gamma 暂时不可用）的市场：后台每隔一段时间重试，成功后补发开赛时间、
+/// 可用性、等级，并把订阅交给 WS 任务。以前失败一次就要等人工重启。
+pub async fn resolve_later(
+    cfg: PolymarketConfig,
+    market: MarketId,
+    slug: String,
+    outcome_a: String,
+    ev_tx: UnboundedSender<Event>,
+    sub_tx: UnboundedSender<PolySub>,
+) {
+    let mut wait = std::time::Duration::from_secs(30);
+    loop {
+        tokio::time::sleep(wait).await;
+        match resolve_token(&cfg, &slug, &outcome_a).await {
+            Ok(r) => {
+                info!(market = %market, token = %r.token, "Polymarket token 解析成功（重试）");
+                if let Some(start) = r.game_start {
+                    let _ = ev_tx.send(Event::StartTime {
+                        market: market.clone(),
+                        source: "polymarket".into(),
+                        start,
+                    });
+                }
+                let (usable, reason) = match &r.usable {
+                    Ok(()) => (true, "Gamma 显示正常".to_string()),
+                    Err(e) => (false, e.clone()),
+                };
+                let _ = ev_tx.send(Event::ReferenceStatus {
+                    market: market.clone(),
+                    usable,
+                    reason,
+                });
+                let _ = ev_tx.send(Event::PolyMeta {
+                    market: market.clone(),
+                    meta: r.meta,
+                });
+                let _ = sub_tx.send(PolySub {
+                    market,
+                    token_a: r.token,
+                });
+                return;
+            }
+            Err(e) => {
+                warn!(market = %market, "Polymarket token 仍解析失败，{} 秒后再试：{e:#}", (wait * 2).min(std::time::Duration::from_secs(600)).as_secs());
+                wait = (wait * 2).min(std::time::Duration::from_secs(600));
+            }
+        }
+    }
+}
+
 /// 定期复查 Gamma：开赛时间改了、市场关闭/停止接单时通知引擎。
 pub async fn gamma_watch(
     cfg: PolymarketConfig,
@@ -496,7 +595,7 @@ pub async fn gamma_watch(
         .unwrap_or(std::time::Duration::from_secs(600));
     let mut tick = tokio::time::interval(every.max(std::time::Duration::from_secs(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    tick.tick().await; // 第一次在启动时已经查过
+    // 第一次立刻查：同时配了 token_a 和 slug 的市场启动时没查过 Gamma，不能等 10 分钟
     loop {
         tick.tick().await;
         for (market, slug) in &slugs {
@@ -528,7 +627,7 @@ pub async fn gamma_watch(
                         return;
                     }
                 }
-                Err(e) => debug!(market = %market, "复查 Gamma 失败：{e:#}"),
+                Err(e) => warn!(market = %market, "复查 Gamma 失败：{e:#}"),
             }
         }
     }
@@ -708,5 +807,31 @@ mod tests {
             Some("2026-12-05T17:00:00Z".parse().unwrap())
         );
         assert_eq!(parse_start_time("garbage"), None);
+        // 审计 P2-7：非零短偏移
+        let want: DateTime<Utc> = "2026-12-05T17:00:00Z".parse().unwrap();
+        assert_eq!(parse_start_time("2026-12-05 12:00:00-05"), Some(want));
+        assert_eq!(parse_start_time("2026-12-05 22:30:00+0530"), Some(want));
+        assert_eq!(parse_start_time("2026-12-05T22:30:00+05:30"), Some(want));
+        assert_eq!(parse_start_time("2026-12-05 17:00:00+0000"), Some(want));
+        assert_eq!(parse_start_time("2026-12-05 17:00:00"), Some(want));
+        // 一个状态字段都没有：不能当作可用
+        let bare: Value =
+            serde_json::from_str(r#"{"outcomes":"[\"A\",\"B\"]","clobTokenIds":"[\"1\",\"2\"]"}"#)
+                .unwrap();
+        assert!(parse_gamma_market(&bare).usable().is_err());
+    }
+
+    #[test]
+    fn price_change_before_snapshot_is_ignored() {
+        // 增量先于全量快照到达：没有基准，忽略，不重连也不发出残缺盘口
+        let mut b = books();
+        let delta = format!(
+            r#"{{"event_type":"price_change","timestamp":"2","price_changes":[{{"asset_id":"{ASSET}","price":"0.51","size":"10","side":"BUY","best_bid":"0.51","best_ask":"0.52"}}]}}"#
+        );
+        let touched = apply_message(&delta, &mut b, Utc::now()).unwrap();
+        assert!(touched.is_empty());
+        assert!(b[ASSET].best_bid().is_none());
+        snapshot(&mut b);
+        assert_eq!(b[ASSET].best_bid().unwrap().price, 0.5);
     }
 }

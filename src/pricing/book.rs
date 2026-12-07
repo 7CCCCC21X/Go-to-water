@@ -136,6 +136,31 @@ impl L2Book {
         b
     }
 
+    /// 扣掉自己的挂单之后的最优价（不复制整本簿，只从最优档往下找第一个还有别人挂单的价位）。
+    /// 结果与 `self.without(own).top()` 相同。
+    pub fn top_without(&self, own: &[(QuoteSide, f64, f64)]) -> Top {
+        let mine = |side: QuoteSide, k: PriceKey| -> f64 {
+            own.iter()
+                .filter(|(s, p, _)| *s == side && key(*p) == k)
+                .map(|(_, _, size)| *size)
+                .sum()
+        };
+        let first =
+            |side: QuoteSide, mut levels: Box<dyn Iterator<Item = (&PriceKey, &f64)> + '_>| {
+                levels.find_map(|(k, s)| {
+                    let left = s - mine(side, *k);
+                    (left > 1e-9).then(|| Level {
+                        price: unkey(*k),
+                        size: left,
+                    })
+                })
+            };
+        Top {
+            bid: first(QuoteSide::Bid, Box::new(self.bids.iter().rev())),
+            ask: first(QuoteSide::Ask, Box::new(self.asks.iter())),
+        }
+    }
+
     /// 把以 B 结果计价的簿翻转成以 A 计价：A 的买价 = 1 − B 的卖价。
     pub fn complement(&self) -> L2Book {
         let mut out = L2Book {
@@ -341,6 +366,25 @@ mod tests {
         thin.replace([(0.94, 1.0)], [(0.96, 250.0)], ts(0));
         let d = thin.depth_notional_within(0.03);
         assert!((d - 0.94).abs() < 1e-9, "{d}");
+    }
+
+    #[test]
+    fn top_without_matches_full_copy() {
+        let mut b = L2Book::new();
+        b.replace(
+            [(0.48, 50.0), (0.47, 10.0), (0.45, 5.0)],
+            [(0.52, 50.0), (0.53, 20.0)],
+            ts(0),
+        );
+        for own in [
+            vec![],
+            vec![(QuoteSide::Bid, 0.48, 50.0)],
+            vec![(QuoteSide::Bid, 0.48, 50.0), (QuoteSide::Bid, 0.47, 4.0)],
+            vec![(QuoteSide::Bid, 0.48, 60.0), (QuoteSide::Ask, 0.52, 49.0)],
+            vec![(QuoteSide::Ask, 0.52, 50.0), (QuoteSide::Ask, 0.53, 20.0)],
+        ] {
+            assert_eq!(b.top_without(&own), b.without(&own).top(), "{own:?}");
+        }
     }
 
     #[test]
