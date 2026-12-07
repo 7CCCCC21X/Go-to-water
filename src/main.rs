@@ -8,6 +8,7 @@
 //! prematch-mm run --config config.toml                    # 运行（paper 模拟盘）
 //! prematch-mm run --config config.toml --live --dry-run   # 实盘配置，但只打印签名后的下单请求（签名打码）
 //! prematch-mm cancel-all --config config.toml             # 运维：撤掉这些市场在 Predict 上的所有挂单
+//! prematch-mm discover --game cs2,dota2 --max-tier 3        # Polymarket 上即将开始的电竞比赛（带比赛等级）
 //! ```
 //!
 //! 配置来源：`--config` / 环境变量 `PREMATCH_CONFIG`（文件路径），或环境变量 `PREMATCH_CONFIG_TOML`
@@ -108,6 +109,30 @@ enum Cmd {
         /// 实盘模式下只签名、打印请求体（签名打码），不真正发送
         #[arg(long, env = "PREMATCH_DRY_RUN", value_parser = clap::builder::FalseyValueParser::new())]
         dry_run: bool,
+    },
+    /// 列出 Polymarket 上即将开始的电竞比赛（带比赛等级 1 最高 … 5 最低），可生成配置段
+    Discover {
+        /// 只看这些游戏，逗号分隔，例如 cs2,dota2,lol,val,rl
+        #[arg(long, value_delimiter = ',')]
+        game: Vec<String>,
+        /// 只看等级 ≤ 此值的比赛；不填就用配置里的 selection.max_tier（没有配置 = 5，不限）
+        #[arg(long)]
+        max_tier: Option<u8>,
+        /// 未来多少小时内开赛
+        #[arg(long, default_value_t = 48)]
+        hours: u32,
+        /// Polymarket 流动性（美元）下限
+        #[arg(long, default_value_t = 0.0)]
+        min_liquidity: f64,
+        /// 也列出 Polymarket 没给等级的比赛
+        #[arg(long)]
+        include_unknown: bool,
+        /// 输出能直接粘贴进配置的 [[markets]] 段（已在配置里的跳过）
+        #[arg(long)]
+        toml: bool,
+        /// 可选：读配置里的 polymarket.gamma_url、selection.max_tier，并标出已经配置的比赛
+        #[arg(long, env = "PREMATCH_CONFIG")]
+        config: Option<PathBuf>,
     },
     /// 运维：撤掉这些市场在 Predict 上的所有挂单（需要私钥和 API key）
     CancelAll {
@@ -347,6 +372,138 @@ fn cmd_quote(
 fn load_config(path: Option<PathBuf>) -> Result<AppConfig> {
     let inline = std::env::var("PREMATCH_CONFIG_TOML").ok();
     AppConfig::load_from(path.as_deref(), inline.as_deref())
+}
+
+/// 配置可有可无的命令（discover）：给了就读，没给且当前目录也没有 config.toml 就用默认值。
+fn load_config_optional(path: Option<PathBuf>) -> Result<Option<AppConfig>> {
+    let inline = std::env::var("PREMATCH_CONFIG_TOML")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if path.is_none() && inline.is_none() && !std::path::Path::new("config.toml").exists() {
+        return Ok(None);
+    }
+    load_config(path).map(Some)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cmd_discover(
+    games: Vec<String>,
+    max_tier: Option<u8>,
+    hours: u32,
+    min_liquidity: f64,
+    include_unknown: bool,
+    toml_out: bool,
+    config: Option<PathBuf>,
+) -> Result<()> {
+    use prematch_mm::discover;
+    let cfg = load_config_optional(config)?;
+    let max_tier = max_tier
+        .or(cfg.as_ref().map(|c| c.selection.max_tier))
+        .unwrap_or(5);
+    if !(1..=5).contains(&max_tier) {
+        bail!("--max-tier 必须在 1–5 之间（1 最高）");
+    }
+    let gamma_url = cfg
+        .as_ref()
+        .map(|c| c.polymarket.gamma_url.clone())
+        .unwrap_or_else(|| "https://gamma-api.polymarket.com".into());
+    let configured: HashSet<String> = cfg
+        .iter()
+        .flat_map(|c| c.markets.iter())
+        .filter_map(|m| m.polymarket.as_ref()?.slug.clone())
+        .collect();
+    let now = Utc::now();
+    let events = discover::fetch_esports_events(&gamma_url, now).await?;
+    let filter = discover::Filter {
+        games: games
+            .iter()
+            .map(|g| g.trim().to_lowercase())
+            .filter(|g| !g.is_empty())
+            .collect(),
+        max_tier,
+        include_unknown,
+        within: chrono::Duration::hours(hours.into()),
+        min_liquidity,
+    };
+    let list = discover::select(&events, now, &filter);
+
+    if toml_out {
+        let fresh: Vec<_> = list
+            .iter()
+            .filter(|c| !configured.contains(&c.slug))
+            .collect();
+        println!(
+            "# prematch-mm discover：{} 场（已在配置里的 {} 场没有列出）。生成于 {} UTC",
+            fresh.len(),
+            list.len() - fresh.len(),
+            now.format("%Y-%m-%d %H:%M")
+        );
+        println!(
+            "# Predict 的 market_id / token 要自己查（GET /v1/markets/{{id}} 的 outcomes[].onChainId）；"
+        );
+        println!(
+            "# 三边结算规则核对一致后再把 settlement_verified 改成 true。
+"
+        );
+        for c in fresh {
+            println!("{}", discover::toml_block(c));
+        }
+        return Ok(());
+    }
+
+    println!(
+        "Polymarket 电竞比赛：未来 {hours} 小时内开赛、等级 ≤ {max_tier}{}{}{}，共 {} 场（Gamma 返回 {} 个事件）",
+        if include_unknown {
+            "（含无等级）"
+        } else {
+            ""
+        },
+        if filter.games.is_empty() {
+            String::new()
+        } else {
+            format!("、游戏 {}", filter.games.join("/"))
+        },
+        if min_liquidity > 0.0 {
+            format!("、流动性 ≥ ${min_liquidity:.0}")
+        } else {
+            String::new()
+        },
+        list.len(),
+        events.len()
+    );
+    if list.is_empty() {
+        return Ok(());
+    }
+    println!(
+        "{:<17} {:<6} {:<4} {:>8}  {:<44} 联赛 · 赛季 · 阶段 | slug",
+        "开赛 (UTC)", "游戏", "等级", "流动性", "对阵"
+    );
+    for c in &list {
+        let teams = format!(
+            "{} vs {}{}",
+            c.outcome_a,
+            c.outcome_b,
+            c.best_of.map_or(String::new(), |b| format!(" (BO{b})"))
+        );
+        println!(
+            "{:<17} {:<6} {:<4} {:>8}  {:<44} {} | {}{}",
+            c.start.format("%m-%d %H:%M"),
+            c.game,
+            c.meta.tier.map_or("-".into(), |t| t.to_string()),
+            c.liquidity.map_or("-".into(), |l| format!("${l:.0}")),
+            teams,
+            c.meta.label().unwrap_or_else(|| "-".into()),
+            c.slug,
+            if configured.contains(&c.slug) {
+                "  ✓ 已配置"
+            } else {
+                ""
+            }
+        );
+    }
+    println!("
+加 --toml 输出配置段；等级：1 最高（如 DreamLeague、RLCS），5 最低（如 ESEA Advanced、各地区预选）。");
+    Ok(())
 }
 
 fn cmd_check(path: Option<PathBuf>) -> Result<()> {
@@ -593,7 +750,17 @@ async fn cmd_run(
                                     reason: reason.clone(),
                                 });
                             }
-                            info!(market = %m.id, token = %r.token, "已从 Gamma 解析 Polymarket token");
+                            info!(
+                                market = %m.id,
+                                token = %r.token,
+                                tier = r.meta.tier.map_or("-".to_string(), |t| t.to_string()),
+                                league = r.meta.label().as_deref().unwrap_or("-"),
+                                "已从 Gamma 解析 Polymarket token"
+                            );
+                            let _ = ev_tx.send(Event::PolyMeta {
+                                market: m.id.clone(),
+                                meta: r.meta,
+                            });
                             Some(r.token)
                         }
                         Err(e) => {
@@ -899,6 +1066,26 @@ async fn main() -> Result<()> {
             dry_run,
         } => cmd_run(config, live, dry_run, alerts).await,
         Cmd::CancelAll { config } => cmd_cancel_all(config).await,
+        Cmd::Discover {
+            game,
+            max_tier,
+            hours,
+            min_liquidity,
+            include_unknown,
+            toml,
+            config,
+        } => {
+            cmd_discover(
+                game,
+                max_tier,
+                hours,
+                min_liquidity,
+                include_unknown,
+                toml,
+                config,
+            )
+            .await
+        }
     }
 }
 

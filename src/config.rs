@@ -427,6 +427,48 @@ pub struct MarketConfig {
     pub predict: Option<MarketPredict>,
     #[serde(default)]
     pub initial_position: Option<InitialPosition>,
+    /// true：这场不受 [selection] 的比赛等级规则限制。
+    #[serde(default)]
+    pub ignore_tier_rules: bool,
+}
+
+/// 拿不到比赛等级时怎么办。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownTier {
+    /// 照做（默认；传统体育通常没有等级）
+    #[default]
+    Allow,
+    /// 不做
+    Skip,
+}
+
+/// 按 Polymarket 的比赛等级挑比赛（电竞：`eventMetadata.leagueTier`，1 最高、5 最低）。见 [`crate::selection`]。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SelectionConfig {
+    /// 只做等级 ≤ 此值的比赛（1–5；5 = 不限）。
+    pub max_tier: u8,
+    pub unknown_tier: UnknownTier,
+    /// 联赛名包含这些关键词（不分大小写）的比赛不看等级、一律放行。
+    pub allow_leagues: Vec<String>,
+    /// 联赛名包含这些关键词的比赛一律不做（优先于 allow_leagues）。
+    pub deny_leagues: Vec<String>,
+    /// 按等级覆盖报价参数：键是等级 "1"–"5"，写法同市场里的 `quoter = {...}`。
+    /// 优先级：全局 [quoter] < 等级覆盖 < 市场自己的覆盖。不能改 tick（那是市场属性）。
+    pub tier_quoter: BTreeMap<String, toml::Table>,
+}
+
+impl Default for SelectionConfig {
+    fn default() -> Self {
+        Self {
+            max_tier: 5,
+            unknown_tier: UnknownTier::Allow,
+            allow_leagues: vec![],
+            deny_leagues: vec![],
+            tier_quoter: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -443,6 +485,7 @@ pub struct AppConfig {
     pub manual_odds: ManualOddsConfig,
     pub polymarket: PolymarketConfig,
     pub predict: PredictConfig,
+    pub selection: SelectionConfig,
     pub markets: Vec<MarketConfig>,
 }
 
@@ -512,7 +555,18 @@ impl AppConfig {
         self.markets.iter().filter(|m| m.enabled.unwrap_or(true))
     }
 
-    /// 全局 [quoter] 合并该场比赛的覆盖项。
+    /// 某个等级的报价参数覆盖（[selection.tier_quoter."N"]）。
+    pub fn tier_override(&self, tier: Option<u8>) -> Option<&toml::Table> {
+        self.selection.tier_quoter.get(&tier?.to_string())
+    }
+
+    /// 全局 [quoter] → 等级覆盖 → 该场比赛自己的覆盖。
+    pub fn quoter_for_tier(&self, m: &MarketConfig, tier: Option<u8>) -> Result<QuoterConfig> {
+        quoter_with_overrides(&self.quoter, self.tier_override(tier), m.quoter.as_ref())
+            .with_context(|| format!("市场 {} 的 quoter 覆盖项（等级 {tier:?}）", m.id))
+    }
+
+    /// 全局 [quoter] 合并该场比赛的覆盖项（不考虑等级）。
     pub fn quoter_for(&self, m: &MarketConfig) -> Result<QuoterConfig> {
         match &m.quoter {
             None => Ok(self.quoter.clone()),
@@ -529,6 +583,22 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let sel = &self.selection;
+        if !(1..=5).contains(&sel.max_tier) {
+            bail!("selection.max_tier 必须在 1–5 之间（1 最高，5 = 不限）");
+        }
+        for (k, over) in &sel.tier_quoter {
+            if !matches!(k.as_str(), "1" | "2" | "3" | "4" | "5") {
+                bail!("selection.tier_quoter 的键必须是等级 \"1\"–\"5\"，收到 {k:?}");
+            }
+            if over.contains_key("tick") {
+                bail!("selection.tier_quoter.\"{k}\" 不能改 tick：tick 是 Predict 市场的属性");
+            }
+            let q = quoter_with_overrides(&self.quoter, Some(over), None)
+                .with_context(|| format!("selection.tier_quoter.\"{k}\""))?;
+            validate_quoter(&q).with_context(|| format!("selection.tier_quoter.\"{k}\""))?;
+        }
+
         let e = &self.engine;
         positive("engine.order_ttl", e.order_ttl)?;
         positive("engine.min_order_ttl", e.min_order_ttl)?;
@@ -635,6 +705,13 @@ impl AppConfig {
             self.schedule_for(m)?;
             let q = self.quoter_for(m)?;
             validate_quoter(&q).with_context(|| format!("市场 {}", m.id))?;
+            for t in 1..=5u8 {
+                if self.tier_override(Some(t)).is_some() {
+                    let qt = self.quoter_for_tier(m, Some(t))?;
+                    validate_quoter(&qt)
+                        .with_context(|| format!("市场 {} 在等级 {t} 的报价参数", m.id))?;
+                }
+            }
             for b in &m.blackouts {
                 if b.start >= b.end {
                     bail!(
@@ -828,6 +905,22 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
 }
 
 /// 把 `base` 序列化成 TOML 表，用 `over` 覆盖同名字段，再反序列化回来。
+/// 全局报价参数依次叠加等级覆盖和市场覆盖。
+pub fn quoter_with_overrides(
+    base: &QuoterConfig,
+    tier: Option<&toml::Table>,
+    market: Option<&toml::Table>,
+) -> Result<QuoterConfig> {
+    let mut q = base.clone();
+    if let Some(t) = tier {
+        q = merge(&q, t).context("等级覆盖")?;
+    }
+    if let Some(m) = market {
+        q = merge(&q, m).context("市场覆盖")?;
+    }
+    Ok(q)
+}
+
 pub fn merge<T: Serialize + DeserializeOwned>(base: &T, over: &toml::Table) -> Result<T> {
     let mut table = toml::Table::try_from(base).context("序列化基础配置")?;
     for (k, v) in over {
@@ -842,6 +935,48 @@ pub fn merge<T: Serialize + DeserializeOwned>(base: &T, over: &toml::Table) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_tier_overrides() {
+        let text = format!(
+            "{SAMPLE}\n[selection]\nmax_tier = 3\nunknown_tier = \"skip\"\ndeny_leagues = [\"United21\"]\n\
+             [selection.tier_quoter.1]\nbase_size = 80\nmax_net_shares = 400\n\
+             [selection.tier_quoter.3]\nbase_size = 10\n"
+        );
+        let cfg = AppConfig::parse(&text).unwrap();
+        assert_eq!(cfg.selection.max_tier, 3);
+        assert_eq!(cfg.selection.unknown_tier, UnknownTier::Skip);
+        // markets[0] 自己有 quoter = { base_size = 20, max_net_shares = 100 }；markets[1] 没有
+        let (m0, m1) = (&cfg.markets[0], &cfg.markets[1]);
+        let base = cfg.quoter_for(m1).unwrap();
+        assert_eq!(base.base_size, 40.0);
+        // 全局 < 等级：等级 1 改了数量和净仓上限
+        let t1 = cfg.quoter_for_tier(m1, Some(1)).unwrap();
+        assert_eq!((t1.base_size, t1.max_net_shares), (80.0, 400.0));
+        // 没有覆盖的等级 / 不知道等级 = 原样
+        assert_eq!(cfg.quoter_for_tier(m1, Some(2)).unwrap(), base);
+        assert_eq!(cfg.quoter_for_tier(m1, None).unwrap(), base);
+        // 等级 < 市场：市场自己的覆盖优先
+        let q = cfg.quoter_for_tier(m0, Some(1)).unwrap();
+        assert_eq!((q.base_size, q.max_net_shares), (20.0, 100.0));
+        assert_eq!(cfg.quoter_for_tier(m0, Some(3)).unwrap().base_size, 20.0);
+
+        // 老配置（没有 [selection]）：不限等级、拿不到等级照做
+        let old = AppConfig::parse(SAMPLE).unwrap();
+        assert_eq!(old.selection, SelectionConfig::default());
+
+        for (bad, why) in [
+            ("[selection]\nmax_tier = 0\n", "1–5"),
+            ("[selection]\nmax_tier = 6\n", "1–5"),
+            ("[selection.tier_quoter.6]\nbase_size = 1\n", "\"1\"–\"5\""),
+            ("[selection.tier_quoter.1]\ntick = 0.001\n", "tick"),
+            ("[selection.tier_quoter.1]\nno_such = 1\n", "no_such"),
+            ("[selection]\nunknown_tier = \"maybe\"\n", "unknown_tier"),
+        ] {
+            let e = AppConfig::parse(&format!("{SAMPLE}\n{bad}")).unwrap_err();
+            assert!(format!("{e:#}").contains(why), "{bad} → {e:#}");
+        }
+    }
 
     #[test]
     fn config_source_priority() {

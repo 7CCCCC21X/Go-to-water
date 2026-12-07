@@ -83,10 +83,14 @@ pub struct MarketView {
     pub start: DateTime<Utc>,
     pub secs_to_start: i64,
     pub phase: &'static str,
-    /// "quoting" 报价中 | "cancelled" 撤单 | "halted" 熔断 | "waiting" 还没有决策
+    /// "quoting" 报价中 | "cancelled" 撤单 | "halted" 熔断 | "excluded" 按等级规则不做 | "waiting" 还没有决策
     pub state: &'static str,
-    /// 撤单 / 熔断的原因。
+    /// 撤单 / 熔断 / 不做的原因。
     pub reason: Option<String>,
+    /// Polymarket 给的比赛等级（1 最高 … 5 最低）。
+    pub tier: Option<u8>,
+    /// 联赛 · 赛季 · 阶段
+    pub league: Option<String>,
     /// 外部赔率共识的公允价（A 胜概率）。
     pub fair: Option<f64>,
     /// 加上 Polymarket 漂移修正后实际用来报价的公允价。

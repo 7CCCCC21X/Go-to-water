@@ -31,6 +31,10 @@ $BIN run --config config.toml --live --dry-run   # 需要 engine.mode = "live"
 
 # 5) 运维：撤掉这些市场在 Predict 上的所有挂单
 $BIN cancel-all --config config.toml
+
+# 6) 找比赛：Polymarket 上未来 48 小时开赛的电竞比赛，按比赛等级筛选，可直接生成配置段
+$BIN discover --game cs2,dota2 --max-tier 3
+$BIN discover --game dota2 --max-tier 1 --toml >> config.toml
 ```
 
 退出码：0 正常；1 出错（含实盘启动对账失败）；2 退出时仍有未确认撤销的挂单（日志会逐张列出，需人工检查）。
@@ -107,6 +111,31 @@ docker build -t prematch-mm .
 docker run --rm -p 8080:8080 -v "$PWD/data:/data" -e PREMATCH_CONFIG_TOML="$(cat config.toml)" -e DASHBOARD_PASSWORD=换成你的长密码 prematch-mm
 ```
 
+## 按比赛等级挑比赛
+
+Polymarket 给每场电竞比赛标了等级：Gamma 接口里事件的 `eventMetadata.leagueTier`，**1 最高、5 最低**，同时有联赛（`league`）、赛季（`serie`）、阶段（`tournament`）。2026-12-07 实测：
+
+| 等级 | 例子 |
+|---|---|
+| 1 | Dota 2 DreamLeague、Rocket League RLCS |
+| 4 | CS2 CCT Europe、ESL Challenger League Europe |
+| 5 | CS2 ESEA Advanced、United21、各地区 Challenger / 预选，Valorant VCT 预选 |
+
+等级越高 Poly 上流动性越好（当天中位数：1 级约 $7,950，4 级约 $4,500，5 级约 $1,400）。
+
+**用法**（配置里的 `[selection]`，见 `config/example.toml`）：
+
+- `max_tier = 3`：只做 1–3 级。更低等级的比赛会被排除：已有挂单全撤，之后不挂；看板上显示“⊘ 不做（等级）”和原因。
+- `allow_leagues` / `deny_leagues`：按联赛名关键词放行或排除（不分大小写，黑名单优先）。
+- `[selection.tier_quoter."N"]`：按等级调报价参数，例如 1 级做大一点、4 级做小一点、价差放宽。优先级：全局 `[quoter]` < 等级 < 这场自己的 `quoter = {...}`。不能改 `tick`。
+- `unknown_tier`：拿不到等级时怎么办，默认 `allow`（传统体育没有等级）；设成 `skip` 就只做有等级且符合规则的比赛。
+- 单场豁免：`ignore_tier_rules = true`。
+- 等级在启动时和每 10 分钟复查 Gamma 时读取，所以这场要配 `[markets.polymarket] slug`（只配 `token_a` 读不到等级）。slug 用整场胜负市场的，就是 `discover` 列出的那个，同一场比赛里还有单图胜负、总局数等市场。
+
+**找比赛**：`prematch-mm discover` 列出 Polymarket 上即将开赛的电竞比赛（开赛时间、游戏、等级、流动性、对阵、联赛、slug），可按 `--game`、`--max-tier`、`--hours`、`--min-liquidity` 筛选；`--toml` 直接输出 `[[markets]]` 配置段（已在配置里的跳过）。生成的配置段里结算规则一律标为未核对，Predict 的 `market_id` / token 要自己填，核对后再启用。
+
+> `leagueTier` 不在 Polymarket 官方 SDK 的数据模型里，是从实际返回里读到的字段。如果 Polymarket 以后改了它，等级会变成“未知”，按 `unknown_tier` 处理（默认照做；设成 `skip` 就会全部停做，更保守）。
+
 ## 架构
 
 ```
@@ -157,7 +186,8 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | 金额计算 | 照官方 SDK；大数量与 Python 大整数结果一致（单元测试） |
 | The Odds API：`x-api-key` 头、盘口级 `last_update` 含义、`/v4/sports` 不计额度、错误码、额度重置 | 对照官方文档 the-odds-api.com |
 | Polymarket WS / Gamma | 照官方 Rust SDK（`polymarket_client_sdk_v2` 0.9.2）源码 |
-| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401、异步取消、链上守卫、模拟盘重复吃单……） | 单元/集成测试，共 143 个 |
+| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401、异步取消、链上守卫、模拟盘重复吃单……） | 单元/集成测试，共 153 个 |
+| 比赛等级 / discover | 2026-12-07 用 Polymarket Gamma 真实数据核对：电竞事件都带 `eventMetadata.leagueTier`（未来 48 小时 66 场全有），按 slug 查市场的返回里也有；实盘程序跑两场真实比赛，1 级参与、4 级按 `max_tier = 3` 被排除；`discover --toml` 生成的配置能通过校验 |
 | 网页看板 | 单元测试（密码校验、每个路径都要密码、安全头、HTTP 端到端、快照内容、告警合并）；浏览器实测桌面 / 手机 / 深色三种布局、严格 CSP 下无报错、停掉程序后显示“连接中断” |
 | 容器镜像 | 本地 Docker 构建并运行：配置来自 `PREMATCH_CONFIG_TOML`、赔率文件在挂载的 `/data`、运行中更新赔率生效、JSON 日志、程序为 PID 1、SIGTERM 全撤后退出码 0 |
 
@@ -173,6 +203,6 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 ## 运行测试
 
 ```bash
-cargo test                                   # 143 个单元 / 集成测试
+cargo test                                   # 153 个单元 / 集成测试
 cargo clippy --all-targets -- -D warnings
 ```

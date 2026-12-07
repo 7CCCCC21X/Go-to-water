@@ -27,7 +27,7 @@ use crate::types::{Top, ceil_tick, floor_tick};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct QuoterConfig {
     // —— 价格网格与范围 ——

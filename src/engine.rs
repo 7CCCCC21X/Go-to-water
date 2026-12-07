@@ -7,7 +7,9 @@
 //! 时间表阶段 → 风控视图（含所有未终结订单、全局额度）→ 报价决策（[`Quoter`]）
 //! → 对账（[`reconcile`]）→ 发出撤单/下单。任何成交都会让**所有**市场重新评估（全局额度变了）。
 
-use crate::config::{AppConfig, EngineConfig, MarketConfig, Mode};
+use crate::config::{
+    AppConfig, EngineConfig, MarketConfig, Mode, SelectionConfig, quoter_with_overrides,
+};
 use crate::dashboard::{
     BookView, EngineView, FillView, LevelView, MarketView, OrderView, PositionView, RefView,
     VenueView, exec_label, finite, side_label, status_label,
@@ -17,7 +19,8 @@ use crate::oms::{Action, OrderStatus, OwnOrder, ReconcileConfig, reconcile};
 use crate::pricing::book::{L2Book, RefSignal, SeriesBuffer};
 use crate::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
 use crate::risk::{Execution, Position, RiskConfig, RiskView, committed_worst_case};
-use crate::strategy::quoter::{Decision, QuoteInputs, Quoter};
+use crate::selection::{PolyMeta, exclusion};
+use crate::strategy::quoter::{Decision, QuoteInputs, Quoter, QuoterConfig};
 use crate::strategy::schedule::{
     Phase, ScheduleConfig, active_blackout, max_allowed_expiry, order_expiry,
 };
@@ -58,6 +61,11 @@ pub enum Event {
     /// 参考连接仍然活着（收到心跳）：盘口静止不代表数据过期。
     ReferenceAlive {
         market: MarketId,
+    },
+    /// Polymarket 上这场比赛的等级信息（启动时和定期复查时发）。决定按等级挑选和报价参数。
+    PolyMeta {
+        market: MarketId,
+        meta: PolyMeta,
     },
     /// 参考市场可用性（例如 Gamma 显示已关闭 / 不再接单）。
     ReferenceStatus {
@@ -144,6 +152,10 @@ pub struct MarketState {
     reject_backoff: HashMap<QuoteSide, (DateTime<Utc>, u32)>,
     seen_fills: HashSet<String>,
     seen_fill_order: VecDeque<String>,
+    /// Polymarket 给的比赛等级等信息（还没查到时为 None）。
+    pub poly_meta: Option<PolyMeta>,
+    /// 按 [selection] 规则不做这场的原因。
+    pub excluded: Option<String>,
 }
 
 /// 影子单保留时间。
@@ -257,6 +269,9 @@ pub struct Engine {
     usdt_balance: Option<f64>,
     /// 最近成交（新的在前），给看板用。
     recent_fills: VecDeque<FillView>,
+    selection: SelectionConfig,
+    /// 全局 [quoter]：等级变化时重新叠加等级覆盖和市场覆盖。
+    base_quoter: QuoterConfig,
 }
 
 /// 看板保留的最近成交条数。
@@ -375,6 +390,8 @@ impl Engine {
                     reject_backoff: HashMap::new(),
                     seen_fills: HashSet::new(),
                     seen_fill_order: VecDeque::new(),
+                    poly_meta: None,
+                    excluded: exclusion(&cfg.selection, m, None),
                 },
             );
         }
@@ -393,6 +410,8 @@ impl Engine {
             own_orders_on_book: cfg.engine.mode == Mode::Live,
             usdt_balance: None,
             recent_fills: VecDeque::new(),
+            selection: cfg.selection.clone(),
+            base_quoter: cfg.quoter.clone(),
         })
     }
 
@@ -491,6 +510,38 @@ impl Engine {
                 {
                     m.ref_alive_at = Some(now);
                 }
+            }
+            Event::PolyMeta { market, meta } => {
+                let Some(m) = self.markets.get_mut(&market) else {
+                    return;
+                };
+                let old_tier = m.poly_meta.as_ref().and_then(|x| x.tier);
+                let new_tier = meta.tier;
+                m.poly_meta = Some(meta);
+                if new_tier != old_tier {
+                    let over =
+                        new_tier.and_then(|t| self.selection.tier_quoter.get(&t.to_string()));
+                    match quoter_with_overrides(&self.base_quoter, over, m.cfg.quoter.as_ref()) {
+                        Ok(q) => m.quoter.cfg = q,
+                        // 配置加载时已对每个等级校验过，正常不会走到这里
+                        Err(e) => {
+                            error!(market = %market, "等级 {new_tier:?} 的报价参数无效：{e:#}")
+                        }
+                    }
+                }
+                let excluded = exclusion(&self.selection, &m.cfg, m.poly_meta.as_ref());
+                if excluded != m.excluded {
+                    match &excluded {
+                        Some(why) => warn!(market = %market, "按比赛等级规则不做这场：{why}"),
+                        None => info!(
+                            market = %market,
+                            tier = ?new_tier,
+                            "比赛等级符合规则，参与报价"
+                        ),
+                    }
+                    m.excluded = excluded;
+                }
+                self.evaluate(&market, now);
             }
             Event::ReferenceStatus {
                 market,
@@ -836,6 +887,8 @@ impl Engine {
 
         let decision = if self.shutting_down {
             Decision::cancel("正在退出，只撤不挂")
+        } else if let Some(why) = &m.excluded {
+            Decision::cancel(why.clone())
         } else if !m.cfg.settlement_verified {
             Decision::halt("结算规则未核对（settlement_verified = false），不挂单")
         } else if m.venue_unhealthy_until.is_some_and(|t| now < t) {
@@ -1055,6 +1108,7 @@ impl Engine {
             .values()
             .map(|m| {
                 let (state, reason, plan) = match (&m.last_decision, m.quoter.halted()) {
+                    _ if m.excluded.is_some() => ("excluded", m.excluded.clone(), None),
                     (_, Some(why)) => ("halted", Some(why.to_string()), None),
                     (Some(Decision::Quote(p)), None) => ("quoting", None, Some(p)),
                     (Some(Decision::CancelAll { reason, halt, .. }), None) => (
@@ -1082,6 +1136,8 @@ impl Engine {
                     phase: m.phase(now).label(),
                     state,
                     reason,
+                    tier: m.poly_meta.as_ref().and_then(|x| x.tier),
+                    league: m.poly_meta.as_ref().and_then(|x| x.label()),
                     fair: m.fair.as_ref().map(|f| f.p),
                     fused_fair: m.last_fused_fair,
                     anchored: m.fair.as_ref().map(|f| f.anchored),
@@ -1332,6 +1388,82 @@ settlement_verified = true
 
     fn approx(a: Option<f64>, b: f64) -> bool {
         a.is_some_and(|x| (x - b).abs() < 1e-9)
+    }
+
+    fn meta(tier: Option<u8>, league: &str) -> Event {
+        Event::PolyMeta {
+            market: "m".into(),
+            meta: PolyMeta {
+                tier,
+                league: Some(league.into()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn tier_rules_exclude_low_tier_and_resize_by_tier() {
+        let cfg = format!(
+            "{CFG}\n[selection]\nmax_tier = 3\n[selection.tier_quoter.1]\nbase_size = 80\n"
+        );
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        // 默认 unknown_tier = allow：还不知道等级时照常报价（默认数量 50）
+        assert!(h.quotes().0.is_some());
+        assert!(
+            h.market()
+                .orders
+                .iter()
+                .all(|o| (o.size - 50.0).abs() < 1e-9)
+        );
+
+        // Polymarket 说是 5 级 → 不做：挂单全撤，看板显示“不做”和原因
+        h.send(meta(Some(5), "United21"), t0);
+        assert_eq!(h.quotes(), (None, None));
+        assert_eq!(h.engine.open_order_count(), 0);
+        assert_eq!(h.venue.open_orders(), 0);
+        let snap = h.engine.snapshot(t0);
+        let m = &snap.markets[0];
+        assert_eq!((m.state, m.tier), ("excluded", Some(5)));
+        assert!(m.reason.as_deref().unwrap().contains("United21"));
+        assert_eq!(m.league.as_deref(), Some("United21"));
+        // 之后的定时评估也不会再挂
+        let t1 = t0 + Duration::seconds(2);
+        h.send(Event::Tick, t1);
+        assert_eq!(h.quotes(), (None, None));
+
+        // 等级更新为 1 → 参与报价，并换成 1 级的数量
+        h.send(meta(Some(1), "DreamLeague"), t1);
+        h.send(Event::Tick, t1);
+        assert!(h.quotes().0.is_some() && h.quotes().1.is_some());
+        assert!(
+            h.market()
+                .orders
+                .iter()
+                .all(|o| (o.size - 80.0).abs() < 1e-9),
+            "{:?}",
+            h.market().orders
+        );
+        assert_eq!(h.engine.snapshot(t1).markets[0].state, "quoting");
+    }
+
+    #[test]
+    fn unknown_tier_skip_waits_for_the_tier() {
+        let cfg = format!("{CFG}\n[selection]\nunknown_tier = \"skip\"\n");
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert_eq!(h.quotes(), (None, None), "拿不到等级时不做");
+        assert_eq!(h.engine.snapshot(t0).markets[0].state, "excluded");
+        // Polymarket 给了等级（默认 max_tier = 5 不限）→ 开始报价
+        h.send(meta(Some(4), "CCT Europe"), t0);
+        assert!(h.quotes().0.is_some());
+        // Polymarket 返回里没有等级 → 又不做
+        h.send(meta(None, "CCT Europe"), t0);
+        assert_eq!(h.quotes(), (None, None));
     }
 
     #[test]

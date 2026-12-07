@@ -13,15 +13,19 @@
 //! - [`engine`]：事件驱动主循环，把以上模块串起来
 //! - [`logging`]：日志格式（终端文本 / 容器里一行一条 JSON）
 //! - [`dashboard`]：只读网页看板（需要密码）
+//! - [`selection`]：按 Polymarket 的比赛等级挑比赛
+//! - [`discover`]：列出 Polymarket 上即将开始的电竞比赛（带等级），生成配置段
 
 pub mod config;
 pub mod dashboard;
+pub mod discover;
 pub mod engine;
 pub mod feeds;
 pub mod logging;
 pub mod oms;
 pub mod pricing;
 pub mod risk;
+pub mod selection;
 pub mod strategy;
 pub mod types;
 pub mod venue;

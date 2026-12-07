@@ -115,6 +115,7 @@
     quoting: { cls: 'st-good', icon: '●', label: '报价中' },
     cancelled: { cls: 'st-warn', icon: '▲', label: '已撤单' },
     halted: { cls: 'st-bad', icon: '✖', label: '熔断' },
+    excluded: { cls: 'st-idle', icon: '⊘', label: '不做（等级）' },
     waiting: { cls: 'st-idle', icon: '○', label: '等待数据' },
   };
   const MODE = {
@@ -184,8 +185,10 @@
       tile('市场',
         h('div', { class: 'value' }, F0.format(ms.length), h('span', { class: 'unit', text: '场' })),
         h('span', { class: 'states' },
-          ['quoting', 'cancelled', 'halted'].map((s) => h('span', { class: `state ${STATE[s].cls}` },
-            icon(STATE[s].icon), ` ${STATE[s].label} ${count(s)}`)))),
+          ['quoting', 'cancelled', 'halted', 'excluded']
+            .filter((s) => s !== 'excluded' || count(s) > 0)
+            .map((s) => h('span', { class: `state ${STATE[s].cls}` },
+              icon(STATE[s].icon), ` ${STATE[s].label} ${count(s)}`)))),
     ));
   }
 
@@ -269,7 +272,7 @@
       h('div', { class: 'card-head' },
         h('div', null,
           h('h3', { class: 'card-title', text: `${m.outcome_a} vs ${m.outcome_b}` }),
-          h('div', { class: 'card-sub', text: `${m.id} · ${m.sport}` })),
+          h('div', { class: 'card-sub', text: [m.id, m.sport, m.league, isNum(m.tier) ? `${m.tier} 级` : null].filter(Boolean).join(' · ') })),
         h('span', { class: `pill ${st.cls}` }, icon(st.icon), st.label)),
       m.reason ? h('div', { class: 'reason', text: `原因：${m.reason}` }) : null,
       h('div', { class: 'chips' },

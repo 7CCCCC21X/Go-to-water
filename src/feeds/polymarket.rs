@@ -16,6 +16,7 @@ use super::normalize_name;
 use crate::config::PolymarketConfig;
 use crate::engine::Event;
 use crate::pricing::book::L2Book;
+use crate::selection::PolyMeta;
 use crate::types::{MarketId, QuoteSide};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
@@ -168,6 +169,8 @@ pub struct GammaMarket {
     pub accepting_orders: Option<bool>,
     pub closed: Option<bool>,
     pub active: Option<bool>,
+    /// 比赛等级等信息（所属事件的 `eventMetadata`）。
+    pub meta: PolyMeta,
 }
 
 fn json_string_list(v: Option<&Value>) -> Vec<String> {
@@ -225,6 +228,11 @@ pub fn parse_gamma_market(v: &Value) -> GammaMarket {
         accepting_orders: v.get("acceptingOrders").and_then(Value::as_bool),
         closed: v.get("closed").and_then(Value::as_bool),
         active: v.get("active").and_then(Value::as_bool),
+        meta: PolyMeta::from_event_metadata(
+            v.get("events")
+                .and_then(|e| e.get(0))
+                .and_then(|e| e.get("eventMetadata")),
+        ),
     }
 }
 
@@ -393,6 +401,7 @@ pub struct Resolved {
     pub token: String,
     pub game_start: Option<DateTime<Utc>>,
     pub usable: Result<(), String>,
+    pub meta: PolyMeta,
 }
 
 pub async fn resolve_token(
@@ -411,6 +420,7 @@ pub async fn resolve_token(
         token,
         game_start: g.game_start,
         usable: g.usable(),
+        meta: g.meta,
     })
 }
 
@@ -442,6 +452,10 @@ pub async fn gamma_watch(
                             start,
                         });
                     }
+                    let _ = ev_tx.send(Event::PolyMeta {
+                        market: market.clone(),
+                        meta: g.meta.clone(),
+                    });
                     let (usable, reason) = match g.usable() {
                         Ok(()) => (true, "Gamma 显示正常".to_string()),
                         Err(r) => (false, r),
@@ -541,6 +555,32 @@ mod tests {
         assert_eq!(s["type"], "market");
         assert_eq!(s["assets_ids"][0], ASSET);
         assert_eq!(s["initial_dump"], true);
+    }
+
+    #[test]
+    fn gamma_market_carries_league_tier() {
+        // 和实际 GET /markets/slug/{slug} 返回的结构一致（截取）
+        let v = json!({
+            "question": "Rocket League: Wolves Esports vs Pioneers (BO5) - RLCS Club Championship Kick-Off Playoffs",
+            "outcomes": "[\"Wolves Esports\", \"Pioneers\"]",
+            "clobTokenIds": "[\"111\", \"222\"]",
+            "sportsMarketType": "moneyline",
+            "gameStartTime": "2026-12-09 15:00:00+00",
+            "events": [{
+                "slug": "rl-wes-kcp1-2026-12-09",
+                "eventMetadata": {"league": "RLCS Club Championship", "leagueTier": "1",
+                                  "originalStart": "2026-12-09T15:00:00.000Z",
+                                  "pandascoreMatchId": 1855693, "serie": "Kick-Off", "tournament": "Playoffs"}
+            }]
+        });
+        let g = parse_gamma_market(&v);
+        assert_eq!(g.meta.tier, Some(1));
+        assert_eq!(g.meta.league.as_deref(), Some("RLCS Club Championship"));
+        assert_eq!(g.meta.tournament.as_deref(), Some("Playoffs"));
+        assert_eq!(g.token_ids, vec!["111", "222"]);
+        // 没有 events / eventMetadata：等级未知
+        let g = parse_gamma_market(&json!({"outcomes": "[\"A\",\"B\"]"}));
+        assert_eq!(g.meta, PolyMeta::default());
     }
 
     #[test]
