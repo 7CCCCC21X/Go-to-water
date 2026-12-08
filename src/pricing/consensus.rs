@@ -374,6 +374,21 @@ pub fn odds_fingerprint<'a>(quotes: impl Iterator<Item = &'a BookQuote>) -> u64 
     h
 }
 
+/// 普通中位数（空则 None）。
+pub fn median_of(mut v: Vec<f64>) -> Option<f64> {
+    v.retain(|x| x.is_finite());
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    })
+}
+
 fn weighted_mean(items: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
     let (mut sw, mut swx) = (0.0, 0.0);
     for (x, w) in items {

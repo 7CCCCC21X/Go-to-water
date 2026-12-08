@@ -202,18 +202,27 @@
     const lvl = (l) => h('td', { class: 'num' }, l ? px(l.price) : DASH, l ? h('div', { class: 'note', text: `× ${qty(l.size)}` }) : null);
     const name = (text, note) => h('td', { class: 'rowhead' }, text, note ? h('div', { class: 'note', text: note }) : null);
     const join = (...xs) => xs.filter(Boolean).join(' · ');
+    // 参考市场：中间一栏是参考价（冲击价，不受最前面的小单影响），小字是确认价（时间中位数）
+    const refRow = (label, r, usable) => [
+      name(label, r ? join(ago(r.age_secs), usable ? null : '不可用') : (usable ? '没有数据' : '不可用')),
+      r ? px(r.bid) : DASH,
+      h('td', { class: 'num' }, r ? px(isNum(r.price) ? r.price : r.mid) : DASH,
+        r && isNum(r.confirmed) ? h('div', { class: 'note', text: `确认 ${px(r.confirmed)}` }) : null),
+      r ? px(r.ask) : DASH,
+    ];
     const rows = [
       [name('我方报价', m.state === 'quoting' ? '' : '当前不挂单'), lvl(m.our_bid), DASH, lvl(m.our_ask)],
       [name('Predict 盘口', join(isNum(v.age_secs) ? ago(v.age_secs) : '没有数据', v.tradable === false ? '不可交易' : null)), lvl(v.bid), DASH, lvl(v.ask)],
-      [name('Polymarket', p ? join(ago(p.age_secs), m.poly_usable ? null : '不可用') : (m.poly_usable ? '没有数据' : '不可用')),
-        p ? px(p.bid) : DASH, p ? px(p.mid) : DASH, p ? px(p.ask) : DASH],
+      refRow('Polymarket', p, m.poly_usable),
+      ...(m.kalshi_configured || m.kalshi ? [refRow('Kalshi', m.kalshi, m.kalshi_usable)] : []),
       [name('公允价', isNum(m.odds_age_secs) ? `赔率 ${ago(m.odds_age_secs)}` : '没有赔率'), DASH, px(fair), DASH],
     ];
     const caption = join(
       m.anchored === true ? '公允价来自锐庄锚' : m.anchored === false ? '没有锐庄锚，按多家公司中位数' : null,
       isNum(m.fair) && isNum(m.fused_fair) && Math.abs(m.fair - m.fused_fair) >= 0.0005
-        ? `外部共识 ${px(m.fair)}，加 Polymarket 漂移修正后 ${px(m.fused_fair)}` : null,
-      v.tradable === false && v.reason ? `Predict 交易状态：${v.reason}` : null);
+        ? `外部共识 ${px(m.fair)}，参考市场保护性调整后 ${px(m.fused_fair)}` : null,
+      v.tradable === false && v.reason ? `Predict 交易状态：${v.reason}` : null,
+      (p || m.kalshi) ? '参考市场中间一栏是参考价：吃掉每侧前一段挂单的均价（不是最近成交价，挂一两股的小单推不动它）' : null);
     return h('div', null,
       table(['', '买价', '中间 / 公允', '卖价'], rows, [1, 2, 3]),
       caption ? h('div', { class: 'caption', text: caption }) : null);

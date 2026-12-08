@@ -4,6 +4,7 @@
 //! - [`manual`]：手动赔率文件（从比价网站读数后写入，保存即生效；电竞没有 API 时的过渡方案）
 //! - [`polymarket`]：Polymarket 市场频道 WebSocket（只读，实时参考价）+ Gamma 查 token/开赛时间
 
+pub mod kalshi;
 pub mod manual;
 pub mod odds_api;
 pub mod polymarket;

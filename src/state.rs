@@ -32,7 +32,10 @@ pub struct SavedMarket {
     /// 当前锚（赔率指纹）和它的漂移基准：锚点时刻与当时的 Polymarket 参考价
     pub anchor_fp: Option<u64>,
     pub anchor_ref_time: Option<DateTime<Utc>>,
+    /// 旧版字段：锚定时刻的 Polymarket 参考价（新版见 anchor_ref_values）
     pub anchor_ref_value: Option<f64>,
+    /// 锚定时刻各参考市场的确认价（"polymarket" / "kalshi" → 价格）
+    pub anchor_ref_values: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -4,11 +4,13 @@
 //! 1. 熔断（粘滞，需人工确认后重启）→ 一次性告警（先启动冷却，任何提前返回都不会吞掉它）
 //!    → 阶段（未开盘 / 已截止）→ 新闻窗口
 //! 2. 外部赔率锚是否存在、是否过期（过期上限随阶段收紧）
-//! 3. Poly 校验：
-//!    - 锚与 Poly 偏差 ≥ `basis_halt` → 熔断（疑似映射/结算规则错配，或 A/B 方向搞反）
-//!    - 新锚到来时，偏差相对历史均值突变 ≥ `basis_jump` → 冷却（Poly 暂不可用时延后到可用再检查）
-//!    - Poly 自锚定时刻以来漂移 ≥ `drift_cancel` → 全撤，等赔率刷新
-//!    - 漂移较小时：公允价 += β × 漂移（锚低频、Poly 实时，补上锚的延迟）
+//! 3. 参考市场（Polymarket、Kalshi）校验。只用盘口的冲击价，从不用成交价：
+//!    - 所有参考市场都和锚相差 ≥ `basis_halt`，且持续一段时间 → 熔断（疑似映射/结算规则错配，
+//!      或 A/B 方向搞反）；只有部分参考市场偏离 → 忽略那几个（可能被操纵、过期或配错）
+//!    - 新锚到来时，偏差相对历史均值突变 ≥ `basis_jump` → 冷却（参考市场暂不可用时延后到可用再检查）
+//!    - 任一参考市场自锚定时刻以来漂移 ≥ `drift_cancel` → 全撤，等赔率刷新
+//!    - 漂移较小时：默认（`ref_mode = defensive`）只做保护性调整——涨了只抬卖价、跌了只压买价；
+//!      `symmetric` 才两边一起移，且只用已确认（时间中位数）、各参考市场方向一致的部分
 //! 4. 自家盘口（Predict）校验：中间价与公允价偏差 ≥ `basis_halt` → 撤单；
 //!    若与 1 − 公允价 接近 → 熔断（token / 订单簿方向疑似配反）
 //! 5. 半价差 = 基础 + 离散度 + 漂移 + 偏差 + 过期 + 无锚 + 无 Poly + 毒性，再乘阶段系数
@@ -20,12 +22,24 @@
 //!    方案里带每侧的硬上限，对账时旧单剩余量超过它也必须撤
 
 use super::schedule::Phase;
-use crate::pricing::book::RefSignal;
+use crate::pricing::book::{RefSignal, RefSource};
 use crate::pricing::consensus::FairValue;
 use crate::risk::RiskView;
 use crate::types::{Top, ceil_tick, floor_tick};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+
+/// 参考市场的价格变动怎么用到报价上。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RefMode {
+    /// 只做保护性调整（默认）：参考价涨了只抬高卖价、跌了只压低买价。有人在 Poly / Kalshi
+    /// 上挂单拉抬或打压，最多让我们报得更保守（少成交），不可能让他拿到更好的价格
+    #[default]
+    Defensive,
+    /// 两边一起平移（成交更多）：只用已确认的（时间中位数）、多个参考市场方向一致的漂移
+    Symmetric,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -73,6 +87,8 @@ pub struct QuoterConfig {
     pub basis_jump: f64,
     pub basis_halt: f64,
     pub basis_ewma_alpha: f64,
+    /// 参考市场（Polymarket / Kalshi）怎么影响报价，见 [`RefMode`]。默认 defensive。
+    pub ref_mode: RefMode,
     pub require_poly: bool,
     pub cooldown_secs: i64,
 
@@ -139,6 +155,7 @@ impl Default for QuoterConfig {
             basis_jump: 0.025,
             basis_halt: 0.10,
             basis_ewma_alpha: 0.3,
+            ref_mode: RefMode::Defensive,
             require_poly: false,
             cooldown_secs: 60,
             venue_check_max_spread: 0.10,
@@ -167,10 +184,8 @@ pub struct QuoteInputs {
     pub fair: Option<FairValue>,
     /// 锚的序号：赔率真正变化（或按期重新定基）时 +1。
     pub anchor_seq: u64,
-    /// 当前 Poly 信号（引擎已剔除过期/不可用的）。
-    pub poly_now: Option<RefSignal>,
-    /// 锚定时刻的 Poly 微观价格（漂移基准）。
-    pub poly_at_anchor: Option<f64>,
+    /// 参考市场（引擎已剔除断线、过期、标记不可用的）。
+    pub refs: Vec<RefInput>,
     /// 自家盘口完整视图（含自己的挂单）：用于防吃单。宁可多看到流动性，也不能漏看。
     pub venue_raw: Top,
     /// 自家盘口里“别人”的最优价（扣掉自己的挂单和刚撤掉的影子单）：用于只让一个 tick、方向校验。
@@ -180,6 +195,18 @@ pub struct QuoteInputs {
     pub toxicity_penalty: f64,
     /// 一次性告警（扫单、markout 跌破阈值）→ 触发冷却。
     pub alarm: Option<String>,
+}
+
+/// 一个参考市场的输入。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RefInput {
+    pub source: RefSource,
+    /// 最新一帧（冲击价、深度、价差）
+    pub latest: RefSignal,
+    /// 确认价：最近一段时间按时长加权的中位数（还没有时为 None）
+    pub confirmed: Option<f64>,
+    /// 锚定时刻的确认价（漂移基准）
+    pub at_anchor: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -277,6 +304,37 @@ pub struct Quoter {
     halted: Option<String>,
     /// 自家盘口“像是配反了”的连续观察：(第一次看到的时间, 连续次数)。
     flip_seen: Option<(DateTime<Utc>, u32)>,
+    /// 所有参考市场都和锚差很多的连续观察：(第一次看到的时间, 连续次数)。
+    basis_seen: Option<(DateTime<Utc>, u32)>,
+}
+
+/// 参考市场和锚严重不符要持续这么久、看到这么多次才熔断（之前只撤单）：
+/// 有人短时间把参考市场推开，最多让我们暂停报价，不会让我们熔断到人工处理。
+const BASIS_CONFIRM_COUNT: u32 = 3;
+const BASIS_CONFIRM_SECS: i64 = 30;
+
+/// 计算中的一个参考市场。
+struct RefCalc {
+    label: &'static str,
+    p0: f64,
+    latest: f64,
+    confirmed: f64,
+    basis: f64,
+    raw_drift: f64,
+    conf_drift: f64,
+}
+
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    let n = v.len();
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        0.5 * (v[n / 2 - 1] + v[n / 2])
+    })
 }
 
 /// 疑似 A/B 配反要连续看到这么多次、跨越这么久才熔断（之前只撤单）。
@@ -299,6 +357,7 @@ impl Quoter {
             cooldown_reason: String::new(),
             halted: None,
             flip_seen: None,
+            basis_seen: None,
         }
     }
 
@@ -358,77 +417,174 @@ impl Quoter {
             ));
         }
 
-        let mut fair = fv.p;
+        let fair = fv.p;
         let mut extra = 0.0;
         let mut notes = Vec::new();
+        // 参考市场对买价 / 卖价中心的调整（默认只做保护性调整，见 RefMode）
+        let mut bid_shift = 0.0;
+        let mut ask_shift = 0.0;
 
-        let poly = x.poly_now.filter(|s| c.poly_signal_ok(s));
-        match poly {
-            Some(sig) => {
-                let p0 = x.poly_at_anchor.unwrap_or(sig.micro);
-                let basis = fv.p - p0;
-                if basis.abs() >= c.basis_halt {
-                    let flipped = ((1.0 - fv.p) - p0).abs();
+        let mut refs: Vec<RefCalc> = x
+            .refs
+            .iter()
+            .filter(|r| c.poly_signal_ok(&r.latest))
+            .map(|r| {
+                let confirmed = r.confirmed.unwrap_or(r.latest.micro);
+                let p0 = r.at_anchor.unwrap_or(confirmed);
+                RefCalc {
+                    label: r.source.label(),
+                    p0,
+                    latest: r.latest.micro,
+                    confirmed,
+                    basis: fv.p - p0,
+                    raw_drift: r.latest.micro - p0,
+                    conf_drift: confirmed - p0,
+                }
+            })
+            .collect();
+        if refs.is_empty() {
+            self.basis_seen = None;
+            if c.require_poly {
+                return Decision::cancel(
+                    "参考市场（Polymarket / Kalshi）都不可用（断线/深度不足/价差过宽）",
+                );
+            }
+            extra += c.no_poly_extra;
+            notes.push("无可用参考市场，加宽".into());
+        } else {
+            // —— 锚与参考市场的偏差 ——
+            let far = |r: &RefCalc| r.basis.abs() >= c.basis_halt;
+            if refs.iter().all(far) {
+                // 所有参考市场都和锚差很多：多半是比赛映射 / 结算规则错了，或 A/B 方向搞反。
+                // 持续一段时间才熔断：短时间被人推开的价格只会让我们暂停
+                let (since, n) = match self.basis_seen {
+                    Some((t, n)) => (t, n + 1),
+                    None => (x.now, 1),
+                };
+                self.basis_seen = Some((since, n));
+                let r = refs
+                    .iter()
+                    .min_by(|a, b| a.basis.abs().total_cmp(&b.basis.abs()))
+                    .expect("非空");
+                let names = refs.iter().map(|r| r.label).collect::<Vec<_>>().join(" / ");
+                if n >= BASIS_CONFIRM_COUNT
+                    && x.now - since >= Duration::seconds(BASIS_CONFIRM_SECS)
+                {
+                    let flipped = ((1.0 - fv.p) - r.p0).abs();
                     let reason = if flipped < c.basis_jump {
                         format!(
-                            "锚 {:.3} 与 Poly {:.3} 相差 {:+.1}¢，而 1−锚 与 Poly 只差 {:.1}¢：疑似 A/B 方向搞反，熔断",
+                            "锚 {:.3} 与 {names} {:.3} 相差 {:+.1}¢，而 1−锚 只差 {:.1}¢（持续 {}s）：疑似 A/B 方向搞反，熔断",
                             fv.p,
-                            p0,
-                            basis * 100.0,
-                            flipped * 100.0
+                            r.p0,
+                            r.basis * 100.0,
+                            flipped * 100.0,
+                            (x.now - since).num_seconds()
                         )
                     } else {
                         format!(
-                            "锚 {:.3} 与 Poly {:.3} 相差 {:+.1}¢：疑似比赛映射或结算规则不一致（整场/单图、弃赛、加时），熔断",
+                            "锚 {:.3} 与 {names} {:.3} 相差 {:+.1}¢（持续 {}s）：疑似比赛映射或结算规则不一致（整场/单图、弃赛、加时），熔断",
                             fv.p,
-                            p0,
-                            basis * 100.0
+                            r.p0,
+                            r.basis * 100.0,
+                            (x.now - since).num_seconds()
                         )
                     };
                     self.halted = Some(reason.clone());
                     return Decision::halt(reason);
                 }
-                // 只有在 Poly 可用、真正做了检查之后才把这个锚标记为“已检查”
-                if x.anchor_seq != self.checked_anchor_seq {
-                    if let Some(b) = self.basis_ewma
-                        && (basis - b).abs() >= c.basis_jump
-                    {
-                        self.start_cooldown(
-                            x.now,
-                            format!(
-                                "锚与 Poly 的偏差突变 {:+.1}¢ → {:+.1}¢",
-                                b * 100.0,
-                                basis * 100.0
-                            ),
-                        );
-                    }
-                    self.basis_ewma = Some(match self.basis_ewma {
-                        None => basis,
-                        Some(b) => b + c.basis_ewma_alpha * (basis - b),
-                    });
-                    self.checked_anchor_seq = x.anchor_seq;
-                }
-                let drift = sig.micro - p0;
-                if drift.abs() >= c.drift_cancel {
-                    return Decision::cancel_refresh(format!(
-                        "Poly 自锚定后移动 {:+.1}¢，锚可能已过时，撤单等赔率刷新",
-                        drift * 100.0
-                    ));
-                }
-                fair += c.poly_beta * drift.clamp(-c.poly_max_adjust, c.poly_max_adjust);
-                extra += c.k_drift * drift.abs() + c.k_basis * basis.abs();
-                notes.push(format!(
-                    "poly micro={:.3} 漂移={:+.3} 偏差={:+.3}",
-                    sig.micro, drift, basis
+                return Decision::cancel(format!(
+                    "锚 {:.3} 与 {names} {:.3} 相差 {:+.1}¢（确认中 {n}/{BASIS_CONFIRM_COUNT}），暂不挂单",
+                    fv.p,
+                    r.p0,
+                    r.basis * 100.0
                 ));
             }
-            None => {
-                if c.require_poly {
-                    return Decision::cancel("Poly 参考不可用（断线/深度不足/价差过宽）");
+            self.basis_seen = None;
+            if refs.iter().any(far) {
+                // 只有部分参考市场和锚差很多：那几个可能被操纵、过期或配错，不用它们
+                for r in refs.iter().filter(|r| far(r)) {
+                    notes.push(format!(
+                        "{} 与锚相差 {:+.1}¢，其他参考市场正常：忽略 {}",
+                        r.label,
+                        r.basis * 100.0,
+                        r.label
+                    ));
                 }
-                extra += c.no_poly_extra;
-                notes.push("无可用 Poly 参考，加宽".into());
+                refs.retain(|r| !far(r));
             }
+            let basis = median(refs.iter().map(|r| r.basis).collect()).unwrap_or(0.0);
+            // 只有在参考市场可用、真正做了检查之后才把这个锚标记为“已检查”
+            if x.anchor_seq != self.checked_anchor_seq {
+                if let Some(b) = self.basis_ewma
+                    && (basis - b).abs() >= c.basis_jump
+                {
+                    self.start_cooldown(
+                        x.now,
+                        format!(
+                            "锚与参考市场的偏差突变 {:+.1}¢ → {:+.1}¢",
+                            b * 100.0,
+                            basis * 100.0
+                        ),
+                    );
+                }
+                self.basis_ewma = Some(match self.basis_ewma {
+                    None => basis,
+                    Some(b) => b + c.basis_ewma_alpha * (basis - b),
+                });
+                self.checked_anchor_seq = x.anchor_seq;
+            }
+            // —— 漂移 ——
+            // 任何一个参考市场大幅移动：撤单等赔率刷新（防守动作，被人推一下最多让我们暂停）
+            let worst = refs
+                .iter()
+                .max_by(|a, b| a.raw_drift.abs().total_cmp(&b.raw_drift.abs()))
+                .expect("非空");
+            let max_raw = worst.raw_drift.abs();
+            if max_raw >= c.drift_cancel {
+                return Decision::cancel_refresh(format!(
+                    "{} 自锚定后移动 {:+.1}¢，锚可能已过时，撤单等赔率刷新",
+                    worst.label,
+                    worst.raw_drift * 100.0
+                ));
+            }
+            let lim = |d: f64| d.clamp(-c.poly_max_adjust, c.poly_max_adjust);
+            match c.ref_mode {
+                RefMode::Defensive => {
+                    // 涨了只抬卖价、跌了只压买价：被人拉抬 / 打压，最多让我们报得更保守
+                    let up = refs.iter().map(|r| r.raw_drift).fold(0.0, f64::max);
+                    let down = refs.iter().map(|r| r.raw_drift).fold(0.0, f64::min);
+                    ask_shift = c.poly_beta * lim(up);
+                    bid_shift = c.poly_beta * lim(down);
+                }
+                RefMode::Symmetric => {
+                    // 两边一起移：只用已确认的、所有参考市场方向一致的那部分
+                    let d = if refs.iter().all(|r| r.conf_drift > 0.0) {
+                        refs.iter()
+                            .map(|r| r.conf_drift)
+                            .fold(f64::INFINITY, f64::min)
+                    } else if refs.iter().all(|r| r.conf_drift < 0.0) {
+                        refs.iter()
+                            .map(|r| r.conf_drift)
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    } else {
+                        0.0
+                    };
+                    bid_shift = c.poly_beta * lim(d);
+                    ask_shift = bid_shift;
+                }
+            }
+            extra += c.k_drift * max_raw + c.k_basis * basis.abs();
+            notes.push(
+                refs.iter()
+                    .map(|r| {
+                        format!(
+                            "{} 参考 {:.3}（确认 {:.3}）漂移 {:+.3} 偏差 {:+.3}",
+                            r.label, r.latest, r.confirmed, r.raw_drift, r.basis
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("；"),
+            );
         }
 
         // 自家盘口方向/偏差校验（只用别人的单，且盘口不能太宽）
@@ -484,8 +640,10 @@ impl Quoter {
             }
             self.cooldown_until = None;
         }
-        // 融合 Poly 漂移后公允价可能越出 (0, 1)：截回来（之后的报价还受 min/max_price 约束）
-        let fair = fair.clamp(0.001, 0.999);
+        // 买价 / 卖价各自的中心（参考市场调整后）；越出 (0, 1) 的截回来（之后的报价还受 min/max_price 约束）
+        let fair_bid = (fair + bid_shift).clamp(0.001, 0.999);
+        let fair_ask = (fair + ask_shift).clamp(0.001, 0.999);
+        let fair = 0.5 * (fair_bid + fair_ask);
 
         // —— 半价差 ——
         let stale_pen = ((age - c.stale_grace_secs).max(0.0) / 60.0) * c.stale_per_min;
@@ -512,7 +670,8 @@ impl Quoter {
         // —— 库存偏斜 ——
         let net = x.risk.net;
         let inv = (net / c.max_net_shares.max(1e-9)).clamp(-1.0, 1.0);
-        let reservation = fair - c.max_skew * inv;
+        let skew = c.max_skew * inv;
+        let reservation = fair - skew;
 
         // —— 优势保护 ——
         // 只有整笔单都在减仓（不会越过零变成反向持仓）时才用较低的减仓门槛：
@@ -540,8 +699,8 @@ impl Quoter {
         } else {
             c.reduce_min_edge
         };
-        let bid_limit = floor_tick((reservation - h).min(fair - bid_edge), c.tick);
-        let ask_limit = ceil_tick((reservation + h).max(fair + ask_edge), c.tick);
+        let bid_limit = floor_tick((fair_bid - skew - h).min(fair_bid - bid_edge), c.tick);
+        let ask_limit = ceil_tick((fair_ask - skew + h).max(fair_ask + ask_edge), c.tick);
 
         // —— 盘口感知 ——
         let mut bid = bid_limit;
@@ -684,13 +843,13 @@ impl Quoter {
             half_spread: h,
             bid: bid_level,
             ask: ask_level,
-            bid_keep_max: fair
+            bid_keep_max: fair_bid
                 - if bid_increases {
                     keep
                 } else {
                     c.reduce_min_edge
                 },
-            ask_keep_min: fair
+            ask_keep_min: fair_ask
                 + if ask_increases {
                     keep
                 } else {
@@ -753,8 +912,7 @@ mod tests {
             blackout: None,
             fair: Some(fv(p, 10)),
             anchor_seq: 1,
-            poly_now: None,
-            poly_at_anchor: None,
+            refs: vec![],
             venue_raw: Top::default(),
             venue_top: Top::default(),
             risk: RiskView::unlimited(&Position::default()),
@@ -766,6 +924,24 @@ mod tests {
     fn with_net(mut x: QuoteInputs, net: f64) -> QuoteInputs {
         x.risk = RiskView::unlimited(&pos_net(net));
         x
+    }
+
+    /// 一个参考市场输入（确认价默认等于最新价）。
+    fn rref(source: RefSource, sig: RefSignal, at_anchor: Option<f64>) -> RefInput {
+        RefInput {
+            source,
+            latest: sig,
+            confirmed: Some(sig.micro),
+            at_anchor,
+        }
+    }
+
+    /// 设置（或去掉）Polymarket 参考。
+    fn set_poly(x: &mut QuoteInputs, sig: Option<RefSignal>, at_anchor: Option<f64>) {
+        x.refs.retain(|r| r.source != RefSource::Polymarket);
+        if let Some(sig) = sig {
+            x.refs.push(rref(RefSource::Polymarket, sig, at_anchor));
+        }
     }
 
     fn poly(micro: f64) -> RefSignal {
@@ -905,15 +1081,18 @@ mod tests {
 
     #[test]
     fn poly_drift_adjusts_fair_then_cancels() {
-        let mut q = Quoter::new(QuoterConfig::default());
+        // 两边一起移的模式（symmetric）：公允价 += β × 漂移
+        let mut q = Quoter::new(QuoterConfig {
+            ref_mode: RefMode::Symmetric,
+            ..Default::default()
+        });
         let mut x = inputs(0.60);
-        x.poly_at_anchor = Some(0.58);
-        x.poly_now = Some(poly(0.60)); // 漂移 +2¢
+        set_poly(&mut x, Some(poly(0.60)), Some(0.58)); // 漂移 +2¢
         let p = plan(q.decide(&x));
         assert!(approx(p.fair, 0.60 + 0.8 * 0.02));
         // h = 0.015 + 0.005 + 0.5×0.02 + 0.25×0.02 = 0.035
         assert!(approx(p.half_spread, 0.035));
-        x.poly_now = Some(poly(0.615)); // 漂移 +3.5¢
+        set_poly(&mut x, Some(poly(0.615)), Some(0.58)); // 漂移 +3.5¢
         match q.decide(&x) {
             Decision::CancelAll {
                 refresh_anchor,
@@ -930,8 +1109,7 @@ mod tests {
         let mut x = inputs(0.60);
         let mut s = poly(0.70);
         s.depth_notional = 50.0;
-        x.poly_now = Some(s);
-        x.poly_at_anchor = Some(0.70);
+        set_poly(&mut x, Some(s), Some(0.70));
         let p = plan(q.decide(&x));
         assert!(approx(p.fair, 0.60));
     }
@@ -940,8 +1118,22 @@ mod tests {
     fn huge_basis_halts_and_detects_flip() {
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.70);
-        x.poly_now = Some(poly(0.30));
-        x.poly_at_anchor = Some(0.30);
+        set_poly(&mut x, Some(poly(0.30)), Some(0.30));
+        // 先撤单确认（防止被人短时间推开参考价就熔断到人工处理），持续 30 秒、3 次以上才熔断
+        for secs in [0, 15] {
+            let mut y = x.clone();
+            y.now = now() + Duration::seconds(secs);
+            match q.decide(&y) {
+                Decision::CancelAll {
+                    halt: false,
+                    reason,
+                    ..
+                } => assert!(reason.contains("确认中"), "{reason}"),
+                d => panic!("{d:?}"),
+            }
+        }
+        x.now = now() + Duration::seconds(31);
+        x.fair = Some(fv(0.70, -21));
         match q.decide(&x) {
             Decision::CancelAll {
                 halt: true, reason, ..
@@ -949,7 +1141,7 @@ mod tests {
             d => panic!("{d:?}"),
         }
         let mut y = inputs(0.70);
-        y.poly_now = Some(poly(0.70));
+        set_poly(&mut y, Some(poly(0.70)), None);
         assert!(matches!(
             q.decide(&y),
             Decision::CancelAll { halt: true, .. }
@@ -962,8 +1154,7 @@ mod tests {
     fn basis_jump_on_new_anchor_triggers_cooldown() {
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.60);
-        x.poly_at_anchor = Some(0.60);
-        x.poly_now = Some(poly(0.60));
+        set_poly(&mut x, Some(poly(0.60)), Some(0.60));
         assert!(matches!(q.decide(&x), Decision::Quote(_)));
         x.anchor_seq = 2;
         x.fair = Some(fv(0.64, 5));
@@ -980,16 +1171,15 @@ mod tests {
     fn basis_check_is_deferred_until_poly_is_available() {
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.60);
-        x.poly_at_anchor = Some(0.60);
-        x.poly_now = Some(poly(0.60));
+        set_poly(&mut x, Some(poly(0.60)), Some(0.60));
         assert!(matches!(q.decide(&x), Decision::Quote(_)));
         // 新锚到达时 Poly 恰好断线：不能跳过这个锚的突变检查
         x.anchor_seq = 2;
         x.fair = Some(fv(0.64, 5));
-        x.poly_now = None;
+        set_poly(&mut x, None, None);
         assert!(matches!(q.decide(&x), Decision::Quote(_)));
         // Poly 恢复：补做检查，发现突变 → 冷却
-        x.poly_now = Some(poly(0.60));
+        set_poly(&mut x, Some(poly(0.60)), Some(0.60));
         assert!(matches!(q.decide(&x), Decision::CancelAll { .. }));
     }
 
@@ -997,16 +1187,15 @@ mod tests {
     fn alarm_is_not_swallowed_by_early_cancel() {
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.60);
-        x.poly_at_anchor = Some(0.60);
         // 同一时刻：扫单告警 + Poly 漂移 4¢（提前返回）
         x.alarm = Some("扫单".into());
-        x.poly_now = Some(poly(0.64));
+        set_poly(&mut x, Some(poly(0.64)), Some(0.60));
         assert!(matches!(q.decide(&x), Decision::CancelAll { .. }));
         // 2 秒后 Poly 回到 2.8¢ 以内：仍在 60 秒冷却里
         x.alarm = None;
         x.now = now() + Duration::seconds(2);
         x.fair = Some(fv(0.60, 8));
-        x.poly_now = Some(poly(0.628));
+        set_poly(&mut x, Some(poly(0.628)), Some(0.60));
         match q.decide(&x) {
             Decision::CancelAll { reason, .. } => assert!(reason.contains("冷却"), "{reason}"),
             d => panic!("{d:?}"),
@@ -1204,8 +1393,7 @@ mod tests {
         // 公允 0.995 + Poly 上漂：融合后不能超过 1
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.995);
-        x.poly_now = Some(poly(0.999));
-        x.poly_at_anchor = Some(0.985);
+        set_poly(&mut x, Some(poly(0.999)), Some(0.985));
         if let Decision::Quote(p) = q.decide(&x) {
             assert!(p.fair < 1.0, "{}", p.fair);
         }
@@ -1226,5 +1414,104 @@ mod tests {
         let p = plan(Quoter::new(QuoterConfig::default()).decide(&inputs(0.47)));
         let b = p.bid.unwrap().price;
         assert_eq!(b, (b / 0.01).round() * 0.01);
+    }
+
+    // ───── 防操纵：参考市场只做保护性调整 / 交叉确认 ─────
+
+    #[test]
+    fn defensive_mode_never_moves_prices_toward_the_manipulator() {
+        let flat = {
+            let mut x = inputs(0.60);
+            set_poly(&mut x, Some(poly(0.60)), Some(0.60));
+            plan(Quoter::new(QuoterConfig::default()).decide(&x))
+        };
+        let quote = |p_now: f64, mode: RefMode| {
+            let mut x = inputs(0.60);
+            set_poly(&mut x, Some(poly(p_now)), Some(0.60));
+            plan(
+                Quoter::new(QuoterConfig {
+                    ref_mode: mode,
+                    ..Default::default()
+                })
+                .decide(&x),
+            )
+        };
+        let (fb, fa) = (flat.bid.unwrap().price, flat.ask.unwrap().price);
+        // 有人在 Poly 上把价格拉高 2¢：卖价抬高（不被便宜买走），买价绝不跟着抬（拉抬的人卖不到高价给我们）
+        let up = quote(0.62, RefMode::Defensive);
+        assert!(up.bid.unwrap().price <= fb + 1e-9, "{:?} vs {fb}", up.bid);
+        assert!(up.ask.unwrap().price > fa, "{:?} vs {fa}", up.ask);
+        assert!(up.bid_keep_max <= flat.bid_keep_max + 1e-9);
+        // 打压 2¢：买价压低，卖价绝不跟着降
+        let down = quote(0.58, RefMode::Defensive);
+        assert!(
+            down.ask.unwrap().price >= fa - 1e-9,
+            "{:?} vs {fa}",
+            down.ask
+        );
+        assert!(down.bid.unwrap().price < fb, "{:?} vs {fb}", down.bid);
+        assert!(down.ask_keep_min >= flat.ask_keep_min - 1e-9);
+        // 对照：两边一起移的模式下，拉抬会把买价也抬上去
+        let sym = quote(0.62, RefMode::Symmetric);
+        assert!(sym.bid.unwrap().price > up.bid.unwrap().price);
+    }
+
+    #[test]
+    fn one_off_reference_is_ignored_when_another_agrees_with_the_anchor() {
+        // Poly 被人推到 0.75（与锚差 15¢），Kalshi 仍在 0.60：不熔断、不用 Poly，照常报价
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.60);
+        x.refs = vec![
+            rref(RefSource::Polymarket, poly(0.75), Some(0.75)),
+            rref(RefSource::Kalshi, poly(0.60), Some(0.60)),
+        ];
+        let p = plan(q.decide(&x));
+        assert!(approx(p.fair, 0.60), "{}", p.fair);
+        assert!(
+            p.notes.iter().any(|n| n.contains("忽略 Poly")),
+            "{:?}",
+            p.notes
+        );
+        // 两个参考市场都和锚差很多：先撤单确认，持续后才熔断
+        let mut y = inputs(0.60);
+        y.refs = vec![
+            rref(RefSource::Polymarket, poly(0.75), Some(0.75)),
+            rref(RefSource::Kalshi, poly(0.74), Some(0.74)),
+        ];
+        assert!(matches!(
+            q.decide(&y),
+            Decision::CancelAll { halt: false, .. }
+        ));
+    }
+
+    #[test]
+    fn symmetric_mode_needs_confirmed_and_agreeing_drift() {
+        let cfg = QuoterConfig {
+            ref_mode: RefMode::Symmetric,
+            ..Default::default()
+        };
+        let fair_of = |refs: Vec<RefInput>| {
+            let mut x = inputs(0.60);
+            x.refs = refs;
+            plan(Quoter::new(cfg.clone()).decide(&x)).fair
+        };
+        // 刚冒出来的尖刺：最新 0.62，确认价还是 0.60 → 不移
+        let spike = RefInput {
+            confirmed: Some(0.60),
+            ..rref(RefSource::Polymarket, poly(0.62), Some(0.60))
+        };
+        assert!(approx(fair_of(vec![spike]), 0.60));
+        // 两个参考市场都确认上涨：取小的那个（0.01）
+        let both = vec![
+            rref(RefSource::Polymarket, poly(0.62), Some(0.60)),
+            rref(RefSource::Kalshi, poly(0.61), Some(0.60)),
+        ];
+        assert!(approx(fair_of(both), 0.60 + 0.8 * 0.01));
+        // 方向相反：不移
+        let split = vec![
+            rref(RefSource::Polymarket, poly(0.62), Some(0.60)),
+            rref(RefSource::Kalshi, poly(0.59), Some(0.60)),
+        ];
+        assert!(approx(fair_of(split), 0.60));
     }
 }

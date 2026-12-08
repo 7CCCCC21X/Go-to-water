@@ -24,8 +24,9 @@ use clap::{Parser, Subcommand};
 use prematch_mm::config::{AppConfig, Mode, PaperFillSource};
 use prematch_mm::dashboard;
 use prematch_mm::engine::{Engine, Event};
-use prematch_mm::feeds::{RefreshSignal, manual, odds_api, polymarket};
+use prematch_mm::feeds::{RefreshSignal, kalshi, manual, odds_api, polymarket};
 use prematch_mm::logging;
+use prematch_mm::pricing::book::RefSource;
 use prematch_mm::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
 use prematch_mm::pricing::devig::{DevigMethod, devig};
 use prematch_mm::risk::{Position, RiskView};
@@ -482,8 +483,7 @@ fn cmd_quote(args: QuoteArgs, schedule: String, config: Option<PathBuf>) -> Resu
             books: vec![],
         }),
         anchor_seq: 1,
-        poly_now: None,
-        poly_at_anchor: None,
+        refs: vec![],
         venue_raw: venue,
         venue_top: venue,
         risk: RiskView::unlimited(&pos),
@@ -781,6 +781,22 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
         ));
     }
 
+    // —— 参考市场怎么影响报价（防操纵）——
+    println!(
+        "  参考市场：Polymarket {}，Kalshi {}；只用盘口冲击价（每侧前 {:.0} USDT），从不用成交价；确认窗口 {}s；{}（最多 ±{:.1}¢）",
+        if cfg.polymarket.enabled { "开" } else { "关" },
+        if cfg.kalshi.enabled { "开" } else { "关" },
+        cfg.polymarket.impact_notional,
+        cfg.engine.reference_confirm.num_seconds(),
+        match cfg.quoter.ref_mode {
+            prematch_mm::strategy::quoter::RefMode::Defensive =>
+                "只做保护性调整（涨只抬卖价、跌只压买价）",
+            prematch_mm::strategy::quoter::RefMode::Symmetric =>
+                "两边一起移（需确认且各参考市场方向一致）",
+        },
+        cfg.quoter.poly_max_adjust * 100.0
+    );
+
     // —— 手动赔率文件 ——
     let names: HashMap<String, manual::MarketNames> = cfg
         .active_markets()
@@ -869,6 +885,15 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
         });
         if cfg.polymarket.enabled && poly_ok {
             sources.push("polymarket".into());
+        }
+        let kalshi_ok = m.kalshi.as_ref().is_some_and(|k| {
+            [&k.ticker, &k.event].into_iter().any(|x| {
+                x.as_deref()
+                    .is_some_and(|v| !prematch_mm::config::is_placeholder(v))
+            })
+        });
+        if cfg.kalshi.enabled && kalshi_ok {
+            sources.push("kalshi".into());
         }
         let predict_ok = m
             .predict
@@ -1119,6 +1144,71 @@ async fn check_fetch(cfg: &AppConfig, now: chrono::DateTime<Utc>, issues: &mut V
                         }
                     }
                 }
+            }
+        }
+        if cfg.kalshi.enabled
+            && let Some(k) = &m.kalshi
+        {
+            match kalshi::client() {
+                Err(e) => println!("  Kalshi：{e:#}"),
+                Ok(http) => match kalshi::resolve(
+                    &http,
+                    &cfg.kalshi,
+                    k,
+                    &m.outcome_a,
+                    &m.outcome_b,
+                    m.draw_rule,
+                )
+                .await
+                {
+                    Err(e) => {
+                        println!("  ✗ Kalshi：{e:#}");
+                        issues.push(format!("{}：Kalshi 市场核对失败", m.id));
+                    }
+                    Ok(r) => {
+                        println!(
+                            "  Kalshi：事件 {}（{}）；A 队市场 {}{}；{}",
+                            r.event_ticker,
+                            r.names.join(" / "),
+                            r.a_ticker,
+                            r.b_ticker
+                                .as_deref()
+                                .map_or(String::new(), |b| format!("，B 队市场 {b}（两本合并）")),
+                            match &r.usable {
+                                Ok(()) => "正在交易".to_string(),
+                                Err(e) => e.clone(),
+                            }
+                        );
+                        if r.usable.is_err() {
+                            issues.push(format!("{}：Kalshi 市场不在交易", m.id));
+                        }
+                        let tickers: Vec<String> = std::iter::once(r.a_ticker.clone())
+                            .chain(r.b_ticker.clone())
+                            .collect();
+                        match kalshi::fetch_books(&http, &cfg.kalshi, &tickers).await {
+                            Ok(books) => {
+                                let book = kalshi::book_for(
+                                    books.get(&r.a_ticker).unwrap_or(&serde_json::Value::Null),
+                                    r.b_ticker.as_ref().and_then(|t| books.get(t)),
+                                    now,
+                                );
+                                match book.signal(cfg.kalshi.depth_band, cfg.kalshi.impact_notional)
+                                {
+                                    Some(sg) => println!(
+                                        "  Kalshi 盘口（A 计价）：买 {:.3} / 卖 {:.3}，参考价（冲击价）{:.3}，±{:.0}¢ 内较薄一侧 {:.0} USDT",
+                                        sg.bid,
+                                        sg.ask,
+                                        sg.micro,
+                                        cfg.kalshi.depth_band * 100.0,
+                                        sg.depth_notional
+                                    ),
+                                    None => println!("  Kalshi 盘口是空的（还没人挂单）"),
+                                }
+                            }
+                            Err(e) => println!("  Kalshi 盘口读取失败：{e}"),
+                        }
+                    }
+                },
             }
         }
     }
@@ -1583,6 +1673,7 @@ async fn cmd_run(
                                 if let Err(reason) = &r.usable {
                                     warn!(market = %m.id, "Polymarket 参考不可用：{reason}");
                                     let _ = ev_tx.send(Event::ReferenceStatus {
+                                        source: RefSource::Polymarket,
                                         market: m.id.clone(),
                                         usable: false,
                                         reason: reason.clone(),
@@ -1644,6 +1735,86 @@ async fn cmd_run(
             cfg.polymarket.clone(),
             slugs,
             ev_tx.clone(),
+        ));
+    }
+
+    // Kalshi：核对每场的市场（ticker 存在、队名对得上），然后批量轮询订单簿
+    if cfg.kalshi.enabled {
+        let (ksub_tx, ksub_rx) = mpsc::unbounded_channel::<kalshi::KalshiSub>();
+        let mut ksubs: Vec<kalshi::KalshiSub> = Vec::new();
+        let http = kalshi::client()?;
+        let resolve = async {
+            for m in cfg.active_markets() {
+                let Some(k) = &m.kalshi else { continue };
+                let filled = |x: &Option<String>| {
+                    x.as_deref()
+                        .is_some_and(|v| !prematch_mm::config::is_placeholder(v))
+                };
+                if !filled(&k.ticker) && !filled(&k.event) {
+                    continue;
+                }
+                match kalshi::resolve(
+                    &http,
+                    &cfg.kalshi,
+                    k,
+                    &m.outcome_a,
+                    &m.outcome_b,
+                    m.draw_rule,
+                )
+                .await
+                {
+                    Ok(r) => {
+                        info!(
+                            market = %m.id,
+                            a = %r.a_ticker,
+                            b = r.b_ticker.as_deref().unwrap_or("-"),
+                            "Kalshi 市场核对通过"
+                        );
+                        if let Err(reason) = &r.usable {
+                            warn!(market = %m.id, "Kalshi 参考不可用：{reason}");
+                            let _ = ev_tx.send(Event::ReferenceStatus {
+                                market: m.id.clone(),
+                                source: RefSource::Kalshi,
+                                usable: false,
+                                reason: reason.clone(),
+                            });
+                        }
+                        ksubs.push(kalshi::KalshiSub {
+                            market: m.id.clone(),
+                            a_ticker: r.a_ticker,
+                            b_ticker: r.b_ticker,
+                        });
+                    }
+                    Err(e) => {
+                        warn!(market = %m.id, "Kalshi 市场核对失败（后台继续重试）：{e:#}");
+                        tokio::spawn(kalshi::resolve_later(
+                            cfg.kalshi.clone(),
+                            m.id.clone(),
+                            k.clone(),
+                            m.outcome_a.clone(),
+                            m.outcome_b.clone(),
+                            m.draw_rule,
+                            ev_tx.clone(),
+                            ksub_tx.clone(),
+                        ));
+                    }
+                }
+            }
+        };
+        if or_shutdown(&mut shutdown, resolve).await.is_none() {
+            warn!("启动期间收到退出信号：还没挂任何单，直接退出");
+            return Ok(());
+        }
+        tokio::spawn(kalshi::watch(
+            cfg.kalshi.clone(),
+            ksubs.clone(),
+            ev_tx.clone(),
+        ));
+        tokio::spawn(kalshi::run(
+            cfg.kalshi.clone(),
+            ksubs,
+            ev_tx.clone(),
+            ksub_rx,
         ));
     }
 
@@ -1777,9 +1948,16 @@ async fn cmd_run(
         let mut reports = Vec::new();
         if let Some(p) = paper.as_mut() {
             match (&ev, fill_source) {
-                (Event::Reference { market, top, .. }, PaperFillSource::Reference) => {
-                    reports.extend(p.on_book(market, top, now))
-                }
+                // 模拟盘按 Polymarket 的盘口撮合（Kalshi 只作参考价，不用来模拟成交）
+                (
+                    Event::Reference {
+                        market,
+                        source: RefSource::Polymarket,
+                        top,
+                        ..
+                    },
+                    PaperFillSource::Reference,
+                ) => reports.extend(p.on_book(market, top, now)),
                 (Event::VenueBook { market, book }, PaperFillSource::Venue) => {
                     reports.extend(p.on_book(market, &book.top(), now))
                 }

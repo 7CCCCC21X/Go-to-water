@@ -80,6 +80,10 @@ pub struct EngineConfig {
     /// 锚的赔率持续不变、且一直被数据源确认时，多久之后把 Poly 漂移的基准移到当前。
     #[serde(with = "dur")]
     pub drift_rebase_after: Duration,
+    /// 参考市场（Polymarket / Kalshi）的确认窗口：用这段时间内按时长加权的中位数当“确认价”。
+    /// 持续不到一半窗口的价格（挂一下就撤的诱导单）不会被确认。0 = 不确认（直接用最新价）
+    #[serde(with = "dur")]
+    pub reference_confirm: Duration,
     /// 状态摘要打印间隔。
     #[serde(with = "dur")]
     pub status_every: Duration,
@@ -112,6 +116,7 @@ impl Default for EngineConfig {
             reject_backoff_max: Duration::seconds(60),
             settle_grace: Duration::seconds(20),
             drift_rebase_after: Duration::minutes(15),
+            reference_confirm: Duration::seconds(20),
             status_every: Duration::seconds(30),
             state_file: None,
             paper_fee_rate: 0.0,
@@ -224,6 +229,8 @@ pub struct PolymarketConfig {
     pub gamma_url: String,
     /// 计算深度时，中间价上下各取多少。
     pub depth_band: f64,
+    /// 参考价 = 每侧吃掉前这么多 USDT 挂单的加权均价的中点（冲击价）。最前面的小单推不动它。
+    pub impact_notional: f64,
     #[serde(with = "dur")]
     pub ping_every: Duration,
     /// 多久重新查一次 Gamma（开赛时间、是否关闭/停止接单）。
@@ -238,8 +245,41 @@ impl Default for PolymarketConfig {
             ws_url: "wss://ws-subscriptions-clob.polymarket.com/ws/market".into(),
             gamma_url: "https://gamma-api.polymarket.com".into(),
             depth_band: 0.03,
+            impact_notional: 50.0,
             ping_every: Duration::seconds(5),
             gamma_recheck_every: Duration::minutes(10),
+        }
+    }
+}
+
+/// Kalshi 参考市场（只读公开行情，不需要账户）。接口格式已对照官方文档 docs.kalshi.com
+/// 和真实返回核对（2026-12-08）：价格是美元字符串，订单簿只给 YES / NO 两边的买单。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KalshiConfig {
+    pub enabled: bool,
+    /// 官方推荐 https://external-api.kalshi.com/trade-api/v2（也支持 https://api.elections.kalshi.com/trade-api/v2）
+    pub base_url: String,
+    /// 拉订单簿的间隔（所有市场一次批量请求）。
+    #[serde(with = "dur")]
+    pub poll_every: Duration,
+    /// 多久重新查一次市场状态（是否还在交易）。
+    #[serde(with = "dur")]
+    pub recheck_every: Duration,
+    pub depth_band: f64,
+    /// 同 polymarket.impact_notional。
+    pub impact_notional: f64,
+}
+
+impl Default for KalshiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "https://external-api.kalshi.com/trade-api/v2".into(),
+            poll_every: Duration::seconds(3),
+            recheck_every: Duration::minutes(10),
+            depth_band: 0.03,
+            impact_notional: 50.0,
         }
     }
 }
@@ -369,6 +409,22 @@ pub struct MarketPolymarket {
     pub outcome_a_name: Option<String>,
 }
 
+/// 这场比赛在 Kalshi 上的市场。Kalshi 每场比赛是一个事件，里面每支队伍一个市场（YES = 该队赢）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MarketKalshi {
+    /// 市场 ticker，例如 KXCS2GAME-26DEC081300WBTAVP-VP。用 A 队的市场（YES = A 赢）；
+    /// 填成 B 队的也行，程序按队名自动换算
+    #[serde(default)]
+    pub ticker: Option<String>,
+    /// 或者只填事件 ticker（例如 KXCS2GAME-26DEC081300WBTAVP），按队名自动找 A 队的市场
+    #[serde(default)]
+    pub event: Option<String>,
+    /// Kalshi 上 A 队的名字（默认用 outcome_a）
+    #[serde(default)]
+    pub outcome_a_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct MarketOddsApi {
@@ -448,6 +504,8 @@ pub struct MarketConfig {
     #[serde(default)]
     pub polymarket: Option<MarketPolymarket>,
     #[serde(default)]
+    pub kalshi: Option<MarketKalshi>,
+    #[serde(default)]
     pub odds_api: Option<MarketOddsApi>,
     #[serde(default)]
     pub predict: Option<MarketPredict>,
@@ -510,6 +568,7 @@ pub struct AppConfig {
     pub odds_api: OddsApiConfig,
     pub manual_odds: ManualOddsConfig,
     pub polymarket: PolymarketConfig,
+    pub kalshi: KalshiConfig,
     pub predict: PredictConfig,
     pub selection: SelectionConfig,
     pub markets: Vec<MarketConfig>,
@@ -696,6 +755,33 @@ impl AppConfig {
         if !(pm.depth_band.is_finite() && pm.depth_band > 0.0 && pm.depth_band <= 0.5) {
             bail!("polymarket.depth_band 必须在 (0, 0.5]");
         }
+        if !(pm.impact_notional.is_finite() && pm.impact_notional > 0.0) {
+            bail!("polymarket.impact_notional 必须是正数（USDT）");
+        }
+        let k = &self.kalshi;
+        if !(k.depth_band.is_finite() && k.depth_band > 0.0 && k.depth_band <= 0.5) {
+            bail!("kalshi.depth_band 必须在 (0, 0.5]");
+        }
+        if !(k.impact_notional.is_finite() && k.impact_notional > 0.0) {
+            bail!("kalshi.impact_notional 必须是正数（USDT）");
+        }
+        positive("kalshi.poll_every", k.poll_every)?;
+        positive("kalshi.recheck_every", k.recheck_every)?;
+        if self.engine.reference_confirm < Duration::zero()
+            || self.engine.reference_confirm > Duration::minutes(10)
+        {
+            bail!("engine.reference_confirm 必须在 0 到 10 分钟之间");
+        }
+        for m in &self.markets {
+            if let Some(kx) = &m.kalshi
+                && kx.ticker.as_deref().is_none_or(is_placeholder)
+                && kx.event.as_deref().is_none_or(is_placeholder)
+                && m.enabled != Some(false)
+                && self.kalshi.enabled
+            {
+                bail!("市场 {} 的 [markets.kalshi] 要填 ticker 或 event", m.id);
+            }
+        }
         let rc = &self.reconcile;
         if !(rc.size_tolerance >= 0.0 && rc.size_tolerance < 1.0 && rc.price_tolerance_ticks >= 0.0)
         {
@@ -877,6 +963,41 @@ impl AppConfig {
             } else {
                 "没有设置 engine.state_file：重启后熔断状态和已实现盈亏不会保留".into()
             });
+        }
+        // 参考市场（Polymarket / Kalshi）被人操纵的风险
+        if self.quoter.ref_mode == crate::strategy::quoter::RefMode::Symmetric {
+            w.push(format!(
+                "quoter.ref_mode = \"symmetric\"：参考市场的价格可以把买卖价两边一起推（最多 ±{:.1}¢），有人在 Poly / Kalshi 上挂单拉抬或打压时可能被利用；默认 defensive 只做保护性调整",
+                self.quoter.poly_max_adjust * 100.0
+            ));
+        }
+        if self.engine.reference_confirm < Duration::seconds(10) {
+            w.push(format!(
+                "engine.reference_confirm = {}s：确认窗口太短，挂一下就撤的诱导单也会被当成真实价格（建议 ≥ 20s）",
+                self.engine.reference_confirm.num_seconds()
+            ));
+        }
+        if self.quoter.poly_max_adjust > 0.03 {
+            w.push(format!(
+                "quoter.poly_max_adjust = {:.1}¢：参考市场对报价的影响上限偏大",
+                self.quoter.poly_max_adjust * 100.0
+            ));
+        }
+        for (name, n) in [
+            ("polymarket", self.polymarket.impact_notional),
+            ("kalshi", self.kalshi.impact_notional),
+        ] {
+            if n < 20.0 {
+                w.push(format!(
+                    "{name}.impact_notional = {n} USDT：参考价只看很少的挂单，容易被小单推动（建议 ≥ 50）"
+                ));
+            }
+        }
+        if !self.kalshi.enabled && self.active_markets().any(|m| m.kalshi.is_some()) {
+            w.push(
+                "有市场配了 [markets.kalshi]，但 [kalshi] enabled = false：不会拉 Kalshi 行情"
+                    .into(),
+            );
         }
         for m in self.active_markets() {
             if !m.settlement_verified {

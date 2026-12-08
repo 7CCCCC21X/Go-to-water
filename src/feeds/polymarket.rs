@@ -15,7 +15,7 @@
 use super::normalize_name;
 use crate::config::PolymarketConfig;
 use crate::engine::Event;
-use crate::pricing::book::L2Book;
+use crate::pricing::book::{L2Book, RefSource};
 use crate::selection::PolyMeta;
 use crate::types::{MarketId, QuoteSide};
 use anyhow::{Context, Result, anyhow, bail};
@@ -387,6 +387,7 @@ pub async fn run(
             if ev_tx
                 .send(Event::ReferenceDown {
                     market: s.market.clone(),
+                    source: RefSource::Polymarket,
                 })
                 .is_err()
             {
@@ -469,7 +470,7 @@ async fn session(
                             // 连接健康：盘口静止不代表数据过期
                             for ms in market_of.values() {
                                 for m in ms {
-                                    let _ = ev_tx.send(Event::ReferenceAlive { market: m.clone() });
+                                    let _ = ev_tx.send(Event::ReferenceAlive { market: m.clone(), source: RefSource::Polymarket });
                                 }
                             }
                             continue;
@@ -483,7 +484,8 @@ async fn session(
                             for market in markets {
                                 let ev = Event::Reference {
                                     market: market.clone(),
-                                    signal: book.signal(cfg.depth_band),
+                                    source: RefSource::Polymarket,
+                                    signal: book.signal(cfg.depth_band, cfg.impact_notional),
                                     top: book.top(),
                                 };
                                 if ev_tx.send(ev).is_err() {
@@ -558,6 +560,7 @@ pub async fn resolve_later(
                     Err(e) => (false, e.clone()),
                 };
                 let _ = ev_tx.send(Event::ReferenceStatus {
+                    source: RefSource::Polymarket,
                     market: market.clone(),
                     usable,
                     reason,
@@ -618,6 +621,7 @@ pub async fn gamma_watch(
                     };
                     if ev_tx
                         .send(Event::ReferenceStatus {
+                            source: RefSource::Polymarket,
                             market: market.clone(),
                             usable,
                             reason,
@@ -819,6 +823,20 @@ mod tests {
             serde_json::from_str(r#"{"outcomes":"[\"A\",\"B\"]","clobTokenIds":"[\"1\",\"2\"]"}"#)
                 .unwrap();
         assert!(parse_gamma_market(&bare).usable().is_err());
+    }
+
+    #[test]
+    fn trade_prints_never_touch_the_book() {
+        // 成交价一笔小单就能打出来：只用盘口，last_trade_price 消息必须被完全忽略
+        let mut b = books();
+        snapshot(&mut b);
+        let before = b[ASSET].signal(0.03, 50.0);
+        let trade = format!(
+            r#"{{"event_type":"last_trade_price","asset_id":"{ASSET}","market":"0x01","price":"0.99","size":"1","side":"BUY","timestamp":"2"}}"#
+        );
+        let touched = apply_message(&trade, &mut b, Utc::now()).unwrap();
+        assert!(touched.is_empty(), "成交消息不更新任何盘口");
+        assert_eq!(b[ASSET].signal(0.03, 50.0), before);
     }
 
     #[test]

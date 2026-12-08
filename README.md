@@ -1,6 +1,6 @@
 # prematch-mm：体育 / 电竞盘前做市（Rust）
 
-在 Predict.fun 上对“整场胜负”盘双边挂 post-only 限价单。博彩公司赔率（以锐庄为锚）去水后作为公允价，Polymarket 同场盘口作实时漂移修正和异常校验；开赛前按倒计时逐级收缩，截止前全撤。
+在 Predict.fun 上对“整场胜负”盘双边挂 post-only 限价单。博彩公司赔率（以锐庄为锚）去水后作为公允价，Polymarket 和 Kalshi 同场盘口作实时参考（只做保护性调整和异常校验，见[参考市场与防操纵](#参考市场polymarket--kalshi与防操纵)）；开赛前按倒计时逐级收缩，截止前全撤。
 
 > ⚠️ 这是交易软件，会用真钱下单。上线顺序：`devig` / `quote` 手动核对 → paper 模拟盘 → `--live --dry-run`（签名打码打印）→ 测试网（`chain_id = 97`）→ 主网小仓位。
 
@@ -126,6 +126,32 @@ docker build -t prematch-mm .
 docker run --rm -p 8080:8080 -v "$PWD/data:/data" -e PREMATCH_CONFIG_TOML="$(cat config.toml)" -e DASHBOARD_PASSWORD=换成你的长密码 prematch-mm
 ```
 
+## 参考市场（Polymarket / Kalshi）与防操纵
+
+报价的依据是博彩公司赔率（锚）。Polymarket 和 Kalshi 只作**参考**：发现锚过时、发现配错比赛或方向，以及在锚更新之间做小幅保护。有人可能在这两个市场上下单拉抬或打压价格，想把我们的报价带偏，所以程序这样防：
+
+| 防线 | 做法 |
+|---|---|
+| 不用成交价 | 只读盘口，`last_trade_price` 一类的成交消息完全忽略（一笔小单就能打出任意成交价） |
+| 小单推不动 | 参考价是**冲击价**：每侧吃掉前 `impact_notional`（默认 50）USDT 挂单的均价的中点。最前面挂一两股的“尘埃单”几乎没有影响；要推动它，就得真金白银地挂出几十上百 USDT 的单，而这些单随时会被别人成交 |
+| 只做保护性调整 | 默认 `ref_mode = "defensive"`：参考价涨了只抬高我们的卖价，跌了只压低买价。拉抬的人卖不到高价给我们，打压的人买不到低价，最多让我们报得更保守、少成交。`symmetric` 会让买卖价两边一起移、成交更多，但 `check` 会提示风险 |
+| 诱导单不算数 | `reference_confirm`（默认 20 秒）窗口内按时长加权的中位数才算“确认价”。漂移基准（锚定时刻的参考价）和 `symmetric` 下的平移都只用确认价；挂一下就撤（不到半个窗口）的单进不去 |
+| 两个市场互相印证 | 只有一个参考市场和锚差很多（≥ `basis_halt`）→ 忽略它，照常报价；所有参考市场都差很多、并持续 30 秒 → 才熔断（多半是比赛配错或 A/B 方向反了）。`symmetric` 下两个市场方向不一致就不平移 |
+| 最坏情况只是暂停 | 任一参考市场相对锚移动 ≥ `drift_cancel`（3¢）→ 撤单等赔率刷新。被人推一下最多让我们暂停报价，不会亏钱 |
+| 太薄、太宽、断线的不用 | 较薄一侧不足 `poly_min_depth`（100 USDT）、价差超过 `poly_max_spread`、超过 `poly_max_age` 没有数据或心跳 → 这个参考市场这一刻不参与 |
+
+`prematch-mm check` 会打印当前的参考市场设置，对有风险的设置（`symmetric`、确认窗口太短、调整上限太大、冲击金额太小）给出提示。
+
+**接 Kalshi**：在配置里 `[kalshi] enabled = true`，每场加
+
+```toml
+[markets.kalshi]
+event = "KXCS2GAME-26DEC081300WBTAVP"   # 事件 ticker；或者写某一队的市场 ticker = "…-VP"
+outcome_a_name = "Virtus.pro"            # Kalshi 上 A 队的名字（默认用 outcome_a）
+```
+
+Kalshi 每场比赛是一个事件，每支队伍一个市场（YES = 该队赢）。程序按队名找出两队的市场，把两本订单簿合成一本以 A 计价的簿（流动性分散在两个市场里）。电竞在 `KXCS2GAME`、`KXDOTA2GAME`、`KXLOLGAME`、`KXVALORANTGAME`、`KXR6GAME`、`KXCODGAME` 等系列里；有平局市场的事件（足球）只在 `draw_rule = "not_a"` 时可用。只读公开接口，不需要 Kalshi 账户或密钥；不登录的请求按 IP 限流，程序遇到 429 会自动退避。`prematch-mm check --fetch` 会联网核对 ticker、队名、是否在交易，并打印当前盘口和参考价。
+
 ## 按比赛等级挑比赛
 
 Polymarket 给每场电竞比赛标了等级：Gamma 接口里事件的 `eventMetadata.leagueTier`，**1 最高、5 最低**，同时有联赛（`league`）、赛季（`serie`）、阶段（`tournament`）。2026-12-07 实测：
@@ -201,7 +227,9 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | 金额计算 | 照官方 SDK；大数量与 Python 大整数结果一致（单元测试） |
 | The Odds API：`x-api-key` 头、盘口级 `last_update` 含义、`/v4/sports` 不计额度、错误码、额度重置 | 对照官方文档 the-odds-api.com |
 | Polymarket WS / Gamma | 照官方 Rust SDK（`polymarket_client_sdk_v2` 0.9.2）源码 |
-| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 210 个 |
+| Kalshi | 对照官方文档 docs.kalshi.com，并用真实接口核对（2026-12-08）：事件 / 市场结构、`orderbook_fp` 只给两边买单、未知 ticker 404 / 空簿、批量订单簿、限流；实际跑一场 CS2 比赛，两队市场合并后的盘口和参考价进入引擎和看板 |
+| 防操纵 | 单元测试：尘埃单不改变参考价和报价、挂一下就撤的诱导单不会成为漂移基准（关掉确认窗口时会，作对照）、拉抬只抬卖价不抬买价、一个参考市场被推开时被忽略、两边都偏离要持续 30 秒才熔断、成交消息不影响盘口 |
+| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 223 个 |
 | 比赛等级 / discover | 2026-12-07 用 Polymarket Gamma 真实数据核对：电竞事件都带 `eventMetadata.leagueTier`（未来 48 小时 66 场全有），按 slug 查市场的返回里也有；实盘程序跑两场真实比赛，1 级参与、4 级按 `max_tier = 3` 被排除；`discover --toml` 生成的配置能通过校验 |
 | 网页看板 | 单元测试（密码校验、每个路径都要密码、安全头、HTTP 端到端、快照内容、告警合并）；浏览器实测桌面 / 手机 / 深色三种布局、严格 CSP 下无报错、停掉程序后显示“连接中断” |
 | 容器镜像 | 本地 Docker 构建并运行：配置来自 `PREMATCH_CONFIG_TOML`、赔率文件在挂载的 `/data`、运行中更新赔率生效、JSON 日志、程序为 PID 1、SIGTERM 全撤后退出码 0 |
@@ -220,6 +248,6 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 ## 运行测试
 
 ```bash
-cargo test                                   # 210 个单元 / 集成测试
+cargo test                                   # 223 个单元 / 集成测试
 cargo clippy --all-targets -- -D warnings
 ```

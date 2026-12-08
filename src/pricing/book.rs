@@ -1,8 +1,12 @@
-//! 订单簿（L2）、微观价格（microprice）与时间序列缓存。
+//! 订单簿（L2）、参考价与时间序列缓存。
 //!
 //! 用在两处：
-//! - 参考盘口（Polymarket 同一结果的 token），算微观价格、深度和“自锚定以来的漂移”；
+//! - 参考盘口（Polymarket、Kalshi 同一结果的合约），算参考价、深度和“自锚定以来的漂移”；
 //! - 我们自己的挂单场所（Predict.fun），算“去掉自己挂单后”别人的最优价，用于防吃单和只让一个 tick。
+//!
+//! 防操纵：参考价从来不用成交价（最近成交价一笔小单就能打出来），而是用**冲击价**——
+//! 吃掉每侧前 N USDT 挂单的加权均价的中点。挂在最前面的一两股“尘埃单”几乎不影响它；
+//! 想把它推动 1¢，要真金白银地挂出 N USDT 量级的单，而这些单随时会被别人成交。
 
 use crate::types::{Level, QuoteSide, Top};
 use chrono::{DateTime, Duration, Utc};
@@ -176,21 +180,86 @@ impl L2Book {
         out
     }
 
-    pub fn signal(&self, depth_band: f64) -> Option<RefSignal> {
+    /// 参考信号。`impact_notional`：算冲击价时每侧吃掉多少 USDT（见模块说明）。
+    pub fn signal(&self, depth_band: f64, impact_notional: f64) -> Option<RefSignal> {
         let top = self.top();
         let (bid, ask) = (top.bid?, top.ask?);
         if bid.price >= ask.price {
             return None;
         }
+        let ib = self.impact_price(QuoteSide::Bid, impact_notional)?;
+        let ia = self.impact_price(QuoteSide::Ask, impact_notional)?;
         Some(RefSignal {
             bid: bid.price,
             ask: ask.price,
             mid: 0.5 * (bid.price + ask.price),
-            micro: microprice(bid, ask),
+            micro: 0.5 * (ib + ia),
             spread: ask.price - bid.price,
             depth_notional: self.depth_notional_within(depth_band),
             ts: self.updated_at?,
         })
+    }
+
+    /// 从最优价往外吃，累计到 `notional` USDT（买单按价格、卖单按 1−价格算钱）为止的加权均价。
+    /// 这一侧总共不够 `notional` 时，用现有的全部挂单。
+    pub fn impact_price(&self, side: QuoteSide, notional: f64) -> Option<f64> {
+        let levels: Box<dyn Iterator<Item = (&PriceKey, &f64)>> = match side {
+            QuoteSide::Bid => Box::new(self.bids.iter().rev()),
+            QuoteSide::Ask => Box::new(self.asks.iter()),
+        };
+        let cost = |p: f64| match side {
+            QuoteSide::Bid => p,
+            QuoteSide::Ask => 1.0 - p,
+        };
+        let target = notional.max(1e-9);
+        let (mut spent, mut shares, mut value) = (0.0, 0.0, 0.0);
+        for (k, size) in levels {
+            let p = unkey(*k);
+            let per = cost(p).max(1e-9);
+            let take = size.min((target - spent) / per);
+            if take <= 0.0 {
+                break;
+            }
+            spent += take * per;
+            shares += take;
+            value += take * p;
+            if spent >= target - 1e-9 {
+                break;
+            }
+        }
+        (shares > 0.0).then(|| value / shares)
+    }
+}
+
+/// 参考市场来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RefSource {
+    Polymarket,
+    Kalshi,
+}
+
+impl RefSource {
+    pub const ALL: [RefSource; 2] = [RefSource::Polymarket, RefSource::Kalshi];
+
+    /// 状态文件、日志字段里用的名字
+    pub fn key(self) -> &'static str {
+        match self {
+            RefSource::Polymarket => "polymarket",
+            RefSource::Kalshi => "kalshi",
+        }
+    }
+
+    /// 给人看的短名字
+    pub fn label(self) -> &'static str {
+        match self {
+            RefSource::Polymarket => "Poly",
+            RefSource::Kalshi => "Kalshi",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.key() == k)
     }
 }
 
@@ -200,7 +269,7 @@ pub struct RefSignal {
     pub bid: f64,
     pub ask: f64,
     pub mid: f64,
-    /// 按对侧挂单量加权的中间价：买盘厚 → 价格更可能上行 → 微观价格偏向卖价。
+    /// 参考价：冲击价中点（每侧吃掉前 N USDT 的加权均价的中点），不受最前面的小单影响。
     pub micro: f64,
     pub spread: f64,
     /// 中间价附近一定范围内的挂单名义金额（美元）。
@@ -214,6 +283,70 @@ pub fn microprice(bid: Level, ask: Level) -> f64 {
         return 0.5 * (bid.price + ask.price);
     }
     (ask.price * bid.size + bid.price * ask.size) / denom
+}
+
+/// 时间加权中位数：最近 `window` 时间里，每个价格按“它持续了多久”加权取中位数。
+/// 只持续了不到一半窗口的价格（例如挂一下就撤的诱导单）不可能成为中位数。
+#[derive(Debug, Clone)]
+pub struct TimeMedian {
+    buf: VecDeque<(DateTime<Utc>, f64)>,
+    window: Duration,
+}
+
+impl TimeMedian {
+    pub fn new(window: Duration) -> Self {
+        Self {
+            buf: VecDeque::new(),
+            window,
+        }
+    }
+
+    pub fn push(&mut self, t: DateTime<Utc>, v: f64) {
+        if !v.is_finite() || self.buf.back().is_some_and(|(last, _)| t < *last) {
+            return;
+        }
+        self.buf.push_back((t, v));
+        // 保留窗口开始前的最后一个点：它代表窗口开始时的价格
+        let start = t - self.window;
+        while self.buf.len() > 1 && self.buf[1].0 <= start {
+            self.buf.pop_front();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.clear();
+    }
+
+    /// 截至 `now` 的时间加权中位数。窗口为 0 时就是最新值。
+    pub fn value(&self, now: DateTime<Utc>) -> Option<f64> {
+        let last = self.buf.back()?;
+        if self.window <= Duration::zero() {
+            return Some(last.1);
+        }
+        let start = now - self.window;
+        let mut spans: Vec<(f64, f64)> = Vec::with_capacity(self.buf.len());
+        for (i, (t, v)) in self.buf.iter().enumerate() {
+            let from = (*t).max(start);
+            let to = self.buf.get(i + 1).map_or(now, |(n, _)| *n).max(from);
+            let secs = (to - from).num_milliseconds() as f64;
+            if secs > 0.0 {
+                spans.push((*v, secs));
+            }
+        }
+        if spans.is_empty() {
+            return Some(last.1);
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total: f64 = spans.iter().map(|(_, w)| w).sum();
+        let mut acc = 0.0;
+        for (v, w) in &spans {
+            acc += w;
+            if acc >= total / 2.0 {
+                return Some(*v);
+            }
+        }
+        spans.last().map(|(v, _)| *v)
+    }
 }
 
 /// 定长时间窗口的 (时间, 值) 序列，用来查“某个时刻的参考价”。
@@ -366,6 +499,55 @@ mod tests {
         thin.replace([(0.94, 1.0)], [(0.96, 250.0)], ts(0));
         let d = thin.depth_notional_within(0.03);
         assert!((d - 0.94).abs() < 1e-9, "{d}");
+    }
+
+    #[test]
+    fn impact_price_ignores_dust_at_the_top() {
+        // 真实盘口 0.50 / 0.52，每侧 200 股；有人在 0.60 挂了 1 股买单（尘埃单，想把价格往上带）
+        let mut b = L2Book::new();
+        b.replace([(0.60, 1.0), (0.50, 200.0)], [(0.62, 200.0)], ts(0));
+        let s = b.signal(0.03, 50.0).unwrap();
+        assert_eq!(s.bid, 0.60, "最优价确实被尘埃单改了");
+        // 冲击价：买侧 50 USDT 里只有 0.6 USDT 来自尘埃单
+        let ib = b.impact_price(QuoteSide::Bid, 50.0).unwrap();
+        assert!(ib < 0.502, "{ib}");
+        // 旧的“微观价格”会被这 1 股拉到 0.60 附近；冲击价中点基本不动
+        let mut clean = L2Book::new();
+        clean.replace([(0.50, 200.0)], [(0.62, 200.0)], ts(0));
+        let c = clean.signal(0.03, 50.0).unwrap();
+        assert!(
+            (s.micro - c.micro).abs() < 0.002,
+            "{} vs {}",
+            s.micro,
+            c.micro
+        );
+        // 一侧不够 N USDT：用现有的全部
+        let mut thin = L2Book::new();
+        thin.replace([(0.40, 10.0)], [(0.60, 10.0)], ts(0));
+        assert_eq!(thin.impact_price(QuoteSide::Bid, 50.0), Some(0.40));
+        assert!(L2Book::new().impact_price(QuoteSide::Ask, 50.0).is_none());
+    }
+
+    #[test]
+    fn time_median_ignores_short_spikes() {
+        let mut m = TimeMedian::new(Duration::seconds(20));
+        m.push(ts(0), 0.50);
+        // 诱导单把参考价推到 0.56，持续 8 秒后撤掉（不到窗口一半）
+        m.push(ts(30), 0.56);
+        m.push(ts(38), 0.50);
+        assert_eq!(m.value(ts(38)), Some(0.50));
+        assert_eq!(m.value(ts(34)), Some(0.50), "推上去 4 秒时还是 0.50");
+        // 真实变化：持续超过半个窗口才被确认
+        m.push(ts(60), 0.55);
+        assert_eq!(m.value(ts(65)), Some(0.50));
+        assert_eq!(m.value(ts(71)), Some(0.55));
+        // 盘口长时间不动：价格仍然有效（窗口开始前的点代表当时的价格）
+        assert_eq!(m.value(ts(600)), Some(0.55));
+        // 窗口为 0：就是最新值
+        let mut z = TimeMedian::new(Duration::zero());
+        z.push(ts(0), 0.4);
+        z.push(ts(1), 0.6);
+        assert_eq!(z.value(ts(1)), Some(0.6));
     }
 
     #[test]

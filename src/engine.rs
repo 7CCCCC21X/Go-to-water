@@ -16,12 +16,12 @@ use crate::dashboard::{
 };
 use crate::feeds::RefreshSignal;
 use crate::oms::{Action, OrderStatus, OwnOrder, ReconcileConfig, reconcile};
-use crate::pricing::book::{L2Book, RefSignal, SeriesBuffer};
+use crate::pricing::book::{L2Book, RefSignal, RefSource, SeriesBuffer, TimeMedian};
 use crate::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
 use crate::risk::{Execution, Position, RiskConfig, RiskView, committed_worst_case};
 use crate::selection::{PolyMeta, exclusion};
 use crate::state::{SavedMarket, SavedState, StateStore};
-use crate::strategy::quoter::{Decision, QuoteInputs, QuoteLevel, Quoter, QuoterConfig};
+use crate::strategy::quoter::{Decision, QuoteInputs, QuoteLevel, Quoter, QuoterConfig, RefInput};
 use crate::strategy::schedule::{
     Phase, ScheduleConfig, active_blackout, max_allowed_expiry, order_expiry,
 };
@@ -55,29 +55,33 @@ pub enum Event {
         source: String,
         start: DateTime<Utc>,
     },
-    /// 参考盘口（Polymarket，A 计价）更新。
+    /// 参考盘口（Polymarket / Kalshi，A 计价）更新。
     Reference {
         market: MarketId,
+        source: RefSource,
         signal: Option<RefSignal>,
         top: Top,
     },
     /// 参考连接仍然活着（收到心跳）：盘口静止不代表数据过期。
     ReferenceAlive {
         market: MarketId,
+        source: RefSource,
     },
     /// Polymarket 上这场比赛的等级信息（启动时和定期复查时发）。决定按等级挑选和报价参数。
     PolyMeta {
         market: MarketId,
         meta: PolyMeta,
     },
-    /// 参考市场可用性（例如 Gamma 显示已关闭 / 不再接单）。
+    /// 参考市场可用性（例如 Gamma / Kalshi 显示已关闭 / 不再交易）。
     ReferenceStatus {
         market: MarketId,
+        source: RefSource,
         usable: bool,
         reason: String,
     },
     ReferenceDown {
         market: MarketId,
+        source: RefSource,
     },
     /// 自家挂单场所的订单簿（A 计价；实盘时含自己的挂单）。
     VenueBook {
@@ -148,10 +152,8 @@ pub struct MarketState {
     anchor_fp: Option<u64>,
     /// 漂移基准时刻：赔率最近一次真正变化（或定期重新定基）的时间。
     anchor_ref_time: Option<DateTime<Utc>>,
-    pub ref_signal: Option<RefSignal>,
-    pub ref_series: SeriesBuffer,
-    ref_alive_at: Option<DateTime<Utc>>,
-    ref_usable: bool,
+    /// 参考市场（Polymarket、Kalshi）各自的状态。
+    pub refs: BTreeMap<RefSource, RefState>,
     pub venue_book: Option<L2Book>,
     venue_book_at: Option<DateTime<Utc>>,
     venue_tradable: bool,
@@ -181,6 +183,43 @@ pub struct MarketState {
     unknown_floor: f64,
     /// 重启前保存的持仓（实盘等链上持仓同步时对账用）。
     restored_position: Option<Position>,
+}
+
+/// 一个参考市场在一场比赛上的状态。
+#[derive(Debug, Clone)]
+pub struct RefState {
+    /// 最新一帧
+    pub signal: Option<RefSignal>,
+    /// 确认价的历史（锚定时刻的参考价从这里查）
+    pub series: SeriesBuffer,
+    /// 最近一段时间合格的参考价，算时间加权中位数（确认价）
+    confirm: TimeMedian,
+    alive_at: Option<DateTime<Utc>>,
+    usable: bool,
+}
+
+impl RefState {
+    fn new(window: Duration) -> Self {
+        Self {
+            signal: None,
+            series: SeriesBuffer::new(Duration::hours(12)),
+            confirm: TimeMedian::new(window),
+            alive_at: None,
+            usable: true,
+        }
+    }
+
+    /// 最后一次确认连接活着（数据或心跳）的时间。
+    fn alive(&self) -> Option<DateTime<Utc>> {
+        self.alive_at
+            .into_iter()
+            .chain(self.signal.map(|s| s.ts))
+            .max()
+    }
+
+    pub fn usable(&self) -> bool {
+        self.usable
+    }
 }
 
 /// 影子单保留时间。
@@ -594,10 +633,10 @@ impl Engine {
                     anchor_seq: 0,
                     anchor_fp: None,
                     anchor_ref_time: None,
-                    ref_signal: None,
-                    ref_series: SeriesBuffer::new(Duration::hours(12)),
-                    ref_alive_at: None,
-                    ref_usable: true,
+                    refs: RefSource::ALL
+                        .into_iter()
+                        .map(|s| (s, RefState::new(cfg.engine.reference_confirm)))
+                        .collect(),
                     venue_book: None,
                     venue_book_at: None,
                     venue_tradable: true,
@@ -667,13 +706,27 @@ impl Engine {
             if sm.unknown_exposure {
                 m.unknown_floor = max_event_loss;
             }
-            if let (Some(fp), Some(t), Some(v)) =
-                (sm.anchor_fp, sm.anchor_ref_time, sm.anchor_ref_value)
-            {
+            if let (Some(fp), Some(t)) = (sm.anchor_fp, sm.anchor_ref_time) {
                 // 漂移基准：新进程拿到同一组赔率（指纹相同）时沿用，重启前的漂移不会被抹掉
-                m.anchor_fp = Some(fp);
-                m.anchor_ref_time = Some(t);
-                m.ref_series.seed(t, v);
+                let mut values: Vec<(RefSource, f64)> = sm
+                    .anchor_ref_values
+                    .iter()
+                    .filter_map(|(k, v)| Some((RefSource::from_key(k)?, *v)))
+                    .collect();
+                if values.is_empty()
+                    && let Some(v) = sm.anchor_ref_value
+                {
+                    values.push((RefSource::Polymarket, v)); // 旧版状态文件
+                }
+                if !values.is_empty() {
+                    m.anchor_fp = Some(fp);
+                    m.anchor_ref_time = Some(t);
+                    for (src, v) in values {
+                        if let Some(st) = m.refs.get_mut(&src) {
+                            st.series.seed(t, v);
+                        }
+                    }
+                }
             }
             if sm.position.fills > 0 || sm.position.a.abs() > 1e-9 || sm.position.b.abs() > 1e-9 {
                 info!(
@@ -715,7 +768,19 @@ impl Engine {
                 (Some(_), _) => Some(now),
                 (None, _) => None,
             };
-            let anchor_ref_value = m.anchor_ref_time.and_then(|t| m.ref_series.reference_at(t));
+            let anchor_ref_values: BTreeMap<String, f64> = m
+                .anchor_ref_time
+                .map(|t| {
+                    m.refs
+                        .iter()
+                        .filter_map(|(src, st)| {
+                            Some((src.key().to_string(), st.series.reference_at(t)?))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let anchor_ref_value = anchor_ref_values.get(RefSource::Polymarket.key()).copied();
+            let has_ref = !anchor_ref_values.is_empty();
             out.markets.insert(
                 id.clone(),
                 SavedMarket {
@@ -723,9 +788,10 @@ impl Engine {
                     halted,
                     halted_at,
                     unknown_exposure: m.unknown_floor > 0.0,
-                    anchor_fp: m.anchor_fp.filter(|_| anchor_ref_value.is_some()),
-                    anchor_ref_time: m.anchor_ref_time.filter(|_| anchor_ref_value.is_some()),
+                    anchor_fp: m.anchor_fp.filter(|_| has_ref),
+                    anchor_ref_time: m.anchor_ref_time.filter(|_| has_ref),
                     anchor_ref_value,
+                    anchor_ref_values,
                 },
             );
         }
@@ -887,38 +953,52 @@ impl Engine {
             }
             Event::Reference {
                 market,
+                source,
                 signal,
                 top: _,
             } => {
+                let window = self.engine_cfg.reference_confirm;
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
                 if let Some(s) = signal
                     && s.ts > now + Duration::seconds(FUTURE_QUOTE_TOLERANCE_SECS)
                 {
-                    warn!(market = %market, ts = %s.ts, "参考盘口时间在未来，丢弃");
+                    warn!(market = %market, source = source.key(), ts = %s.ts, "参考盘口时间在未来，丢弃");
                     return;
                 }
-                if let (Some(new), Some(old)) = (signal, m.ref_signal)
+                let qcfg = m.quoter.cfg.clone();
+                let st = m
+                    .refs
+                    .entry(source)
+                    .or_insert_with(|| RefState::new(window));
+                if let (Some(new), Some(old)) = (signal, st.signal)
                     && new.ts < old.ts
                 {
-                    debug!(market = %market, "丢弃乱序的参考盘口");
+                    debug!(market = %market, source = source.key(), "丢弃乱序的参考盘口");
                     return;
                 }
-                m.ref_signal = signal;
-                m.ref_alive_at = Some(now);
-                // 只有能用来定价的信号才进漂移基准序列：参考市场标记不可用、盘口太薄或太宽时
-                // 的价格不能当作“锚定时刻的 Poly 价”，否则一次薄盘口就会造成永久的偏差熔断
-                if let Some(s) = signal.filter(|s| m.ref_usable && m.quoter.cfg.poly_signal_ok(s)) {
-                    m.ref_series.push(s.ts, s.micro);
+                st.signal = signal;
+                st.alive_at = Some(now);
+                // 只有能用来定价的信号才算数：参考市场标记不可用、盘口太薄或太宽时的价格不进确认窗口，
+                // 也不能当作“锚定时刻的参考价”，否则一次薄盘口就会造成永久的偏差熔断。
+                // 漂移基准序列存的是确认价（时间加权中位数）：挂一下就撤的诱导单进不去
+                if let Some(s) = signal.filter(|s| st.usable && qcfg.poly_signal_ok(s)) {
+                    st.confirm.push(s.ts, s.micro);
+                    if let Some(v) = st.confirm.value(s.ts) {
+                        st.series.push(s.ts, v);
+                    }
                 }
                 self.evaluate(&market, now);
             }
-            Event::ReferenceAlive { market } => {
-                if let Some(m) = self.markets.get_mut(&market)
-                    && m.ref_signal.is_some()
+            Event::ReferenceAlive { market, source } => {
+                if let Some(st) = self
+                    .markets
+                    .get_mut(&market)
+                    .and_then(|m| m.refs.get_mut(&source))
+                    && st.signal.is_some()
                 {
-                    m.ref_alive_at = Some(now);
+                    st.alive_at = Some(now);
                 }
             }
             Event::PolyMeta { market, meta } => {
@@ -955,29 +1035,41 @@ impl Engine {
             }
             Event::ReferenceStatus {
                 market,
+                source,
                 usable,
                 reason,
             } => {
+                let window = self.engine_cfg.reference_confirm;
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
-                if m.ref_usable != usable {
-                    warn!(market = %market, usable, "参考市场状态变化：{reason}");
+                let st = m
+                    .refs
+                    .entry(source)
+                    .or_insert_with(|| RefState::new(window));
+                if st.usable != usable {
+                    warn!(market = %market, source = source.key(), usable, "参考市场状态变化：{reason}");
                 }
-                m.ref_usable = usable;
+                st.usable = usable;
                 if !usable {
-                    m.ref_signal = None;
+                    st.signal = None;
+                    st.confirm.clear();
                 }
                 self.evaluate(&market, now);
             }
-            Event::ReferenceDown { market } => {
-                let Some(m) = self.markets.get_mut(&market) else {
+            Event::ReferenceDown { market, source } => {
+                let Some(st) = self
+                    .markets
+                    .get_mut(&market)
+                    .and_then(|m| m.refs.get_mut(&source))
+                else {
                     return;
                 };
-                m.ref_signal = None;
-                m.ref_alive_at = None;
+                st.signal = None;
+                st.alive_at = None;
+                st.confirm.clear();
                 // 万一序列里混进了未来时间点：清掉，否则之后的正常数据都会被当成乱序丢弃
-                m.ref_series.truncate_after(now);
+                st.series.truncate_after(now);
                 self.evaluate(&market, now);
             }
             Event::VenueBook { market, book } => {
@@ -1431,24 +1523,33 @@ impl Engine {
             .venue_book
             .as_ref()
             .filter(|_| m.venue_book_at.is_some_and(|t| now - t <= book_max_age));
-        // 当前可用的 Poly 信号：参考市场可用、连接没断（数据或心跳够新）
-        let alive_at = m
-            .ref_alive_at
-            .into_iter()
-            .chain(m.ref_signal.map(|s| s.ts))
-            .max();
-        let poly_now = m
-            .ref_signal
-            .filter(|_| m.ref_usable)
-            .filter(|_| alive_at.is_some_and(|t| now - t <= self.engine_cfg.poly_max_age));
-        let poly_at_anchor = m.anchor_ref_time.and_then(|t| m.ref_series.reference_at(t));
-        // 成交毒性：先用最新的“锚 + Poly 漂移”（只用合格的 Poly 信号）结算到期的 markout，
+        // 当前可用的参考市场：标记可用、连接没断（数据或心跳够新）
+        let poly_max_age = self.engine_cfg.poly_max_age;
+        let refs: Vec<RefInput> = m
+            .refs
+            .iter()
+            .filter_map(|(src, st)| {
+                let sig = st.signal?;
+                if !st.usable || st.alive().is_none_or(|t| now - t > poly_max_age) {
+                    return None;
+                }
+                Some(RefInput {
+                    source: *src,
+                    latest: sig,
+                    confirmed: st.confirm.value(now),
+                    at_anchor: m.anchor_ref_time.and_then(|t| st.series.reference_at(t)),
+                })
+            })
+            .collect();
+        // 成交毒性：先用最新的“锚 + 参考市场的确认漂移（中位数）”结算到期的 markout，
         // 再算这一轮的加宽。不报价的时候也照常结算，markout 不会被推迟到恢复报价时
         if let Some(f) = &m.fair {
-            let drift = poly_now
-                .filter(|s| m.quoter.cfg.poly_signal_ok(s))
-                .zip(poly_at_anchor)
-                .map_or(0.0, |(s, p0)| s.micro - p0);
+            let drifts: Vec<f64> = refs
+                .iter()
+                .filter(|r| m.quoter.cfg.poly_signal_ok(&r.latest))
+                .filter_map(|r| Some(r.confirmed? - r.at_anchor?))
+                .collect();
+            let drift = crate::pricing::consensus::median_of(drifts).unwrap_or(0.0);
             m.tox
                 .on_fair(&self.tox_cfg, now, (f.p + drift).clamp(0.0, 1.0));
         }
@@ -1493,8 +1594,7 @@ impl Engine {
                 blackout: active_blackout(&m.cfg.blackouts, now).map(|b| b.reason.clone()),
                 fair: m.fair.clone(),
                 anchor_seq: m.anchor_seq,
-                poly_now,
-                poly_at_anchor,
+                refs,
                 venue_raw,
                 venue_top,
                 risk,
@@ -1667,6 +1767,18 @@ impl Engine {
             .markets
             .values()
             .map(|m| {
+                let ref_view = |src: RefSource| {
+                    let st = m.refs.get(&src)?;
+                    let r = st.signal?;
+                    Some(RefView {
+                        bid: r.bid,
+                        ask: r.ask,
+                        mid: r.mid,
+                        price: r.micro,
+                        confirmed: st.confirm.value(now),
+                        age_secs: secs(st.alive().unwrap_or(r.ts)),
+                    })
+                };
                 let (state, reason, plan) = match (&m.last_decision, m.quoter.halted()) {
                     _ if m.excluded.is_some() => ("excluded", m.excluded.clone(), None),
                     (_, Some(why)) => ("halted", Some(why.to_string()), None),
@@ -1722,13 +1834,11 @@ impl Engine {
                                 .collect()
                         })
                         .unwrap_or_default(),
-                    poly: m.ref_signal.as_ref().map(|r| RefView {
-                        bid: r.bid,
-                        ask: r.ask,
-                        mid: r.mid,
-                        age_secs: secs(m.ref_alive_at.map_or(r.ts, |t| t.max(r.ts))),
-                    }),
-                    poly_usable: m.ref_usable,
+                    poly: ref_view(RefSource::Polymarket),
+                    poly_usable: m.refs.get(&RefSource::Polymarket).is_none_or(|r| r.usable),
+                    kalshi: ref_view(RefSource::Kalshi),
+                    kalshi_usable: m.refs.get(&RefSource::Kalshi).is_none_or(|r| r.usable),
+                    kalshi_configured: m.cfg.kalshi.is_some(),
                     venue: VenueView {
                         bid: top.and_then(|t| t.bid).map(|l| LevelView {
                             price: l.price,
@@ -1856,11 +1966,13 @@ impl Engine {
         };
         let secs = |t: DateTime<Utc>| (now - t).num_seconds().max(0);
         let fair = m.last_fused_fair.or(m.fair.as_ref().map(|f| f.p));
-        let poly_at = m
-            .ref_alive_at
-            .into_iter()
-            .chain(m.ref_signal.map(|s| s.ts))
-            .max();
+        let ref_age = |src: RefSource| {
+            m.refs
+                .get(&src)
+                .filter(|r| r.signal.is_some())
+                .and_then(|r| r.alive())
+                .map(secs)
+        };
         MarketStatus {
             market: m.id.clone(),
             outcome_a: m.cfg.outcome_a.clone(),
@@ -1877,7 +1989,10 @@ impl Engine {
             mark_pnl_usdt: fair.map(|p| m.position.mark(p)),
             realized_usdt: m.position.realized(),
             anchor_age_s: m.fair.as_ref().map(|f| secs(f.as_of)),
-            poly_age_s: poly_at.map(secs),
+            poly_age_s: ref_age(RefSource::Polymarket),
+            kalshi_age_s: ref_age(RefSource::Kalshi),
+            has_poly: m.cfg.polymarket.is_some(),
+            has_kalshi: m.cfg.kalshi.is_some(),
             book_age_s: m.venue_book_at.map(secs),
             live: count(OrderStatus::Live),
             pending: count(OrderStatus::PendingNew),
@@ -1936,6 +2051,7 @@ impl Engine {
                 realized_usdt = s.realized_usdt,
                 anchor_age_s = s.anchor_age_s,
                 poly_age_s = s.poly_age_s,
+                kalshi_age_s = s.kalshi_age_s,
                 book_age_s = s.book_age_s,
                 live = s.live,
                 pending = s.pending,
@@ -1997,6 +2113,10 @@ pub struct MarketStatus {
     pub realized_usdt: f64,
     pub anchor_age_s: Option<i64>,
     pub poly_age_s: Option<i64>,
+    pub kalshi_age_s: Option<i64>,
+    /// 这场配了 Polymarket / Kalshi（没配的不在状态行里显示）
+    pub has_poly: bool,
+    pub has_kalshi: bool,
     pub book_age_s: Option<i64>,
     pub live: usize,
     pub pending: usize,
@@ -2047,7 +2167,7 @@ impl MarketStatus {
             None => format!("{label}-"),
         };
         let mut line = format!(
-            "[{} {}] {} {} 公允 {} | 实挂 {} | 仓 {:+.0}股 {} | 亏 {:.2}/含挂 {:.2} USDT | 估值 {} | 源 {} {} {} | 单 簿{}/待{}/撤{}/结{}/未{}",
+            "[{} {}] {} {} 公允 {} | 实挂 {} | 仓 {:+.0}股 {} | 亏 {:.2}/含挂 {:.2} USDT | 估值 {} | 源 {}{}{} {} | 单 簿{}/待{}/撤{}/结{}/未{}",
             self.phase,
             tts,
             self.market,
@@ -2061,7 +2181,16 @@ impl MarketStatus {
             self.mark_pnl_usdt
                 .map_or("-".into(), |v| format!("{v:+.2} USDT")),
             age("锚", self.anchor_age_s),
-            age("Poly", self.poly_age_s),
+            if self.has_poly {
+                format!(" {}", age("Poly", self.poly_age_s))
+            } else {
+                String::new()
+            },
+            if self.has_kalshi {
+                format!(" {}", age("Kalshi", self.kalshi_age_s))
+            } else {
+                String::new()
+            },
             age("簿", self.book_age_s),
             self.live,
             self.pending,
@@ -2228,7 +2357,26 @@ settlement_verified = true
         book.replace([(bid, size)], [(ask, size)], now);
         Event::Reference {
             market: "m".into(),
-            signal: book.signal(0.03),
+            source: RefSource::Polymarket,
+            signal: book.signal(0.03, 50.0),
+            top: book.top(),
+        }
+    }
+
+    /// 某个来源的参考盘口（bid / ask 各 size 股）。
+    fn reference_from(
+        source: RefSource,
+        now: DateTime<Utc>,
+        bid: f64,
+        ask: f64,
+        size: f64,
+    ) -> Event {
+        let mut book = L2Book::new();
+        book.replace([(bid, size)], [(ask, size)], now);
+        Event::Reference {
+            market: "m".into(),
+            source,
+            signal: book.signal(0.03, 50.0),
             top: book.top(),
         }
     }
@@ -3833,5 +3981,178 @@ token_b = "222"
         );
         let (_, saved) = StateStore::open(path.clone(), "live").unwrap();
         assert!(saved.markets["m"].halted.is_some(), "暂停要落盘");
+    }
+
+    // ───── 防操纵（参考市场）─────
+
+    /// 盘口：真实挂单 bid / ask 各 size 股，外加一些额外档位。
+    fn reference_book(
+        source: RefSource,
+        now: DateTime<Utc>,
+        bids: &[(f64, f64)],
+        asks: &[(f64, f64)],
+    ) -> Event {
+        let mut book = L2Book::new();
+        book.replace(bids.iter().copied(), asks.iter().copied(), now);
+        Event::Reference {
+            market: "m".into(),
+            source,
+            signal: book.signal(0.03, 50.0),
+            top: book.top(),
+        }
+    }
+
+    #[test]
+    fn dust_order_on_poly_does_not_move_quotes() {
+        let t0 = start() - Duration::hours(5);
+        let real = [(0.49, 1000.0)];
+        let ask = [(0.51, 1000.0)];
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference_book(RefSource::Polymarket, t0, &real, &ask), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        let before = h.quotes();
+        assert!(before.0.is_some());
+        // 有人在 0.505 挂 1 股买单（尘埃单）想把参考价往上带：最优价变了，参考价（冲击价）几乎不变
+        let t1 = t0 + Duration::seconds(5);
+        h.send(
+            reference_book(
+                RefSource::Polymarket,
+                t1,
+                &[(0.505, 1.0), (0.49, 1000.0)],
+                &ask,
+            ),
+            t1,
+        );
+        let sig = h.market().refs[&RefSource::Polymarket].signal.unwrap();
+        assert_eq!(sig.bid, 0.505);
+        assert!((sig.micro - 0.50).abs() < 0.001, "{}", sig.micro);
+        assert_eq!(h.quotes(), before, "{:?}", h.market().last_decision);
+    }
+
+    #[test]
+    fn spoof_at_anchor_time_does_not_set_the_drift_baseline() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        let book = |p: f64| {
+            let (b, a) = (p - 0.01, p + 0.01);
+            (vec![(b, 1000.0)], vec![(a, 1000.0)])
+        };
+        let (b, a) = book(0.50);
+        h.send(reference_book(RefSource::Polymarket, t0, &b, &a), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        // 60 秒后有人把 Poly 推到 0.53，正好这时赔率更新（新锚）……
+        let t1 = t0 + Duration::seconds(60);
+        let (b, a) = book(0.53);
+        h.send(reference_book(RefSource::Polymarket, t1, &b, &a), t1);
+        let t2 = t1 + Duration::seconds(1);
+        h.send(odds(t2, 1.94, 1.96), t2);
+        let anchor_t = h.market().anchor_ref_time.unwrap();
+        // ……漂移基准用的是确认价（时间中位数），不是被推上去的 0.53
+        let p0 = h.market().refs[&RefSource::Polymarket]
+            .series
+            .reference_at(anchor_t)
+            .unwrap();
+        assert!((p0 - 0.50).abs() < 1e-9, "{p0}");
+        // 诱导单撤掉、价格回到 0.50：没有“漂移”，报价照常（不会因为假基准被往下带）
+        let t3 = t2 + Duration::seconds(5);
+        let (b, a) = book(0.50);
+        h.send(reference_book(RefSource::Polymarket, t3, &b, &a), t3);
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+        let d = format!("{:?}", h.market().last_decision);
+        assert!(!d.contains("漂移 -0.03"), "{d}");
+        // 对照：关掉确认窗口（reference_confirm = 0）时，被推上去的 0.53 就成了基准
+        let cfg = CFG.replace("[engine]\n", "[engine]\nreference_confirm = \"0s\"\n");
+        let mut h0 = Harness::new(&cfg, t0);
+        let (b, a) = book(0.50);
+        h0.send(reference_book(RefSource::Polymarket, t0, &b, &a), t0);
+        h0.send(odds(t0, 1.95, 1.95), t0);
+        let (b, a) = book(0.53);
+        h0.send(reference_book(RefSource::Polymarket, t1, &b, &a), t1);
+        h0.send(odds(t2, 1.94, 1.96), t2);
+        let t = h0.market().anchor_ref_time.unwrap();
+        let p0 = h0.market().refs[&RefSource::Polymarket]
+            .series
+            .reference_at(t)
+            .unwrap();
+        assert!((p0 - 0.53).abs() < 1e-9, "{p0}");
+    }
+
+    #[test]
+    fn kalshi_confirms_the_anchor_when_poly_is_pushed_away() {
+        let cfg = format!("{CFG}[markets.kalshi]\nticker = \"KXTEST-A\"\n");
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        h.send(
+            reference_from(RefSource::Kalshi, t0, 0.49, 0.51, 1000.0),
+            t0,
+        );
+        h.send(
+            reference_from(RefSource::Polymarket, t0, 0.62, 0.64, 1000.0),
+            t0,
+        );
+        h.send(odds(t0, 1.95, 1.95), t0);
+        // Poly 和锚差 13¢，Kalshi 和锚一致：不熔断，照常报价（只是不用 Poly）
+        assert!(h.market().quoter.halted().is_none());
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+        // 状态行里有 Kalshi 的数据年龄
+        let s = h
+            .engine
+            .market_status(h.market(), t0 + Duration::seconds(4));
+        assert_eq!(s.kalshi_age_s, Some(4));
+        assert!(s.line().contains("Kalshi4s"), "{}", s.line());
+    }
+
+    #[test]
+    fn anchor_reference_values_persist_per_source_and_old_files_still_load() {
+        let t0 = start() - Duration::hours(5);
+        let anchor_t = t0 - Duration::minutes(3);
+        // 旧版状态文件：只有 Polymarket 的一个值
+        let path = tmp_state("refs-old");
+        let mut old = SavedState::default();
+        old.markets.insert(
+            "m".into(),
+            SavedMarket {
+                anchor_fp: Some(42),
+                anchor_ref_time: Some(anchor_t),
+                anchor_ref_value: Some(0.47),
+                ..Default::default()
+            },
+        );
+        let (mut store, _) = StateStore::open(path.clone(), "paper").unwrap();
+        store.save(&old, t0).unwrap();
+        let mut h = Harness::new(CFG, t0);
+        with_store(&mut h.engine, &path, "paper", t0);
+        let poly = &h.market().refs[&RefSource::Polymarket];
+        assert_eq!(poly.series.reference_at(anchor_t), Some(0.47));
+        // 新版：每个参考市场各存一个，Kalshi 的也能恢复
+        let path2 = tmp_state("refs-new");
+        let mut new = SavedState::default();
+        new.markets.insert(
+            "m".into(),
+            SavedMarket {
+                anchor_fp: Some(42),
+                anchor_ref_time: Some(anchor_t),
+                anchor_ref_values: [
+                    ("polymarket".to_string(), 0.47),
+                    ("kalshi".to_string(), 0.49),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        );
+        let (mut store, _) = StateStore::open(path2.clone(), "paper").unwrap();
+        store.save(&new, t0).unwrap();
+        let mut h2 = Harness::new(CFG, t0);
+        with_store(&mut h2.engine, &path2, "paper", t0);
+        let k = &h2.market().refs[&RefSource::Kalshi];
+        assert_eq!(k.series.reference_at(anchor_t), Some(0.49));
+        // 再写回去，两个值都在
+        h2.engine.persist_final(t0);
+        let (_, back) = StateStore::open(path2, "paper").unwrap();
+        let v = &back.markets["m"].anchor_ref_values;
+        assert_eq!(v.get("kalshi"), Some(&0.49));
+        assert_eq!(v.get("polymarket"), Some(&0.47));
+        assert_eq!(back.markets["m"].anchor_ref_value, Some(0.47));
     }
 }

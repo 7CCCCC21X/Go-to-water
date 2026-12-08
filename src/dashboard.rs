@@ -102,6 +102,10 @@ pub struct MarketView {
     pub books: Vec<BookView>,
     pub poly: Option<RefView>,
     pub poly_usable: bool,
+    pub kalshi: Option<RefView>,
+    pub kalshi_usable: bool,
+    /// 这场配了 Kalshi
+    pub kalshi_configured: bool,
     pub venue: VenueView,
     /// 当前的目标报价（A 计价）。
     pub our_bid: Option<LevelView>,
@@ -132,6 +136,10 @@ pub struct RefView {
     pub bid: f64,
     pub ask: f64,
     pub mid: f64,
+    /// 参考价（冲击价中点，不受最前面的小单影响）
+    pub price: f64,
+    /// 确认价（时间加权中位数）
+    pub confirmed: Option<f64>,
     pub age_secs: i64,
 }
 
