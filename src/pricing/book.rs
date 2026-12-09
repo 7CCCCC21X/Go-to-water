@@ -491,10 +491,20 @@ impl SeriesBuffer {
     }
 
     /// 补一个比现有数据都早的点（重启后恢复的漂移基准）。已经有更早或同一时刻的点就不补。
+    ///
+    /// 从这个点之后到下一个点之间记成“没有数据”：状态文件里只有锚定时刻的那一个价格，之后
+    /// （包括停机期间）参考市场怎么走的并不知道。锚就是那个时刻的：照样用它（重启前的漂移不会被
+    /// 抹掉）；停机期间赔率变了、新锚的时刻落在停机期间：用恢复后确认的价格，不能拿停机前的
+    /// 旧价去比（会算出一大笔并不存在的漂移 / 偏差，白白撤单甚至熔断）。
     pub fn seed(&mut self, t: DateTime<Utc>, v: f64) {
         if !v.is_finite() || self.buf.front().is_some_and(|(t0, _)| *t0 <= t) {
             return;
         }
+        // 后面紧接着就是一段中断的话，中断改成从这个点起算
+        if self.buf.front().is_some_and(|(_, v0)| v0.is_none()) {
+            self.buf.pop_front();
+        }
+        self.buf.push_front((t, None));
         self.buf.push_front((t, Some(v)));
     }
 
@@ -794,6 +804,23 @@ mod tests {
         r.push(ts(200), 0.41);
         assert_eq!(r.reference_at(ts(5), stale), Some(0.40));
         assert_eq!(r.reference_at(ts(100), stale), Some(0.41));
+        // 恢复的基准之后的事并不知道：锚就是那个时刻的才用它，停机期间的锚用恢复后的价格
+        // （以前停机期间的任何时刻都会查到停机前的旧价）
+        let mut down = SeriesBuffer::new(Duration::hours(12));
+        down.seed(ts(0), 0.50);
+        down.push(ts(1800), 0.62); // 重启后确认的价格
+        assert_eq!(down.reference_at(ts(0), stale), Some(0.50));
+        assert_eq!(down.reference_at(ts(1200), stale), Some(0.62));
+        assert_eq!(down.at(ts(600)), None);
+        // 最前面已经是一段中断（更早的数据过期被清掉后剩下的）：中断改从基准之后起算，不重复记
+        let mut g = SeriesBuffer::new(Duration::seconds(50));
+        g.push(ts(0), 0.50);
+        g.gap(ts(100));
+        g.push(ts(200), 0.60); // 清掉 ts(0)，最前面剩下 ts(100) 起的中断
+        g.seed(ts(50), 0.45);
+        assert_eq!(g.len(), 3);
+        assert_eq!(g.reference_at(ts(50), stale), Some(0.45));
+        assert_eq!(g.reference_at(ts(150), stale), Some(0.60));
     }
 
     /// 断线是事后才发现的：中断时刻可以早于最后一条记录，不能被当成乱序丢掉

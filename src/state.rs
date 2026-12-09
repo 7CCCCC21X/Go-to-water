@@ -29,6 +29,9 @@ pub struct SavedMarket {
     pub halted_at: Option<DateTime<Utc>>,
     /// 持仓对不上 / 有无法归因的成交：这个市场按单场亏损上限占用全局额度
     pub unknown_exposure: bool,
+    /// 锚存疑：参考市场说过锚差很多，之后还没有已确认的参考价和锚对得上（不挂单）。
+    /// 重启后也要保持，否则一重启就会带着可能配反的锚恢复报价
+    pub suspect: Option<String>,
     /// 当前锚（赔率指纹）和它的漂移基准：锚点时刻与当时的 Polymarket 参考价
     pub anchor_fp: Option<u64>,
     pub anchor_ref_time: Option<DateTime<Utc>>,

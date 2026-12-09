@@ -881,22 +881,25 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
                 issues.push(format!("手动赔率文件 {} 读不到：{e}", cfg.manual_odds.path));
             }
             Ok(text) => {
-                let saved_at = std::fs::metadata(&cfg.manual_odds.path)
+                let mtime = std::fs::metadata(&cfg.manual_odds.path)
                     .and_then(|m| m.modified())
                     .map(chrono::DateTime::<Utc>::from)
                     .unwrap_or(now);
-                match manual::parse(&text, saved_at, now, &names) {
+                // 和运行时同一套规则（读数时间不晚于文件保存时间，修改时间在未来时不可信）
+                match manual::parse(&text, mtime, now, &names) {
                     Err(e) => {
                         println!("  ✗ {e:#}");
                         issues.push(format!("手动赔率文件有误：{e:#}"));
                     }
-                    Ok((map, notes)) => {
+                    Ok(manual::Parsed {
+                        quotes: map, notes, ..
+                    }) => {
                         for n in notes {
                             println!("  · {n}");
                         }
                         let max_age = chrono::Duration::seconds(cfg.consensus.max_age_secs as i64);
                         for (id, qs) in &map {
-                            let newest = qs.iter().map(|q| q.as_of).max().unwrap_or(saved_at);
+                            let newest = qs.iter().map(|q| q.as_of).max().unwrap_or(now);
                             println!(
                                 "  ✓ {id}：{} 条（{}），最新读数距今 {}",
                                 qs.len(),
@@ -1414,31 +1417,121 @@ fn configured_state_file(cfg: &AppConfig) -> Option<PathBuf> {
 /// 退出码：仍有订单没确认撤掉（与 clap 的参数错误 2 区分开）。
 const EXIT_ORDERS_LEFT: i32 = 10;
 
-/// 运维命令要操作的状态文件（按模式）。
-fn cli_state_path(cfg: &AppConfig, mode: Option<String>) -> Result<(PathBuf, String)> {
-    state_path_for(cfg, mode, env_switch("PREMATCH_DRY_RUN")?)
-}
-
-/// `dry_env`：环境里是否设了 PREMATCH_DRY_RUN。没写 `--mode` 时和 `run` 看同一个开关：
-/// 运行中的程序如果是 dry-run，用的是 dry-run 的状态文件，请求写到实盘文件旁边它收不到。
-fn state_path_for(
-    cfg: &AppConfig,
-    mode: Option<String>,
-    dry_env: bool,
-) -> Result<(PathBuf, String)> {
-    let mode = match mode.as_deref().map(str::trim) {
-        Some(m @ ("live" | "paper" | "dry_run")) => m.to_string(),
+/// 运维命令可能要操作的状态文件：(路径, 模式)。写了 `--mode` 就是那一个；没写时，模拟盘配置
+/// 只有模拟盘一个，实盘配置下实盘和 dry-run 都可能在跑（同一份配置加 PREMATCH_DRY_RUN）。
+fn candidate_states(cfg: &AppConfig, mode: Option<&str>) -> Result<Vec<(PathBuf, String)>> {
+    let modes: Vec<&str> = match mode.map(str::trim) {
+        Some(m @ ("live" | "paper" | "dry_run")) => vec![m],
         Some(other) => bail!("--mode 只能是 live / paper / dry_run，收到 {other:?}"),
-        None if cfg.engine.mode == Mode::Live && dry_env => "dry_run".into(),
-        None if cfg.engine.mode == Mode::Live => "live".into(),
-        None => "paper".into(),
+        None if cfg.engine.mode == Mode::Live => vec!["live", "dry_run"],
+        None => vec!["paper"],
     };
     let Some(base) = configured_state_file(cfg) else {
         bail!(
             "没有设置 engine.state_file（或环境变量 PREMATCH_STATE_FILE）：运行中的程序收不到这个请求"
         );
     };
-    Ok((state::path_for_mode(&base, &mode), mode))
+    Ok(modes
+        .into_iter()
+        .map(|m| (state::path_for_mode(&base, m), m.to_string()))
+        .collect())
+}
+
+/// `halt` 写给谁：只有一个候选（写了 `--mode`，或者模拟盘）就是它；否则写给所有已经有状态文件
+/// 的模式——运行中的程序一定有（启动时就写）。暂停多写一份不会出错，写错了却会让真金白银的
+/// 那个没停下来。都还没有状态文件时按 PREMATCH_DRY_RUN 选（和 `run` 同一个开关）。
+///
+/// 以前只看命令行所在 shell 的 PREMATCH_DRY_RUN：它和运行中的程序不一定一样（换了个终端、
+/// 之前测试时 export 过），请求就写进了另一个模式的文件，没人处理。
+fn halt_targets(
+    cands: Vec<(PathBuf, String)>,
+    exists: impl Fn(&std::path::Path) -> bool,
+    dry_env: impl FnOnce() -> Result<bool>,
+) -> Result<Vec<(PathBuf, String)>> {
+    if cands.len() <= 1 {
+        return Ok(cands);
+    }
+    let existing: Vec<(PathBuf, String)> =
+        cands.iter().filter(|(p, _)| exists(p)).cloned().collect();
+    if !existing.is_empty() {
+        return Ok(existing);
+    }
+    let want = if dry_env()? { "dry_run" } else { "live" };
+    Ok(cands.into_iter().filter(|(_, m)| m == want).collect())
+}
+
+/// 这个市场在状态里是不是需要解除（熔断、锚存疑、持仓未核实）。
+fn needs_unhalt(m: &state::SavedMarket) -> bool {
+    m.halted.is_some() || m.unknown_exposure || m.suspect.is_some()
+}
+
+/// `unhalt` 写给谁：只有一个候选就是它；否则看要解除的市场在哪个模式的状态里确实需要解除。
+/// 只在一个模式里 → 写给它；两个都有 → 要求写 `--mode`（解除是放开风险的方向，不能猜）；
+/// 都没有 → 不用写（返回 None）。这样既不会因为 shell 里的 PREMATCH_DRY_RUN 和运行中的程序
+/// 不一样而写错，也不会在另一个模式的文件旁边留下一个过时的解除请求，等那个模式下次启动时
+/// 放开一个当时并不想放开的市场。
+fn unhalt_target(
+    cands: Vec<(PathBuf, String, state::SavedState)>,
+    ids: &[String],
+) -> Result<Option<(PathBuf, String)>> {
+    if cands.len() == 1 {
+        return Ok(cands.into_iter().next().map(|(p, m, _)| (p, m)));
+    }
+    let wanted = |saved: &state::SavedState| {
+        saved.markets.iter().any(|(id, m)| {
+            needs_unhalt(m) && ids.iter().any(|x| x.eq_ignore_ascii_case("all") || x == id)
+        })
+    };
+    let mut hits: Vec<(PathBuf, String)> = cands
+        .into_iter()
+        .filter(|(_, _, saved)| wanted(saved))
+        .map(|(p, m, _)| (p, m))
+        .collect();
+    if hits.len() > 1 {
+        bail!(
+            "{} 里这些市场都是熔断 / 锚存疑的，不知道要解除哪一个：请加 --mode {}",
+            hits.iter()
+                .map(|(p, _)| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" 和 "),
+            hits.iter()
+                .map(|(_, m)| m.as_str())
+                .collect::<Vec<_>>()
+                .join(" 或 --mode ")
+        );
+    }
+    Ok(hits.pop())
+}
+
+fn print_halted(path: &std::path::Path, saved: &state::SavedState) {
+    let halted: Vec<_> = saved
+        .markets
+        .iter()
+        .filter(|(_, m)| needs_unhalt(m))
+        .collect();
+    if halted.is_empty() {
+        println!("{}：没有熔断或锚存疑的市场", path.display());
+        return;
+    }
+    println!("{}：熔断 / 锚存疑的市场", path.display());
+    for (id, m) in halted {
+        println!(
+            "  {id}  {}{}{}{}",
+            m.halted.as_deref().unwrap_or("-"),
+            m.halted_at
+                .map(|t| format!("（{}）", t.format("%Y-%m-%d %H:%M:%S UTC")))
+                .unwrap_or_default(),
+            if m.unknown_exposure {
+                "  [持仓未核实：按单场亏损上限占用额度]"
+            } else {
+                ""
+            },
+            m.suspect
+                .as_deref()
+                .map(|w| format!("  [锚存疑，不挂单：{w}]"))
+                .unwrap_or_default()
+        );
+    }
 }
 
 fn cmd_halt(
@@ -1449,7 +1542,6 @@ fn cmd_halt(
     mode: Option<String>,
 ) -> Result<()> {
     let cfg = load_config(path)?;
-    let (path, _) = cli_state_path(&cfg, mode)?;
     if markets.is_empty() && !all {
         bail!("请写要暂停的市场 id，或用 --all");
     }
@@ -1463,12 +1555,29 @@ fn cmd_halt(
             bail!("配置里没有市场 {id}");
         }
     }
-    let req = state::request_halt(&path, &ids, &reason)?;
+    let targets = halt_targets(
+        candidate_states(&cfg, mode.as_deref())?,
+        |p| p.exists(),
+        || env_switch("PREMATCH_DRY_RUN"),
+    )?;
+    let mut written = Vec::new();
+    for (path, _) in &targets {
+        written.push(
+            state::request_halt(path, &ids, &reason)?
+                .display()
+                .to_string(),
+        );
+    }
     println!(
         "已写入暂停请求 {}（{}）。运行中的程序几秒内撤单并熔断，日志里会出现“人工暂停”；恢复用 prematch-mm unhalt",
-        req.display(),
+        written.join("、"),
         ids.join(", ")
     );
+    if targets.len() > 1 {
+        println!(
+            "  没写 --mode：实盘和 dry-run 都有状态文件，不知道运行中的是哪一个，两个都写了（没在运行的那个下次启动时也会执行这个暂停）"
+        );
+    }
     Ok(())
 }
 
@@ -1479,32 +1588,29 @@ fn cmd_unhalt(
     mode: Option<String>,
 ) -> Result<()> {
     let cfg = load_config(path)?;
-    let (path, mode) = cli_state_path(&cfg, mode)?;
-    let (_, saved) = StateStore::open(path.clone(), &mode)?;
+    let mut cands = Vec::new();
+    for (path, mode) in candidate_states(&cfg, mode.as_deref())? {
+        let (_, saved) = StateStore::open(path.clone(), &mode)?;
+        cands.push((path, mode, saved));
+    }
+    let single = cands.len() == 1;
+    let paths = cands
+        .iter()
+        .map(|(p, _, _)| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("、");
     if markets.is_empty() && !all {
-        let halted: Vec<_> = saved
-            .markets
-            .iter()
-            .filter(|(_, m)| m.halted.is_some() || m.unknown_exposure)
-            .collect();
-        if halted.is_empty() {
-            println!("{}：没有熔断的市场", path.display());
-        } else {
-            println!("{}：熔断中的市场", path.display());
-            for (id, m) in halted {
-                println!(
-                    "  {id}  {}{}{}",
-                    m.halted.as_deref().unwrap_or("-"),
-                    m.halted_at
-                        .map(|t| format!("（{}）", t.format("%Y-%m-%d %H:%M:%S UTC")))
-                        .unwrap_or_default(),
-                    if m.unknown_exposure {
-                        "  [持仓未核实：按单场亏损上限占用额度]"
-                    } else {
-                        ""
-                    }
-                );
+        let mut shown = 0;
+        for (path, _, saved) in &cands {
+            // 没写 --mode 时，还没有状态文件的模式（没运行过）不用列
+            if single || path.exists() {
+                print_halted(path, saved);
+                shown += 1;
             }
+        }
+        if shown == 0 {
+            println!("还没有状态文件（{paths}）：程序没运行过，或者 state_file 配的不是这个路径");
+        } else {
             println!("解除：prematch-mm unhalt <市场 id>…  或  prematch-mm unhalt --all");
         }
         return Ok(());
@@ -1519,9 +1625,16 @@ fn cmd_unhalt(
             bail!("配置里没有市场 {id}");
         }
     }
+    let Some((path, mode)) = unhalt_target(cands, &ids)? else {
+        println!(
+            "{} 在状态文件（{paths}）里都不是熔断 / 锚存疑的，不用解除",
+            ids.join(", ")
+        );
+        return Ok(());
+    };
     let req = state::request_unhalt(&path, &ids)?;
     println!(
-        "已写入解除熔断请求 {}（{}）。运行中的程序几秒内处理，日志里会出现“已人工解除熔断”；没在运行的话下次启动时处理",
+        "已写入解除熔断请求 {}（{}，{mode} 模式）。运行中的程序几秒内处理，日志里会出现“已人工解除熔断”；没在运行的话下次启动时处理",
         req.display(),
         ids.join(", ")
     );
@@ -2335,39 +2448,159 @@ mod tests {
         );
     }
 
-    /// halt / unhalt 没写 --mode 时，要和运行中的程序用同一个状态文件
+    /// halt 没写 --mode 时要送到运行中的那个程序：实盘配置下实盘和 dry-run 都可能在跑，
+    /// 不能只看命令行这个 shell 里的 PREMATCH_DRY_RUN（它和运行中的程序不一定一样）
     #[test]
-    fn halt_requests_follow_the_dry_run_switch() {
+    fn halt_reaches_whichever_mode_is_running() {
         if std::env::var("PREMATCH_STATE_FILE").is_ok() {
             return; // 环境变量会盖过配置里的路径，这个测试比不了
         }
         let live =
             AppConfig::parse("[engine]\nmode = \"live\"\nstate_file = \"/data/state.json\"\n")
                 .unwrap();
-        let path = |cfg: &AppConfig, mode: Option<&str>, dry: bool| {
-            state_path_for(cfg, mode.map(String::from), dry).unwrap().0
-        };
-        assert_eq!(path(&live, None, false), PathBuf::from("/data/state.json"));
+        let live_p = PathBuf::from("/data/state.json");
+        let dry_p = PathBuf::from("/data/state.dry_run.json");
+        let modes = |t: Vec<(PathBuf, String)>| t.into_iter().map(|(_, m)| m).collect::<Vec<_>>();
+        let cands = || candidate_states(&live, None).unwrap();
         assert_eq!(
-            path(&live, None, true),
-            PathBuf::from("/data/state.dry_run.json"),
-            "容器里设了 PREMATCH_DRY_RUN：程序在读 dry-run 的文件"
+            cands(),
+            vec![
+                (live_p.clone(), "live".into()),
+                (dry_p.clone(), "dry_run".into())
+            ]
         );
-        // 明确写了 --mode 就按写的来
+        let unset = || Ok(false);
+        // 只有 dry-run 在跑（有状态文件）：哪怕这个 shell 没设 PREMATCH_DRY_RUN 也写给它
+        let only_dry = |p: &std::path::Path| p == dry_p;
         assert_eq!(
-            path(&live, Some("live"), true),
-            PathBuf::from("/data/state.json")
+            modes(halt_targets(cands(), only_dry, unset).unwrap()),
+            ["dry_run"]
         );
+        // 只有实盘在跑：哪怕这个 shell 里 export 过 PREMATCH_DRY_RUN=true 也写给实盘
+        let only_live = |p: &std::path::Path| p == live_p;
+        assert_eq!(
+            modes(halt_targets(cands(), only_live, || Ok(true)).unwrap()),
+            ["live"]
+        );
+        // 两个都有状态文件：都写（暂停多写一份不会出错）
+        assert_eq!(
+            modes(halt_targets(cands(), |_| true, unset).unwrap()),
+            ["live", "dry_run"]
+        );
+        // 都还没有：按 PREMATCH_DRY_RUN 选
+        assert_eq!(
+            modes(halt_targets(cands(), |_| false, || Ok(true)).unwrap()),
+            ["dry_run"]
+        );
+        assert_eq!(
+            modes(halt_targets(cands(), |_| false, unset).unwrap()),
+            ["live"]
+        );
+        // 写了 --mode 就按写的来，开关写错也不影响（紧急暂停不能被一个拼错的环境变量挡住）
+        let explicit = candidate_states(&live, Some("live")).unwrap();
+        let broken = || anyhow::bail!("PREMATCH_DRY_RUN 写错了");
+        assert_eq!(
+            modes(halt_targets(explicit, |_| false, broken).unwrap()),
+            ["live"]
+        );
+        assert!(halt_targets(cands(), |_| false, broken).is_err());
         let paper = AppConfig::parse("[engine]\nstate_file = \"/data/state.json\"\n").unwrap();
         assert_eq!(
-            path(&paper, None, true),
-            PathBuf::from("/data/state.paper.json")
+            candidate_states(&paper, None).unwrap(),
+            vec![(PathBuf::from("/data/state.paper.json"), "paper".into())]
         );
-        assert!(state_path_for(&live, Some("prod".into()), false).is_err());
+        assert!(candidate_states(&live, Some("prod")).is_err());
         // 开关写错要报错，不能悄悄当成没设
         assert!(switch_value("PREMATCH_DRY_RUN", Some("maybe")).is_err());
         assert!(!switch_value("PREMATCH_DRY_RUN", None).unwrap());
         assert!(switch_value("PREMATCH_DRY_RUN", Some(" true ")).unwrap());
+    }
+
+    /// unhalt 没写 --mode 时只写给这个市场确实熔断着的那个模式；两个都熔断着就要求指定
+    #[test]
+    fn unhalt_goes_where_the_market_is_actually_halted() {
+        let halted = |ids: &[&str]| {
+            let mut s = state::SavedState::default();
+            for id in ids {
+                s.markets.insert(
+                    id.to_string(),
+                    state::SavedMarket {
+                        halted: Some("测试".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+            s
+        };
+        let cands = |live: &[&str], dry: &[&str]| {
+            vec![
+                (
+                    PathBuf::from("/d/state.json"),
+                    "live".to_string(),
+                    halted(live),
+                ),
+                (
+                    PathBuf::from("/d/state.dry_run.json"),
+                    "dry_run".to_string(),
+                    halted(dry),
+                ),
+            ]
+        };
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mode = |r: Option<(PathBuf, String)>| r.map(|(_, m)| m);
+        assert_eq!(
+            mode(unhalt_target(cands(&["m1"], &[]), &ids(&["m1"])).unwrap()),
+            Some("live".into())
+        );
+        assert_eq!(
+            mode(unhalt_target(cands(&[], &["m1"]), &ids(&["m1"])).unwrap()),
+            Some("dry_run".into())
+        );
+        // 另一个市场熔断着不算
+        assert_eq!(
+            mode(unhalt_target(cands(&["m2"], &["m1"]), &ids(&["m1"])).unwrap()),
+            Some("dry_run".into())
+        );
+        // 哪里都没熔断：不用写（不在另一个模式旁边留下过时的解除请求）
+        assert_eq!(
+            unhalt_target(cands(&["m2"], &[]), &ids(&["m1"])).unwrap(),
+            None
+        );
+        // 两个模式里都熔断着：解除是放开风险的方向，不猜，要求写 --mode
+        let e = unhalt_target(cands(&["m1"], &["m1"]), &ids(&["m1"])).unwrap_err();
+        assert!(format!("{e:#}").contains("--mode"), "{e:#}");
+        assert!(unhalt_target(cands(&["m2"], &["m1"]), &ids(&["all"])).is_err());
+        // 锚存疑、持仓未核实也算需要解除
+        let mut s = state::SavedState::default();
+        s.markets.insert(
+            "m1".into(),
+            state::SavedMarket {
+                suspect: Some("偏差".into()),
+                ..Default::default()
+            },
+        );
+        let c = vec![
+            (PathBuf::from("/d/state.json"), "live".to_string(), s),
+            (
+                PathBuf::from("/d/state.dry_run.json"),
+                "dry_run".to_string(),
+                halted(&[]),
+            ),
+        ];
+        assert_eq!(
+            mode(unhalt_target(c, &ids(&["m1"])).unwrap()),
+            Some("live".into())
+        );
+        // 只有一个候选（写了 --mode、或者模拟盘）：就写给它
+        let one = vec![(
+            PathBuf::from("/d/state.paper.json"),
+            "paper".to_string(),
+            halted(&[]),
+        )];
+        assert_eq!(
+            mode(unhalt_target(one, &ids(&["m1"])).unwrap()),
+            Some("paper".into())
+        );
     }
 
     #[test]

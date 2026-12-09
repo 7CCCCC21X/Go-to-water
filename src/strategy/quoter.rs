@@ -424,6 +424,11 @@ impl Quoter {
         self.halted = Some(reason.into());
     }
 
+    /// 恢复重启前的“锚存疑”。
+    pub fn restore_suspect(&mut self, why: impl Into<String>) {
+        self.basis_suspect = Some(why.into());
+    }
+
     fn start_cooldown(&mut self, now: DateTime<Utc>, reason: String) {
         let until = now + Duration::seconds(self.cfg.cooldown_secs);
         // 已在更长的冷却里：不缩短

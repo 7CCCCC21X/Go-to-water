@@ -1929,6 +1929,9 @@ impl ExecState {
                         t.state = TState::Final;
                         t.final_at = Some(now);
                         t.checks = 0;
+                        // 撤单成功说明它刚才还在：之前在簿上时查不到的次数（OPEN 列表、按 hash 查询
+                        // 的延迟）不能带过来，否则再来一两次 404 就不看了，撤单前的成交记不上
+                        t.not_found = 0;
                         if t.watching(now, settle_watch) {
                             t.schedule(now + Duration::seconds(3), NextAction::Query);
                         }
@@ -3755,6 +3758,19 @@ token_b = "222"
             )),
             "{r:?}"
         );
+        // 撤单前在簿上时已经查不到过两次（读的是有延迟的副本）：撤单成功说明它还在，
+        // 之后的 404 要重新数，不能再来一次就不看
+        let mut s = st();
+        placed(&mut s, 3, "0xcc");
+        for i in 0..2 {
+            s.on_order_status(3, Ok(None), t0() + Duration::seconds(10 + 5 * i));
+        }
+        assert!(s.tracked.contains_key(&3));
+        let t = t0() + Duration::seconds(30);
+        s.on_cancel(3, "m", t);
+        s.on_removed(&[3], removed("id3"), t);
+        s.on_order_status(3, Ok(None), t + Duration::seconds(3));
+        assert!(s.tracked.contains_key(&3), "撤单后第一次 404 就不看了");
         // 连续几次都查不到才清理
         let mut s = st();
         placed(&mut s, 2, "0xbb");

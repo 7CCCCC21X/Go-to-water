@@ -770,6 +770,10 @@ impl Engine {
             if sm.unknown_exposure {
                 m.unknown_floor = max_event_loss;
             }
+            if let Some(why) = &sm.suspect {
+                warn!(market = %id, "重启前锚存疑：{why}。参考市场恢复并和锚对得上之前不挂单；确认没问题可以运行 prematch-mm unhalt {id}");
+                m.quoter.restore_suspect(why.clone());
+            }
             if let (Some(fp), Some(t)) = (sm.anchor_fp, sm.anchor_ref_time) {
                 // 漂移基准：新进程拿到同一组赔率（指纹相同）时沿用，重启前的漂移不会被抹掉
                 let mut values: Vec<(RefSource, f64)> = sm
@@ -855,6 +859,7 @@ impl Engine {
                     halted,
                     halted_at,
                     unknown_exposure: m.unknown_floor > 0.0,
+                    suspect: m.quoter.suspect().map(String::from),
                     anchor_fp: m.anchor_fp.filter(|_| has_ref),
                     anchor_ref_time: m.anchor_ref_time.filter(|_| has_ref),
                     anchor_ref_value,
@@ -4295,6 +4300,113 @@ token_b = "222"
             .market_status(h.market(), t0 + Duration::seconds(4));
         assert_eq!(s.kalshi_age_s, Some(4));
         assert!(s.line().contains("Kalshi4s"), "{}", s.line());
+    }
+
+    /// 重启后恢复的漂移基准只代表锚定时刻：停机期间赔率变了、新锚的时刻落在停机期间时，
+    /// 基准要用恢复后确认的价格，不能拿停机前的旧价去比
+    #[test]
+    fn anchor_set_during_downtime_is_not_compared_with_the_price_before_the_restart() {
+        let t_a = start() - Duration::hours(5);
+        let path = tmp_state("downtime");
+        let mut saved = SavedState::default();
+        saved.markets.insert(
+            "m".into(),
+            SavedMarket {
+                anchor_fp: Some(42),
+                anchor_ref_time: Some(t_a),
+                anchor_ref_values: [("polymarket".to_string(), 0.50)].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        let (mut store, _) = StateStore::open(path.clone(), "paper").unwrap();
+        store.save(&saved, t_a).unwrap();
+        // 12:05 停机，12:20 赔率大幅变化，12:30 重启：拿到的赔率是 12:20 读的
+        let t_r = t_a + Duration::minutes(30);
+        let mut h = Harness::new(CFG, t_r);
+        with_store(&mut h.engine, &path, "paper", t_r);
+        h.send(odds(t_a + Duration::minutes(20), 1.55, 2.53), t_r);
+        let fair = h.market().fair.as_ref().unwrap().p;
+        assert!((fair - 0.62).abs() < 0.01, "{fair}");
+        assert_eq!(
+            h.market().anchor_ref_time,
+            Some(t_a + Duration::minutes(20))
+        );
+        // 参考市场也早就到了新价位
+        let mid = (fair * 100.0).round() / 100.0;
+        let mut t = t_r;
+        while t <= t_r + Duration::seconds(60) {
+            h.send(reference(t, mid - 0.01, mid + 0.01, 1000.0), t);
+            h.send(Event::Tick, t);
+            t += Duration::seconds(5);
+        }
+        let m = h.market();
+        let p0 = m.refs[&RefSource::Polymarket]
+            .series
+            .reference_at(m.anchor_ref_time.unwrap(), STALE)
+            .unwrap();
+        assert!(
+            (p0 - mid).abs() < 1e-9,
+            "基准应是重启后确认的 {mid}，不是停机前的 0.50：{p0}"
+        );
+        assert!(m.quoter.halted().is_none(), "{:?}", m.quoter.halted());
+        assert!(m.quoter.suspect().is_none(), "{:?}", m.quoter.suspect());
+        assert!(h.quotes().0.is_some(), "{:?}", m.last_decision);
+    }
+
+    /// “锚存疑”（参考市场说过锚差很多、还没确认没问题）重启后也要保持：
+    /// 参考市场还不可用的话，新进程不能带着可能配反的锚恢复报价
+    #[test]
+    fn suspect_anchor_survives_a_restart_until_unhalted() {
+        let path = tmp_state("suspect");
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        with_store(&mut h.engine, &path, "paper", t0);
+        // 参考市场在 0.30，锚是 0.70（方向可能配反了）
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(15), 0.29, 0.31);
+        let t1 = t0 + Duration::seconds(15);
+        h.send(odds(t1, 1.43, 3.3), t1);
+        assert!(h.market().quoter.suspect().is_some());
+        assert!(h.quotes().0.is_none());
+        // 还没到熔断的 30 秒，参考市场就断了：不挂单
+        let t2 = t1 + Duration::seconds(5);
+        h.send(
+            Event::ReferenceDown {
+                market: "m".into(),
+                source: RefSource::Polymarket,
+            },
+            t2,
+        );
+        assert!(h.quotes().0.is_none(), "{:?}", h.market().last_decision);
+        assert!(h.market().quoter.halted().is_none());
+        h.engine.persist_final(t2);
+        // 重启：参考市场仍然不可用，同一组赔率进来也不挂单
+        let t3 = t2 + Duration::minutes(2);
+        let mut h2 = Harness::new(CFG, t3);
+        with_store(&mut h2.engine, &path, "paper", t3);
+        assert!(h2.market().quoter.suspect().is_some());
+        h2.send(odds(t3, 1.43, 3.3), t3);
+        assert!(h2.quotes().0.is_none(), "{:?}", h2.market().last_decision);
+        // 人工确认没问题：unhalt 解除，恢复报价（参考市场不可用时照常加宽）
+        h2.engine.unhalt("m", t3);
+        assert!(h2.market().quoter.suspect().is_none());
+        h2.send(Event::Tick, t3 + Duration::seconds(1));
+        assert!(h2.quotes().0.is_some(), "{:?}", h2.market().last_decision);
+    }
+
+    /// 参考盘口每 5 秒一帧、定时器每 5 秒一次，持续到 `to`。
+    fn idle_with_reference(
+        h: &mut Harness,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        bid: f64,
+        ask: f64,
+    ) {
+        let mut t = from;
+        while t <= to {
+            h.send(reference(t, bid, ask, 1000.0), t);
+            h.send(Event::Tick, t);
+            t += Duration::seconds(5);
+        }
     }
 
     #[test]
