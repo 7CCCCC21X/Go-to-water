@@ -554,7 +554,13 @@ impl Quoter {
             notes.push("无可用参考市场，加宽".into());
         } else {
             // —— 锚与参考市场的偏差 ——
-            let far = |r: &RefCalc| r.basis.abs() >= c.basis_halt;
+            // 现在差很多、而且锚定时刻（知道的话）也差很多，才算“锚和参考市场对不上”（比赛配错、
+            // A/B 反了）。锚定时刻对得上、之后参考市场才走开的，是锚过时了（突发消息、赔率还没
+            // 更新）：交给下面的漂移检查撤单等赔率刷新，不能当成配错去熔断
+            let far = |r: &RefCalc| {
+                r.basis.abs() >= c.basis_halt
+                    && r.basis_at_anchor.is_none_or(|b| b.abs() >= c.basis_halt)
+            };
             let names = refs.iter().map(|r| r.label).collect::<Vec<_>>().join(" / ");
             let confirmed: Vec<&RefCalc> = refs.iter().filter(|r| !r.provisional).collect();
             if !confirmed.is_empty() && confirmed.iter().all(|r| far(r)) {
@@ -1054,6 +1060,8 @@ impl Quoter {
         if bid_level.is_none() && ask_level.is_none() {
             notes.push("两边都不满足挂单条件（价格范围/数量/仓位上限/风控）".into());
         }
+        let bid_sells = bid_level.is_some_and(|l| x.risk.sells(QuoteSide::Bid, l.size));
+        let ask_sells = ask_level.is_some_and(|l| x.risk.sells(QuoteSide::Ask, l.size));
 
         let keep = c.min_edge * c.keep_edge_frac;
         Decision::Quote(QuotePlan {
@@ -1074,12 +1082,14 @@ impl Quoter {
                 } else {
                     c.reduce_min_edge
                 },
-            bid_max_size: if bid_budget.is_finite() {
+            // USDT 预算只约束买入。这一侧改成卖出手上的持仓时（见 shrink），上限按风控和可卖持仓：
+            // 以前仍按 USDT 预算算，卖出持仓的单比它大，下一轮就被当成超额撤掉，20 秒后又挂
+            bid_max_size: if bid_budget.is_finite() && !bid_sells {
                 bid_max.min(bid_budget / bid.max(1e-6))
             } else {
                 bid_max
             },
-            ask_max_size: if ask_budget.is_finite() {
+            ask_max_size: if ask_budget.is_finite() && !ask_sells {
                 ask_max.min(ask_budget / (1.0 - ask).max(1e-6))
             } else {
                 ask_max
@@ -1202,6 +1212,32 @@ mod tests {
                 assert!(x.risk.sells(side, l.size), "{room} {label}: 应当是卖出持仓");
             }
         }
+    }
+
+    /// USDT 不够、一侧改成卖出持仓时，计划里这一侧的上限不能还按 USDT 预算算：
+    /// 否则卖出持仓的单比上限大，下一轮对账就被撤掉，20 秒后又挂，循环不停
+    #[test]
+    fn a_sell_fallback_is_not_capped_by_the_usdt_budget() {
+        let cfg = QuoterConfig {
+            base_size: 50.0,
+            min_notional: 5.0,
+            max_net_shares: 1000.0,
+            ..QuoterConfig::default()
+        };
+        let mut pos = Position::default();
+        pos.apply(Execution::BuyB, 0.5, 15.0, 0.0);
+        let mut x = inputs(0.5);
+        x.risk = RiskView::new(&pos, 1000.0, 1000.0, 0.0, 8.0).with_sellable(0.0, 15.0);
+        let Decision::Quote(p) = Quoter::new(cfg).decide(&x) else {
+            panic!("应当报价")
+        };
+        let bid = p.bid.expect("买 A 一侧改成卖出 B");
+        assert!(x.risk.sells(QuoteSide::Bid, bid.size), "{bid:?}");
+        assert!(
+            bid.size <= p.bid_max_size + 1e-9,
+            "目标 {bid:?} 超过了自己的上限 {}",
+            p.bid_max_size
+        );
     }
 
     /// 刚撤掉的减仓卖单可能已经成交：新的卖单可能是在开反向仓，不能再按减仓门槛报价

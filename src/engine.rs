@@ -1831,13 +1831,16 @@ impl Engine {
         // 两头必须是同一种算法，否则参考市场只要稳定地偏离基准，每笔成交都会被算成“被知情资金打了”。
         // 不报价的时候也照常结算，markout 不会被推迟到恢复报价时
         m.mark_fair = m.fair.as_ref().map(|f| {
-            // 和锚差很多（报价时被忽略）的参考市场也不参与估值
+            // 和锚对不上（现在和锚定时刻都差很多，报价时被忽略）的参考市场也不参与估值；
+            // 锚定后才走开的（锚过时了）照常参与：估值要跟上
+            let halt = m.quoter.cfg.basis_halt;
             let drifts: Vec<f64> = refs
                 .iter()
                 .filter(|r| m.quoter.cfg.poly_signal_ok(&r.latest))
                 .filter(|r| {
-                    r.confirmed
-                        .is_some_and(|cf| (f.p - cf).abs() < m.quoter.cfg.basis_halt)
+                    let far_now = r.confirmed.is_some_and(|cf| (f.p - cf).abs() >= halt);
+                    let far_then = r.at_anchor.is_none_or(|a| (f.p - a).abs() >= halt);
+                    !(far_now && far_then)
                 })
                 .filter_map(|r| {
                     let (cf, a) = (r.confirmed?, r.at_anchor?);
@@ -2738,6 +2741,58 @@ settlement_verified = true
 
     fn approx(a: Option<f64>, b: f64) -> bool {
         a.is_some_and(|x| (x - b).abs() < 1e-9)
+    }
+
+    /// USDT 很少、手上有 B：改成卖出持仓的那张单挂上后要留在簿上，不能下一轮就撤、20 秒后再挂
+    #[test]
+    fn a_sell_of_held_shares_when_short_of_usdt_stays_on_the_book() {
+        let cfg = CFG_LIVE
+            .replace("[engine]\n", "[engine]\nallow_sell_inventory = true\n")
+            .replace(
+                "settlement_verified = true\n",
+                "settlement_verified = true\ninitial_position = { a = 0.0, b = 7.0, cost = 3.5 }\n",
+            );
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::without_balance(&cfg, t0);
+        l.e.handle(Event::Collateral { usdt: 4.0 }, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let (mut places, mut cancels) = (0, 0);
+        let mut t = t0;
+        while t < t0 + Duration::seconds(90) {
+            for c in l.cmds() {
+                match c {
+                    VenueCommand::Place { client_id, .. } => {
+                        places += 1;
+                        l.exec(
+                            ExecReport::Accepted {
+                                market: "m".into(),
+                                client_id,
+                                venue_id: format!("v{client_id}"),
+                            },
+                            t,
+                        );
+                    }
+                    VenueCommand::Cancel { client_id, .. } => {
+                        cancels += 1;
+                        l.exec(
+                            ExecReport::Cancelled {
+                                market: "m".into(),
+                                client_id,
+                            },
+                            t,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            t += Duration::seconds(1);
+            l.e.handle(Event::Tick, t);
+        }
+        assert!(places >= 1, "应当挂出卖出持仓的单");
+        assert!(
+            places <= 2 && cancels <= 1,
+            "挂了 {places} 次、撤了 {cancels} 次：在反复挂撤"
+        );
     }
 
     /// 25 秒后才确认接单：这一侧的拒单退避要等它在簿上活过 20 秒才清，不是一确认就清
@@ -5436,6 +5491,78 @@ token_b = "444"
         let mv = &view.markets[0];
         assert!(mv.fused_fair.is_none());
         assert!(mv.fair.is_some());
+    }
+
+    /// 锚定之后参考市场因突发消息移动 12¢、赔率还没更新：这是锚过时了，撤单等赔率刷新；
+    /// 不是“锚和参考市场对不上”（不能记成存疑，更不能 30 秒后熔断要人工解除）
+    #[test]
+    fn a_news_move_after_anchoring_waits_for_fresh_odds_instead_of_halting() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(20), 0.49, 0.51);
+        let t1 = t0 + Duration::seconds(20);
+        h.send(odds(t1, 1.95, 1.95), t1);
+        // 锚定后参考价稳定一阵（锚定时刻的参考价读得到）
+        idle_with_reference(&mut h, t1, t1 + Duration::seconds(30), 0.49, 0.51);
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+        // 突发消息：参考市场到 0.62，赔率没动，持续 90 秒
+        let t2 = t1 + Duration::seconds(35);
+        idle_with_reference(&mut h, t2, t2 + Duration::seconds(90), 0.61, 0.63);
+        assert!(
+            h.market().quoter.halted().is_none(),
+            "{:?}",
+            h.market().quoter.halted()
+        );
+        assert!(
+            h.market().quoter.suspect().is_none(),
+            "{:?}",
+            h.market().quoter.suspect()
+        );
+        match &h.market().last_decision {
+            Some(Decision::CancelAll {
+                halt: false,
+                refresh_anchor: true,
+                reason,
+            }) => assert!(reason.contains("自锚定后移动"), "{reason}"),
+            d => panic!("应当撤单等赔率刷新：{d:?}"),
+        }
+        // 估值跟上参考市场
+        let mark = h.market().mark_fair.unwrap();
+        assert!(mark > 0.58, "{mark}");
+    }
+
+    /// 赔率先动 12¢，参考市场 8 秒后才跟上（确认价有滞后）：可以短暂停挂，但不能熔断，跟上后恢复报价
+    #[test]
+    fn a_reference_that_follows_the_odds_a_few_seconds_late_does_not_halt() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(20), 0.49, 0.51);
+        let t1 = t0 + Duration::seconds(20);
+        h.send(odds(t1, 1.95, 1.95), t1);
+        idle_with_reference(&mut h, t1, t1 + Duration::seconds(30), 0.49, 0.51);
+        // 赔率变成约 0.62
+        let t2 = t1 + Duration::seconds(35);
+        h.send(odds(t2, 1.55, 2.53), t2);
+        let mut t = t2;
+        while t < t2 + Duration::seconds(8) {
+            t += Duration::seconds(1);
+            h.send(reference(t, 0.49, 0.51, 1000.0), t);
+            h.send(Event::Tick, t);
+        }
+        let mut quoted_again = false;
+        while t < t2 + Duration::seconds(120) {
+            t += Duration::seconds(1);
+            h.send(reference(t, 0.61, 0.63, 1000.0), t);
+            h.send(Event::Tick, t);
+            assert!(
+                h.market().quoter.halted().is_none(),
+                "{:?}",
+                h.market().quoter.halted()
+            );
+            quoted_again |= h.quotes().0.is_some();
+        }
+        assert!(quoted_again, "{:?}", h.market().last_decision);
+        assert!(h.market().quoter.suspect().is_none());
     }
 
     /// 参考盘口每 5 秒一帧、定时器每 5 秒一次，持续到 `to`。

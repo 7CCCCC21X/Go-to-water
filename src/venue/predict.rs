@@ -1792,6 +1792,13 @@ pub struct Tracked {
     pub engine_closed: bool,
     /// 已因异常（单位对不上、结算超时）上报过
     pub faulted: bool,
+    /// 在途的请求是撤单（不是查询）。撤单可以取代在途的查询（查询的回执按请求号作废），
+    /// 不用等它：读接口被限流时查询可能要等一分钟，撤单不能陪着等
+    pub in_flight_remove: bool,
+    /// 下单请求还没有回执（请求在排队、在途、在重新登录）。这期间按 hash 查到的 404 不算数：
+    /// 请求可能还没到交易所。以前下单拖过 120 秒就开始查，三次 404 后当成没下成并且不再跟踪，
+    /// 迟到的回执被丢掉，交易所上留下一张没人记账的活单
+    pub create_pending: bool,
 }
 
 impl Tracked {
@@ -1894,8 +1901,38 @@ const HTTP_TIMEOUT_SECS: u64 = 10;
 const REMOVE_429_RETRIES: u32 = 2;
 /// 等限流重置最多等多久（毫秒，见 `PredictRest::reset_wait`）。
 const MAX_RATE_WAIT_MS: u64 = 60_200;
-/// 下单请求发出去这么久还没有结果（任务异常退出）：当作结果未知，按 hash 去查。
+/// 下单请求发出去这么久还没有结果：先按 hash 查一查（交易所可能已经接单、只是回执慢）。
+/// 回执到之前查到的 404 不算数（见 `Tracked::create_pending`）。
 const PLACING_TIMEOUT_SECS: i64 = 120;
+
+/// 下单任务的回执：任务不管怎么结束（正常、出错、panic）都会给执行状态回一个结果，
+/// 订单不会一直停在“下单中 / 回执未到”。
+struct PlaceReply {
+    itx: mpsc::UnboundedSender<Internal>,
+    client_id: u64,
+    sent: bool,
+}
+
+impl PlaceReply {
+    fn send(mut self, result: Result<CreateResult, RestError>) {
+        self.sent = true;
+        let _ = self.itx.send(Internal::Placed {
+            client_id: self.client_id,
+            result,
+        });
+    }
+}
+
+impl Drop for PlaceReply {
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.itx.send(Internal::Placed {
+                client_id: self.client_id,
+                result: Err(RestError::Transport("下单任务异常结束，结果未知".into())),
+            });
+        }
+    }
+}
 
 fn fill_report(t: &Tracked, delta_wei: u128, total_raw: u128, now: DateTime<Utc>) -> ExecReport {
     ExecReport::Fill {
@@ -1964,6 +2001,8 @@ impl ExecState {
                 errors: 0,
                 engine_closed: false,
                 faulted: false,
+                in_flight_remove: false,
+                create_pending: true,
             },
         );
     }
@@ -1974,7 +2013,13 @@ impl ExecState {
         }
     }
 
-    fn remove_action(t: &Tracked) -> IoAction {
+    /// 已经有撤单在途（不是查询）：不再发新的撤单。
+    fn remove_in_flight(t: &Tracked) -> bool {
+        t.in_flight && t.in_flight_remove
+    }
+
+    fn remove_action(t: &mut Tracked) -> IoAction {
+        t.in_flight_remove = true;
         match &t.order_id {
             Some(id) => IoAction::RemoveIds {
                 client_ids: vec![t.client_id],
@@ -1996,6 +2041,7 @@ impl ExecState {
                 continue;
             };
             t.begin(now);
+            t.in_flight_remove = true;
             match &t.order_id {
                 Some(id) => {
                     by_id.0.push(*cid);
@@ -2023,7 +2069,8 @@ impl ExecState {
         out
     }
 
-    fn query_action(t: &Tracked) -> IoAction {
+    fn query_action(t: &mut Tracked) -> IoAction {
+        t.in_flight_remove = false;
         IoAction::QueryHash {
             client_id: t.client_id,
             hash: t.hash.clone(),
@@ -2062,10 +2109,11 @@ impl ExecState {
             ),
             TState::Open | TState::Cancelling => {
                 t.state = TState::Cancelling;
-                if t.in_flight {
-                    // 已有撤单或查询在途：等它回来再决定
+                if Self::remove_in_flight(t) {
+                    // 已有撤单在途：等它回来再决定
                     return (vec![], vec![]);
                 }
+                // 在途的只是查询：直接撤，取代那次查询（它的回执按请求号作废）
                 t.begin(now);
                 (vec![], vec![Self::remove_action(t)])
             }
@@ -2095,13 +2143,14 @@ impl ExecState {
             if !matches!(t.state, TState::Open | TState::Cancelling) {
                 continue;
             }
-            // 先标成“撤单中”再看有没有在途请求（和 on_cancel 一致）。有查询在途的单如果留在
-            // Open，查询回来看到 OPEN 时不会补发撤单，这张单就一直留在簿上
+            // 先标成“撤单中”。已经有撤单在途就等它；在途的只是查询的话直接撤（取代那次查询，
+            // 它的回执按请求号作废）——查询可能在等读接口限流，撤单不能陪着等
             t.state = TState::Cancelling;
-            if t.in_flight {
+            if Self::remove_in_flight(t) {
                 continue;
             }
             t.begin(now);
+            t.in_flight_remove = true;
             match &t.order_id {
                 Some(id) => by_id.push((t.client_id, id.clone())),
                 None => by_hash.push((t.client_id, t.hash.clone())),
@@ -2130,8 +2179,19 @@ impl ExecState {
         now: DateTime<Utc>,
     ) -> (Vec<ExecReport>, Vec<IoAction>) {
         let Some(t) = self.tracked.get_mut(&client_id) else {
+            // 已经不跟踪的单（不应该发生）却下成功了：它在簿上、没人记账，马上撤掉
+            if let Ok(r) = &result {
+                error!(client_id, order_id = %r.order_id, "收到一张已不再跟踪的订单的下单成功回执：立即撤掉，请核对是否有成交");
+                return (
+                    vec![],
+                    vec![IoAction::RemoveOrphans {
+                        ids: vec![r.order_id.clone()],
+                    }],
+                );
+            }
             return (vec![], vec![]);
         };
+        t.create_pending = false;
         let market = t.market.clone();
         if !matches!(t.state, TState::Placing | TState::Unknown) {
             // 查询已经先一步确定了状态：回执只补 order id，不回退状态
@@ -2150,12 +2210,13 @@ impl ExecState {
                 t.order_id = Some(r.order_id.clone());
                 t.state = TState::Open;
                 t.next_check = None;
+                // 交易所刚确认了这张单：之前查不到的次数（请求还没到 / 读副本延迟）作废
+                t.not_found = 0;
                 let mut actions = vec![];
                 if t.cancel_requested {
-                    // 引擎早就要撤：记成“撤单中”。有查询在途时等它回来再撤（回来时看到撤单中会安排
-                    // 重撤）；以前停在 Open，那次查询回来什么也不做，撤单就丢了
+                    // 引擎早就要撤：现在知道它在簿上了，撤掉（在途的查询被取代）
                     t.state = TState::Cancelling;
-                    if !t.in_flight {
+                    if !Self::remove_in_flight(t) {
                         t.begin(now);
                         actions.push(Self::remove_action(t));
                     }
@@ -2402,10 +2463,10 @@ impl ExecState {
                         venue_id: vo.id.clone(),
                     });
                     if t.cancel_requested {
-                        // 引擎早就要撤：现在知道它在簿上了，撤掉。有查询在途时先记成“撤单中”，
-                        // 查询回来后安排重撤——以前停在 Open，查询回来什么也不做，撤单就丢了
+                        // 引擎早就要撤：现在知道它在簿上了，撤掉（在途的查询被取代；已有撤单在途
+                        // 就等它）
                         t.state = TState::Cancelling;
-                        if !t.in_flight {
+                        if !Self::remove_in_flight(t) {
                             t.begin(now);
                             actions.push(Self::remove_action(t));
                         }
@@ -2625,6 +2686,10 @@ impl ExecState {
             }
             // 只有交易所明确回 404 才会走到这里（格式不对的 200 是错误，见 PredictRest::order_by_hash）
             Ok(None) => match t.state {
+                TState::Unknown | TState::Placing if t.create_pending => {
+                    // 下单请求还没有回执：可能还没到交易所，404 不说明任何问题，等回执
+                    t.schedule(now + Duration::seconds(5), NextAction::Query);
+                }
                 TState::Unknown | TState::Placing => {
                     // 要连续几次明确的 404 才当作没下成。不能按查询次数算：超时、5xx 的查询
                     // 什么都没证明，两次超时之后的第一个 404（主从延迟时可能是假的）就会让
@@ -2752,7 +2817,11 @@ impl ExecState {
                 drop_ids.push(t.client_id);
                 continue;
             }
-            if !t.in_flight && t.next_check.is_some_and(|c| c <= now) {
+            // 到时间的重撤不等在途的查询（查询可能在等读接口限流）；在途的是撤单就等它
+            let due = t.next_check.is_some_and(|c| c <= now);
+            let may_go =
+                !t.in_flight || (t.next_action == NextAction::Remove && !t.in_flight_remove);
+            if due && may_go {
                 let action = t.next_action;
                 t.begin(now);
                 out.push(match action {
@@ -3223,9 +3292,15 @@ impl PredictExecutor {
                             let itx = itx.clone();
                             let permits = place_permits.clone();
                             tokio::spawn(async move {
+                                // 任务异常结束（panic）时也回一个“结果未知”，见 PlaceReply
+                                let reply = PlaceReply {
+                                    itx,
+                                    client_id,
+                                    sent: false,
+                                };
                                 let _p = permits.acquire_owned().await;
                                 let result = rest.create_order(&body).await;
-                                let _ = itx.send(Internal::Placed { client_id, result });
+                                reply.send(result);
                             });
                         }
                         (vec![], vec![])
@@ -4245,18 +4320,45 @@ token_b = "222"
             "{acts:?}"
         );
         assert!(s.tracked[&1].in_flight);
-        // 这时全撤：不重复发请求，但要记住这张单要撤
-        assert!(s.on_cancel_all(None, later).is_empty());
-        // 查询回来：还在簿上 → 稍后补发撤单
-        let (r, a) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "OPEN"))), later);
-        assert!(r.is_empty() && a.is_empty(), "{r:?} {a:?}");
-        let acts = s.on_tick(later + Duration::seconds(2));
+        let query_op = s.op_of(1).unwrap();
+        // 这时全撤：直接撤，不等那次查询（查询可能在等读接口限流）
+        let acts = s.on_cancel_all(None, later);
         assert_eq!(
             acts,
             vec![IoAction::RemoveIds {
                 client_ids: vec![1],
                 ids: vec!["id1".into()]
             }]
+        );
+        // 那次查询的回执作废（执行器按请求号丢掉）；撤单在途时不再重复发撤单
+        assert!(!s.is_current(1, query_op));
+        assert!(s.on_cancel_all(None, later).is_empty());
+        assert!(s.on_tick(later + Duration::seconds(2)).is_empty());
+    }
+
+    /// 读接口被限流、查询在等：引擎要撤的单马上撤，到时间的重撤也不等查询
+    #[test]
+    fn cancels_do_not_wait_behind_a_query() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        let t = t0() + Duration::seconds(10);
+        s.on_open_orders(&[], t);
+        assert!(queries(&s.on_tick(t), 1));
+        let (_, acts) = s.on_cancel(1, "m", t);
+        assert!(removes(&acts, 1), "撤单在等查询：{acts:?}");
+        // 撤单返回单个 401 → 查 → 还在簿上 → 2 秒后重撤；这时又有一次查询在途（OPEN 列表缺它）
+        s.on_removed(
+            &[1],
+            Err(parse_error(401, r#"{"error":"unauthorized"}"#)),
+            t,
+        );
+        s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "OPEN"))), t);
+        let tq = t + Duration::seconds(1);
+        s.tracked.get_mut(&1).unwrap().in_flight = true;
+        s.tracked.get_mut(&1).unwrap().in_flight_remove = false;
+        assert!(
+            removes(&s.on_tick(tq + Duration::seconds(2)), 1),
+            "到时间的重撤在等查询"
         );
     }
 
@@ -4439,7 +4541,14 @@ token_b = "222"
         let t = t0() + Duration::seconds(10);
         s.on_open_orders(&[], t);
         assert!(queries(&s.on_tick(t), 1));
-        assert!(s.on_cancel_all(None, t).is_empty(), "查询在途时先不发");
+        // 撤单直接发出（取代在途的查询）；单个 401 → 查 → 还在簿上 → 稍后重撤
+        assert!(removes(&s.on_cancel_all(None, t), 1));
+        let (_, acts) = s.on_removed(
+            &[1],
+            Err(parse_error(401, r#"{"error":"unauthorized"}"#)),
+            t,
+        );
+        assert!(queries(&acts, 1));
         s.on_order_status(
             1,
             Ok(Some(vo("id1", "0xaa", 0, "OPEN"))),
@@ -5397,6 +5506,94 @@ token_b = "222"
         let acts = s.on_tick(t0() + Duration::seconds(PLACING_TIMEOUT_SECS + 1));
         assert!(queries(&acts, 1), "{acts:?}");
         assert_eq!(s.tracked[&1].state, TState::Unknown);
+    }
+
+    /// 下单请求拖了很久（排队、重新登录）：按 hash 查到的 404 不能让它被当成“没下成”而丢掉，
+    /// 等回执到了照常接上；回执证实订单存在后，之前的 404 计数清零
+    #[test]
+    fn a_slow_placement_is_not_given_up_before_its_reply_arrives() {
+        let mut s = st();
+        track(&mut s, 1, "0xaa");
+        let mut t = t0() + Duration::seconds(PLACING_TIMEOUT_SECS + 1);
+        assert!(queries(&s.on_tick(t), 1));
+        for _ in 0..5 {
+            let (r, _) = s.on_order_status(1, Ok(None), t);
+            assert!(r.is_empty(), "回执未到就下结论：{r:?}");
+            t += Duration::seconds(5);
+            s.on_tick(t);
+        }
+        assert!(s.tracked.contains_key(&1));
+        let (r, _) = s.on_placed(
+            1,
+            Ok(CreateResult {
+                order_id: "id1".into(),
+                order_hash: "0xaa".into(),
+            }),
+            t,
+        );
+        assert!(matches!(&r[..], [ExecReport::Accepted { .. }]), "{r:?}");
+        assert_eq!(s.tracked[&1].state, TState::Open);
+        // 之前就算有过 404，回执到了也作废：之后一次假 404 不能把活单当成已撤
+        s.tracked.get_mut(&1).unwrap().not_found = 2;
+        let mut s2 = st();
+        track(&mut s2, 2, "0xbb");
+        s2.tracked.get_mut(&2).unwrap().not_found = 2;
+        s2.on_placed(
+            2,
+            Ok(CreateResult {
+                order_id: "id2".into(),
+                order_hash: "0xbb".into(),
+            }),
+            t,
+        );
+        let (r, _) = s2.on_order_status(2, Ok(None), t + Duration::seconds(2));
+        assert!(!has_cancelled(&r, 2), "{r:?}");
+    }
+
+    /// 已经不跟踪的单却收到下单成功的回执：马上撤掉（它在簿上、没人记账）
+    #[test]
+    fn a_success_reply_for_an_untracked_order_cancels_it() {
+        let mut s = st();
+        let (r, acts) = s.on_placed(
+            9,
+            Ok(CreateResult {
+                order_id: "id9".into(),
+                order_hash: "0x99".into(),
+            }),
+            t0(),
+        );
+        assert!(r.is_empty());
+        assert!(
+            matches!(&acts[..], [IoAction::RemoveOrphans { ids }] if ids == &vec!["id9".to_string()]),
+            "{acts:?}"
+        );
+    }
+
+    /// 下单任务异常结束（没来得及回执）：也会回一个“结果未知”
+    #[test]
+    fn a_placement_task_that_dies_still_replies() {
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        drop(PlaceReply {
+            itx,
+            client_id: 5,
+            sent: false,
+        });
+        match irx.try_recv() {
+            Ok(Internal::Placed {
+                client_id: 5,
+                result: Err(e),
+            }) => assert!(e.outcome_unknown(), "{e}"),
+            _ => panic!("没有收到“结果未知”的回执"),
+        }
+        let (itx, mut irx) = mpsc::unbounded_channel();
+        PlaceReply {
+            itx,
+            client_id: 6,
+            sent: false,
+        }
+        .send(Err(RestError::Transport("x".into())));
+        assert!(irx.try_recv().is_ok());
+        assert!(irx.try_recv().is_err(), "只回一次");
     }
 
     /// 启动时的成本：Predict 记的持仓数量和链上对不上（索引落后）时不能拿它的均价算
