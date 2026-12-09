@@ -445,6 +445,8 @@ impl Quoter {
         self.basis_ewma = None;
         self.basis_suspect = None;
         self.basis_seen = None;
+        // 解除前看到的“反向”次数也作废：否则解除后 10 秒内再看到一次就凑够次数又熔断
+        self.flip_seen = None;
     }
 
     pub fn halt(&mut self, reason: impl Into<String>) {
@@ -919,6 +921,7 @@ impl Quoter {
                             cost: f64,
                             max: f64,
                             sellable: f64,
+                            reducing_only: Option<f64>,
                             label: &str|
          -> Option<QuoteLevel> {
             if !side_ok {
@@ -929,10 +932,17 @@ impl Quoter {
                 return (size >= min_sell - 1e-9).then_some(QuoteLevel { price: 0.0, size });
             }
             // 最小下单额：不够就在硬上限内补足；补不足的话，手上有持仓就改成把它卖掉（不占
-            // USDT），也没有就不挂
+            // USDT），也没有就不挂。按减仓门槛报价的单（`reducing_only` = 最多能减多少）补足后
+            // 不能越过零：越过的那部分是在开反向仓，却只按减仓的价格要求挂出去
             let need = ceil_step(c.min_notional / cost.max(1e-6));
             if size < need {
-                if need <= max + 1e-9 {
+                if reducing_only.is_some_and(|r| need > r + 1e-9) {
+                    notes.push(format!(
+                        "{label} 凑到最小下单额 {:.2} USDT 会越过零变成反向持仓（这张单按减仓价报），不挂",
+                        c.min_notional
+                    ));
+                    return None;
+                } else if need <= max + 1e-9 {
                     size = need;
                 } else if let Some(l) = sell_all(max, sellable) {
                     notes.push(format!(
@@ -954,10 +964,26 @@ impl Quoter {
         // 最终价格落回 tick 网格的精确表示（避免 0.47000000000000003 这种浮点尾巴）
         let snap = |p: f64| (p / c.tick).round() * c.tick;
         let (bid, ask) = (snap(bid), snap(ask));
-        let mut bid_level = size_for(bid_ok, bid, bid_max, x.risk.sellable_b, "买单")
-            .map(|l| QuoteLevel { price: bid, ..l });
-        let mut ask_level = size_for(ask_ok, 1.0 - ask, ask_max, x.risk.sellable_a, "卖单")
-            .map(|l| QuoteLevel { price: ask, ..l });
+        let reducing_only =
+            |increases: bool, side: QuoteSide| (!increases).then(|| x.risk.reducible(side));
+        let mut bid_level = size_for(
+            bid_ok,
+            bid,
+            bid_max,
+            x.risk.sellable_b,
+            reducing_only(bid_increases, QuoteSide::Bid),
+            "买单",
+        )
+        .map(|l| QuoteLevel { price: bid, ..l });
+        let mut ask_level = size_for(
+            ask_ok,
+            1.0 - ask,
+            ask_max,
+            x.risk.sellable_a,
+            reducing_only(ask_increases, QuoteSide::Ask),
+            "卖单",
+        )
+        .map(|l| QuoteLevel { price: ask, ..l });
 
         // 两侧都要买入时共用同一份 USDT：分别按整份额度限量，合计会超出余额（链上结算失败）。
         // 减仓一侧优先拿够，都不是减仓就按比例分。
@@ -1456,6 +1482,69 @@ mod tests {
         ));
         q.reset_halt();
         assert!(matches!(q.decide(&y), Decision::Quote(_)));
+    }
+
+    /// 解除熔断时，之前累计的“盘口疑似 A/B 配反”次数也清掉：解除后再看到一次不能立刻又熔断
+    #[test]
+    fn unhalting_clears_the_flip_count() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let at = |secs: i64| {
+            let mut y = inputs(0.70);
+            y.now = now() + Duration::seconds(secs);
+            y.fair = Some(fv(0.70, 0));
+            // 自家盘口中间价 0.30 ≈ 1 − 公允价，两边都够深
+            y.venue_top = Top {
+                bid: Some(Level {
+                    price: 0.29,
+                    size: 1000.0,
+                }),
+                ask: Some(Level {
+                    price: 0.31,
+                    size: 1000.0,
+                }),
+            };
+            y
+        };
+        for secs in [0, 8] {
+            assert!(matches!(
+                q.decide(&at(secs)),
+                Decision::CancelAll { halt: false, .. }
+            ));
+        }
+        q.reset_halt();
+        match q.decide(&at(12)) {
+            Decision::CancelAll {
+                halt: false,
+                reason,
+                ..
+            } => assert!(reason.contains("1/3"), "{reason}"),
+            d => panic!("解除后第一次看到就熔断了：{d:?}"),
+        }
+    }
+
+    /// 按减仓门槛报价的单，凑最小下单额时不能越过零（越过的部分是在开反向仓）
+    #[test]
+    fn a_reduce_priced_order_is_not_bumped_past_zero_for_the_minimum() {
+        let cfg = QuoterConfig {
+            base_size: 5.0,
+            min_size: 1.0,
+            min_notional: 5.0,
+            max_net_shares: 1000.0,
+            ..QuoterConfig::default()
+        };
+        // 多 6 股：卖单按减仓价报，5 股只值 2.4 USDT，凑到 5 USDT 要 10 股以上，会变成空 4 股
+        let x = with_net(inputs(0.5), 6.0);
+        let Decision::Quote(p) = Quoter::new(cfg).decide(&x) else {
+            panic!("应当报价")
+        };
+        if let Some(a) = p.ask {
+            assert!(a.size <= 6.0 + 1e-9, "减仓价的卖单越过了零：{a:?}");
+        }
+        assert!(
+            p.notes.iter().any(|n| n.contains("越过零")),
+            "{:?}",
+            p.notes
+        );
     }
 
     /// 参考市场说“锚差很多”之后、熔断确认之前就消失了（断线 / 盘口变薄）：

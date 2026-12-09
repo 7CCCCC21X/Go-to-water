@@ -4,7 +4,10 @@
 //! 把它和一个静态页面交给浏览器。
 //!
 //! - 只有设置了环境变量 `DASHBOARD_PASSWORD`（至少 12 个字符）才启用。浏览器弹窗登录，用户名随意。
-//! - 监听 `0.0.0.0:$PORT`：Railway 会注入 `PORT`，本地默认 8080。
+//! - 端口 `$PORT`（Railway 会注入，本地默认 8080）。监听地址：设了 `DASHBOARD_BIND` 就用它；
+//!   否则设了 `PORT`（Railway，平台负责 HTTPS）时监听所有地址，没设时只监听本机 127.0.0.1——
+//!   本地运行时看板是明文 HTTP，不该让同一网络里的其他人连上来（密码是明文传的）。
+//!   容器镜像里设了 `DASHBOARD_BIND=0.0.0.0`（容器之外只能通过映射的端口访问）。
 //! - 只读：没有任何能改变程序状态的接口。`/healthz` 不需要密码，只回 `ok`。
 //! - 快照里没有任何密钥。
 
@@ -264,13 +267,22 @@ impl std::fmt::Debug for DashboardConfig {
 impl DashboardConfig {
     /// 从环境变量读：没设 `DASHBOARD_PASSWORD` → `None`（不启用）。
     pub fn from_env() -> Result<Option<Self>> {
-        Self::from_values(
+        Self::from_values_bind(
             std::env::var("DASHBOARD_PASSWORD").ok().as_deref(),
             std::env::var("PORT").ok().as_deref(),
+            std::env::var("DASHBOARD_BIND").ok().as_deref(),
         )
     }
 
     pub fn from_values(password: Option<&str>, port: Option<&str>) -> Result<Option<Self>> {
+        Self::from_values_bind(password, port, None)
+    }
+
+    pub fn from_values_bind(
+        password: Option<&str>,
+        port: Option<&str>,
+        bind: Option<&str>,
+    ) -> Result<Option<Self>> {
         let Some(password) = password.map(str::trim).filter(|p| !p.is_empty()) else {
             return Ok(None);
         };
@@ -279,14 +291,23 @@ impl DashboardConfig {
                 "DASHBOARD_PASSWORD 至少要 {MIN_PASSWORD_CHARS} 个字符：看板可能暴露在公网上（不想启用看板就不要设这个变量）"
             );
         }
-        let port = match port.map(str::trim).filter(|p| !p.is_empty()) {
+        let port_set = port.map(str::trim).filter(|p| !p.is_empty());
+        let port = match port_set {
             Some(p) => p
                 .parse::<u16>()
                 .with_context(|| format!("PORT 不是有效端口：{p:?}"))?,
             None => 8080,
         };
+        let host: std::net::IpAddr = match bind.map(str::trim).filter(|b| !b.is_empty()) {
+            Some(b) => b
+                .parse()
+                .with_context(|| format!("DASHBOARD_BIND 不是有效的 IP 地址：{b:?}"))?,
+            // Railway：平台在前面做 HTTPS，程序要监听所有地址它才连得上
+            None if port_set.is_some() => [0, 0, 0, 0].into(),
+            None => [127, 0, 0, 1].into(),
+        };
         Ok(Some(Self {
-            addr: SocketAddr::from(([0, 0, 0, 0], port)),
+            addr: SocketAddr::new(host, port),
             password: password.to_string(),
         }))
     }
@@ -294,15 +315,31 @@ impl DashboardConfig {
 
 /// HTTP Basic 认证：只核对密码（用户名随意），常数时间比较。
 #[derive(Clone)]
+/// 只存“随机密钥 + 密码”的哈希，不存密码本身；比较的是两个定长的哈希，耗时和输入的长度无关
+/// （以前直接比字节串，长度不同时立刻返回，能看出密码有多长）。
 pub struct Auth {
-    password: Vec<u8>,
+    key: [u8; 32],
+    digest: [u8; 32],
 }
 
 impl Auth {
     pub fn new(cfg: &DashboardConfig) -> Self {
-        Self {
-            password: cfg.password.as_bytes().to_vec(),
+        let mut key = [0u8; 32];
+        if getrandom::fill(&mut key).is_err() {
+            // 拿不到系统随机数（几乎不会）：退回用时间，哈希仍然是定长比较
+            let t = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+            key[..8].copy_from_slice(&t.to_le_bytes());
         }
+        let digest = Self::hash(&key, cfg.password.as_bytes());
+        Self { key, digest }
+    }
+
+    fn hash(key: &[u8; 32], password: &[u8]) -> [u8; 32] {
+        use sha3::{Digest, Keccak256};
+        let mut h = Keccak256::new();
+        h.update(key);
+        h.update(password);
+        h.finalize().into()
     }
 
     pub fn check(&self, headers: &HeaderMap) -> bool {
@@ -323,7 +360,9 @@ impl Auth {
         let Some(colon) = raw.iter().position(|&c| c == b':') else {
             return false;
         };
-        raw[colon + 1..].ct_eq(&self.password).into()
+        Self::hash(&self.key, &raw[colon + 1..])
+            .ct_eq(&self.digest)
+            .into()
     }
 }
 
@@ -420,16 +459,35 @@ async fn serve_with(
     }
 }
 
+/// HEAD 和 GET 一样处理、只是不带响应体（有的监控用 HEAD 探活，以前回 405）。
 async fn respond(
     shared: &Shared,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
 ) -> Response<Full<Bytes>> {
+    if *method == Method::HEAD {
+        let r = respond_get(shared, &Method::GET, path, headers).await;
+        let (parts, _) = r.into_parts();
+        return Response::from_parts(parts, Full::new(Bytes::new()));
+    }
+    respond_get(shared, method, path, headers).await
+}
+
+async fn respond_get(
+    shared: &Shared,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Response<Full<Bytes>> {
     if method != Method::GET {
-        let mut r = reply(StatusCode::METHOD_NOT_ALLOWED, TEXT, "只读看板，只支持 GET");
+        let mut r = reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            TEXT,
+            "只读看板，只支持 GET / HEAD",
+        );
         r.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+            .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         return r;
     }
     if path == "/healthz" {
@@ -547,9 +605,37 @@ mod tests {
             .unwrap();
         assert_eq!(c.addr.port(), 4321);
         assert_eq!(cfg().addr.port(), 8080);
+        // 监听地址：本地默认只监听本机；Railway（设了 PORT）监听所有地址；可以用 DASHBOARD_BIND 指定
+        assert!(cfg().addr.ip().is_loopback());
+        assert!(c.addr.ip().is_unspecified());
+        let b = DashboardConfig::from_values_bind(Some("a-long-enough-pw"), None, Some("0.0.0.0"))
+            .unwrap()
+            .unwrap();
+        assert!(b.addr.ip().is_unspecified() && b.addr.port() == 8080);
+        assert!(
+            DashboardConfig::from_values_bind(Some("a-long-enough-pw"), None, Some("nope"))
+                .is_err()
+        );
         assert!(DashboardConfig::from_values(Some("a-long-enough-pw"), Some("x")).is_err());
         // Debug 不泄露密码
         assert!(!format!("{c:?}").contains("long-enough"));
+    }
+
+    /// 内存里只有哈希，没有密码原文
+    #[test]
+    fn the_password_itself_is_not_kept() {
+        let auth = Auth::new(&cfg());
+        let pw = b"correct horse battery";
+        assert!(!auth.key.windows(4).any(|w| pw.windows(4).any(|p| p == w)));
+        assert!(
+            !auth
+                .digest
+                .windows(4)
+                .any(|w| pw.windows(4).any(|p| p == w))
+        );
+        assert!(auth.check(&basic("x:correct horse battery")));
+        assert!(!auth.check(&basic("x:correct horse batter")));
+        assert!(!auth.check(&basic("x:correct horse battery!")));
     }
 
     #[test]
@@ -592,6 +678,12 @@ mod tests {
 
         let r = respond(&s, &Method::GET, "/healthz", &none).await;
         assert_eq!(r.status(), StatusCode::OK);
+        // HEAD 探活：200、不带内容
+        let r = respond(&s, &Method::HEAD, "/healthz", &none).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(body(r).await.is_empty());
+        let r = respond(&s, &Method::POST, "/healthz", &none).await;
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
 
         for path in ["/", "/app.js", "/app.css", "/api/status", "/nope"] {
             let r = respond(&s, &Method::GET, path, &none).await;

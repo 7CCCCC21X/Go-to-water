@@ -223,13 +223,13 @@ pub fn parse_orderbooks(v: &Value) -> Result<HashMap<String, Value>> {
         .get("orderbooks")
         .and_then(Value::as_array)
         .ok_or_else(|| anyhow!("Kalshi 订单簿响应里没有 orderbooks 数组"))?;
+    // 没有 orderbook_fp（或不是对象）的条目当作没返回：以前按空盘口处理，B 队缺了就只拿 A 队的
+    // 一半合成盘口；当作缺失的话，这场这一次明确没有 Kalshi 价格（见 sub_book）
     Ok(items
         .iter()
         .filter_map(|ob| {
-            Some((
-                ob.get("ticker")?.as_str()?.to_string(),
-                ob.get("orderbook_fp").cloned().unwrap_or(Value::Null),
-            ))
+            let fp = ob.get("orderbook_fp").filter(|v| v.is_object())?;
+            Some((ob.get("ticker")?.as_str()?.to_string(), fp.clone()))
         })
         .collect())
 }
@@ -311,9 +311,10 @@ async fn get_once(
         }
         _ => {}
     }
-    resp.json()
+    let body = crate::net::read_limited(resp, crate::net::MAX_BODY)
         .await
-        .map_err(|e| KalshiError::Other(format!("响应不是 JSON：{}", e.without_url())))
+        .map_err(KalshiError::Other)?;
+    serde_json::from_slice(&body).map_err(|e| KalshiError::Other(format!("响应不是 JSON：{e}")))
 }
 
 fn enc(s: &str) -> String {
@@ -414,13 +415,29 @@ pub async fn fetch_books(
     cfg: &KalshiConfig,
     tickers: &[String],
 ) -> Result<HashMap<String, Value>, KalshiError> {
+    fetch_books_with(http, cfg, tickers, true).await
+}
+
+/// `retry`：被限流时在这里退避重试（一次性的查询用）。轮询循环不重试，由循环自己拉长间隔——
+/// 以前每轮在这里重试 3 次、卡 3.5 秒，循环自己的退避再叠上去
+async fn fetch_books_with(
+    http: &reqwest::Client,
+    cfg: &KalshiConfig,
+    tickers: &[String],
+    retry: bool,
+) -> Result<HashMap<String, Value>, KalshiError> {
     let mut out = HashMap::new();
     for chunk in tickers.chunks(100) {
         let q: Vec<String> = chunk
             .iter()
             .map(|t| format!("tickers={}", enc(t)))
             .collect();
-        let v = get(http, cfg, &format!("/markets/orderbooks?{}", q.join("&"))).await?;
+        let path = format!("/markets/orderbooks?{}", q.join("&"));
+        let v = if retry {
+            get(http, cfg, &path).await?
+        } else {
+            get_once(http, cfg, &path).await?
+        };
         out.extend(parse_orderbooks(&v).map_err(|e| KalshiError::Other(format!("{e:#}")))?);
     }
     Ok(out)
@@ -578,6 +595,10 @@ async fn poll_loop(
     let mut next_recheck = tokio::time::Instant::now() + timing.recheck_every;
     let mut round: Option<StatusRound> = None;
     let mut wait = timing.base;
+    // 状态复查被限流 / 出错：单独退避（不影响拉盘口的节奏）。以前复查被限流时把盘口的间隔翻倍，
+    // 下一次盘口成功又重置，复查接着每个周期撞一次 429
+    let mut status_pause_until: Option<tokio::time::Instant> = None;
+    let mut status_backoff = timing.max_wait;
     let mut failures = 0u32;
     let mut down = false;
     // 批量返回里连续缺了多少次（只用来控制提醒的频率）
@@ -606,7 +627,7 @@ async fn poll_loop(
             .collect();
         // 复查状态花掉的时间从下面的等待里扣掉，拉盘口的节奏不变
         let mut spent = std::time::Duration::ZERO;
-        match fetch_books(http, cfg, &tickers).await {
+        match fetch_books_with(http, cfg, &tickers, false).await {
             Ok(books) => {
                 failures = 0;
                 down = false;
@@ -640,18 +661,30 @@ async fn poll_loop(
                     }
                 }
                 // 盘口拉成功了才顺带复查一个 ticker：被限流、出错的时候不再多发请求
-                if let Some(r) = round.as_mut() {
+                let status_paused =
+                    status_pause_until.is_some_and(|t| tokio::time::Instant::now() < t);
+                if let Some(r) = round.as_mut().filter(|_| !status_paused) {
                     if let Some((market, ticker)) = r.next() {
                         let t0 = tokio::time::Instant::now();
                         let status = match ticker_status(http, cfg, &ticker, timing.status_timeout)
                             .await
                         {
-                            Ok(st) => Some(st),
+                            Ok(st) => {
+                                status_pause_until = None;
+                                status_backoff = timing.max_wait;
+                                Some(st)
+                            }
+                            // 市场不存在了（下架、ticker 改了）：不能再当成正在交易
+                            Err(KalshiError::NotFound) => {
+                                status_pause_until = None;
+                                status_backoff = timing.max_wait;
+                                Some("不存在（404）".to_string())
+                            }
                             Err(e) => {
                                 debug!(market = %market, ticker = %ticker, "复查 Kalshi 市场失败：{e}");
-                                if matches!(e, KalshiError::RateLimited) {
-                                    wait = (wait * 2).min(timing.max_wait);
-                                }
+                                status_pause_until =
+                                    Some(tokio::time::Instant::now() + status_backoff);
+                                status_backoff = (status_backoff * 2).min(timing.recheck_every);
                                 None
                             }
                         };
@@ -676,9 +709,8 @@ async fn poll_loop(
             }
             Err(e) => {
                 failures += 1;
-                if matches!(e, KalshiError::RateLimited) {
-                    wait = (wait * 2).min(timing.max_wait);
-                }
+                // 限流、5xx、超时都退避（以前只有限流退避，服务端出错时照样每个周期打一次）
+                wait = (wait * 2).min(timing.max_wait);
                 if failures == 1 || failures.is_multiple_of(20) {
                     warn!(failures, "拉取 Kalshi 订单簿失败：{e}");
                 }
@@ -1021,6 +1053,8 @@ mod tests {
         /// 每场比赛收到盘口的时刻、有没有价格
         frames: HashMap<MarketId, Vec<(std::time::Instant, bool)>>,
         status: Vec<(MarketId, bool, String)>,
+        /// 收到的“参考市场断了”
+        down: usize,
     }
 
     /// 用假 Kalshi 跑一段时间的轮询，收集发给引擎的事件。
@@ -1044,6 +1078,7 @@ mod tests {
         let mut seen = Seen {
             frames: HashMap::new(),
             status: Vec::new(),
+            down: 0,
         };
         let end = tokio::time::Instant::now() + std::time::Duration::from_millis(run_ms);
         while let Ok(Some(ev)) = tokio::time::timeout_at(end, ev_rx.recv()).await {
@@ -1059,6 +1094,7 @@ mod tests {
                     reason,
                     ..
                 } => seen.status.push((market, usable, reason)),
+                Event::ReferenceDown { .. } => seen.down += 1,
                 _ => {}
             }
         }
@@ -1155,6 +1191,90 @@ mod tests {
         );
     }
 
+    /// 服务端出错（5xx）也退避，不是每个周期照打；被限流时不在一轮里内部重试（卡 3.5 秒），
+    /// 由循环自己拉长间隔，连续失败很快就告诉引擎参考断了
+    #[tokio::test]
+    async fn book_errors_back_off_and_rate_limits_are_not_retried_inline() {
+        static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn server_error(_path: &str) -> (u64, u16, String) {
+            HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (0, 500, "{}".into())
+        }
+        let timing = Timing {
+            base: ms(20),
+            max_wait: ms(160),
+            recheck_every: ms(60_000),
+            status_timeout: ms(50),
+        };
+        let subs = vec![sub("m0", "A0", Some("B0"))];
+        let seen = poll_for(server_error, subs.clone(), timing, 1000).await;
+        let hits = HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(hits <= 15, "服务端出错时 1 秒内请求了 {hits} 次");
+        assert!(seen.down >= 1);
+        fn limited(_path: &str) -> (u64, u16, String) {
+            (0, 429, "{}".into())
+        }
+        let seen = poll_for(limited, subs, timing, 1000).await;
+        assert!(seen.down >= 1, "被限流时一轮卡几秒，迟迟不报参考断了");
+    }
+
+    /// 状态复查被限流：复查自己退避，不在每个周期都撞一次 429；拉盘口照常
+    #[tokio::test]
+    async fn status_rate_limits_back_off_on_their_own() {
+        static STATUS_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn handler(path: &str) -> (u64, u16, String) {
+            if path.starts_with("/markets/orderbooks") {
+                (0, 200, books_response(path))
+            } else {
+                STATUS_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (0, 429, "{}".into())
+            }
+        }
+        let timing = Timing {
+            base: ms(10),
+            max_wait: ms(20),
+            recheck_every: ms(400),
+            status_timeout: ms(500),
+        };
+        // 10 场比赛、20 个 ticker：不退避的话一轮复查就是连续 20 次 429
+        let subs: Vec<KalshiSub> = (0..10)
+            .map(|i| sub(&format!("m{i}"), &format!("A{i}"), Some(&format!("B{i}"))))
+            .collect();
+        let seen = poll_for(handler, subs, timing, 1500).await;
+        let hits = STATUS_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(hits <= 15, "复查被限流后 1 秒内又查了 {hits} 次");
+        assert!(seen.frames["m0"].len() >= 20, "{}", seen.frames["m0"].len());
+    }
+
+    /// 市场查不到了（404）：Kalshi 参考不可用，不能当成正在交易
+    #[tokio::test]
+    async fn a_ticker_that_no_longer_exists_makes_kalshi_unusable() {
+        fn handler(path: &str) -> (u64, u16, String) {
+            if path.starts_with("/markets/orderbooks") {
+                (0, 200, books_response(path))
+            } else if path.ends_with("/B1") {
+                (0, 404, "{}".into())
+            } else {
+                (0, 200, json!({"market": {"status": "active"}}).to_string())
+            }
+        }
+        let timing = Timing {
+            base: ms(10),
+            max_wait: ms(20),
+            recheck_every: ms(50),
+            status_timeout: ms(500),
+        };
+        let seen = poll_for(handler, vec![sub("m1", "A1", Some("B1"))], timing, 800).await;
+        let (_, usable, reason) = seen
+            .status
+            .iter()
+            .rev()
+            .find(|(m, _, _)| m == "m1")
+            .cloned()
+            .expect("应该有结论");
+        assert!(!usable && reason.contains("404"), "{reason}");
+    }
+
     #[test]
     fn parses_batch_orderbooks() {
         let v = json!({"orderbooks": [
@@ -1164,6 +1284,19 @@ mod tests {
         let m = parse_orderbooks(&v).unwrap();
         assert_eq!(m.len(), 2);
         assert_eq!(levels(&m["A"], "yes_dollars"), vec![(0.5, 10.0)]);
+        // 没有 orderbook_fp 的条目当作没返回：不能拿 A 队的一半合成盘口
+        let v = json!({"orderbooks": [
+            {"ticker": "A0", "orderbook_fp": {"yes_dollars": [["0.5000", "10.00"]], "no_dollars": []}},
+            {"ticker": "B0"},
+            {"ticker": "B1", "orderbook_fp": null}
+        ]});
+        let m = parse_orderbooks(&v).unwrap();
+        assert_eq!(m.len(), 1);
+        let now = Utc::now();
+        assert_eq!(
+            sub_book(&sub("m0", "A0", Some("B0")), &m, now).unwrap_err(),
+            "B0"
+        );
         assert!(parse_orderbooks(&json!({"error": "x"})).is_err());
         assert_eq!(enc("KX-A B"), "KX-A%20B");
     }

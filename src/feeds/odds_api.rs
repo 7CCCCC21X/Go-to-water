@@ -431,10 +431,9 @@ async fn get(
         .map_err(|e| ApiError::Other(e.without_url().to_string()))?;
     budget.update_from_headers(resp.headers());
     let status = resp.status();
-    let text = resp
-        .text()
+    let text = crate::net::read_text_limited(resp, crate::net::MAX_BODY)
         .await
-        .map_err(|e| ApiError::Other(e.without_url().to_string()))?;
+        .map_err(ApiError::Other)?;
     if !status.is_success() {
         return Err(classify_error(status.as_u16(), &text));
     }
@@ -473,7 +472,7 @@ pub async fn run(
         error!("环境变量 {} 未设置，The Odds API 不启用", cfg.api_key_env);
         return;
     };
-    let http = match reqwest::Client::builder()
+    let http = match crate::net::keyed_client()
         .timeout(std::time::Duration::from_secs(15))
         .build()
     {
@@ -492,6 +491,8 @@ pub async fn run(
         .flat_map(|(s, ms)| ms.iter().map(move |m| (m.id.clone(), s.clone())))
         .collect();
     let mut last_fetch: HashMap<String, DateTime<Utc>> = HashMap::new();
+    // 上次请求失败的 sport：到这个时间再试（按最短间隔），不用等满它的轮询间隔
+    let mut retry_at: HashMap<String, DateTime<Utc>> = HashMap::new();
     // 提前刷新的请求：过期作废，免得永远挂着
     let mut forced = Forced::default();
     // 被限流后暂停到这个时间（指数退避）
@@ -593,19 +594,38 @@ pub async fn run(
             } else {
                 desired.max(budget_min)
             };
-            let due = last_fetch.get(sport).map_or(now, |t| *t + interval);
+            let due = match retry_at.get(sport) {
+                Some(t) => *t,
+                None => last_fetch.get(sport).map_or(now, |t| *t + interval),
+            };
             if due > now {
                 next_wake = next_wake.min(due);
                 continue;
             }
+            // 这一轮前面的 sport 可能已经把余量用到保留线（每次请求后按响应头更新）：剩下的
+            // 这轮不拉。以前整轮按开头算的预算，一轮拉好几个 sport 会把保留额度用穿
+            if budget.min_interval(&cfg, now, streams).is_none() {
+                warn!(sport = %sport, remaining = ?budget.remaining, "The Odds API 额度已到保留线，这一轮剩下的 sport 不拉");
+                break;
+            }
             forced.remove(sport);
-            // 这次拉完之后的下一次时间（不更新的话，再短的间隔也要等满 60 秒）
-            next_wake = next_wake.min(now + desired.max(budget_min));
             let ids: Vec<String> = ms.iter().filter_map(|m| m.cfg.event_id.clone()).collect();
             let ids = if ids.len() == ms.len() { ids } else { vec![] };
             let url = build_url(&cfg, sport, &ids);
-            last_fetch.insert(sport.clone(), now);
-            match fetch_odds(&http, &url, &key, &mut budget).await {
+            // 失败后按最短间隔重试。以前请求前就记成“已拉取”，一次超时或 5xx 就要等满这个
+            // sport 的轮询间隔（离开赛远时是几十分钟），锚在这期间过期
+            let retry = cfg.min_interval.min(desired.max(budget_min));
+            let result = fetch_odds(&http, &url, &key, &mut budget).await;
+            if result.is_ok() {
+                last_fetch.insert(sport.clone(), now);
+                retry_at.remove(sport);
+                // 这次拉完之后的下一次时间（不更新的话，再短的间隔也要等满 60 秒）
+                next_wake = next_wake.min(now + desired.max(budget_min));
+            } else {
+                retry_at.insert(sport.clone(), now + retry);
+                next_wake = next_wake.min(now + retry);
+            }
+            match result {
                 Ok(events) => {
                     for m in ms.iter_mut() {
                         let lost_reason = match find_event(
@@ -950,6 +970,124 @@ mod tests {
         assert!(t0.elapsed() >= ms(400));
         assert!(!forced.contains("z"));
         assert_eq!(refresh.pending(), 0, "请求都取走了，不会堆着");
+    }
+
+    /// 本地假 The Odds API：按路径返回（状态码, 响应体, 剩余额度, 这次花费）。
+    async fn mock_odds(handler: fn(&str) -> (u16, String, f64, f64)) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let (status, text, remaining, last) = handler(&path);
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\nx-requests-remaining: {remaining}\r\nx-requests-last: {last}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn odds_market(id: &str, sport: &str) -> OddsApiMarket {
+        OddsApiMarket {
+            id: id.into(),
+            cfg: MarketOddsApi {
+                sport_key: sport.into(),
+                event_id: None,
+                names: vec!["A".into(), "B".into()],
+            },
+            start: Utc::now() + Duration::hours(1),
+        }
+    }
+
+    /// 测试用配置：每 10 秒拉一次，失败后 200 毫秒重试；key 用一个一定存在的环境变量
+    fn odds_cfg(base_url: String) -> OddsApiConfig {
+        OddsApiConfig {
+            base_url,
+            api_key_env: "PATH".into(),
+            min_interval: Duration::milliseconds(200),
+            tiers: vec![PollTier {
+                within: Duration::hours(2),
+                every: Duration::seconds(10),
+            }],
+            ..OddsApiConfig::default()
+        }
+    }
+
+    /// 一次请求失败（5xx / 超时）：按最短间隔重试，不用等满这个 sport 的轮询间隔
+    #[tokio::test]
+    async fn a_failed_fetch_is_retried_soon() {
+        static HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn handler(path: &str) -> (u16, String, f64, f64) {
+            if path.starts_with("/v4/sports/s1/odds")
+                && HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+            {
+                return (500, "{}".into(), 1000.0, 0.0);
+            }
+            (200, "[]".into(), 1000.0, 1.0)
+        }
+        let cfg = odds_cfg(mock_odds(handler).await);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(
+            cfg,
+            vec![odds_market("m1", "s1")],
+            tx,
+            RefreshSignal::default(),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        task.abort();
+        assert_eq!(
+            HITS.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "失败后没有很快重试（或重试太多次）"
+        );
+    }
+
+    /// 一轮里前一个 sport 把余量用到保留线：后面的 sport 这一轮不拉
+    #[tokio::test]
+    async fn the_reserve_holds_within_one_round() {
+        static S2: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn handler(path: &str) -> (u16, String, f64, f64) {
+            let reserve = OddsApiConfig::default().reserve_credits as f64;
+            if path.starts_with("/v4/sports/s2/odds") {
+                S2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            // 每次请求之后只剩保留额度
+            (200, "[]".into(), reserve, 1.0)
+        }
+        let cfg = odds_cfg(mock_odds(handler).await);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(
+            cfg,
+            vec![odds_market("m1", "s1"), odds_market("m2", "s2")],
+            tx,
+            RefreshSignal::default(),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        task.abort();
+        assert_eq!(
+            S2.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "保留额度被这一轮的第二个 sport 用掉了"
+        );
     }
 
     /// 月初探测得太早（服务端还没重置）读到上个月剩下的一点：之后要定期再探测，

@@ -7,7 +7,14 @@
 !/config/example.toml
 !/config/odds.example.toml
 state*.json
+# 运行时生成的请求 / 认领 / 临时文件，手动赔率的“第一次出现时间”记录
 *.unhalt
+*.unhalt.*
+*.halt
+*.halt.*
+*.taking
+*.tmp
+*.seen.json
 .env
 .env.*
 *.log

@@ -90,7 +90,11 @@ pub fn candidate(event: &Value) -> Option<Candidate> {
                 .iter()
                 .find(|m| m.get("slug").and_then(Value::as_str) == Some(event_slug))
         })?;
-    if ml.get("closed").and_then(Value::as_bool) == Some(true) {
+    // 已关闭、未激活、不再接单的市场没法当参考（引擎启动时也会判它不可用），不列出来
+    if ml.get("closed").and_then(Value::as_bool) == Some(true)
+        || ml.get("active").and_then(Value::as_bool) == Some(false)
+        || ml.get("acceptingOrders").and_then(Value::as_bool) == Some(false)
+    {
         return None;
     }
     let outcomes = string_list(ml.get("outcomes"));
@@ -160,7 +164,9 @@ pub async fn fetch_esports_events(gamma_url: &str, now: DateTime<Utc>) -> Result
             .await
             .context("请求 Polymarket Gamma")?;
         let status = resp.status();
-        let body = resp.text().await.context("读取 Gamma 响应")?;
+        let body = crate::net::read_text_limited(resp, crate::net::MAX_BODY)
+            .await
+            .map_err(|e| anyhow::anyhow!("读取 Gamma 响应：{e}"))?;
         if !status.is_success() {
             bail!(
                 "Gamma 返回 HTTP {status}：{}",
@@ -274,6 +280,12 @@ mod tests {
         let mut closed = event("x", "2026-12-08T12:00:00Z", "cs2", Some("1"), 0.0);
         closed["markets"][1]["closed"] = json!(true);
         assert!(candidate(&closed).is_none());
+        // 未激活 / 不再接单：也跳过
+        for field in ["active", "acceptingOrders"] {
+            let mut off = event("z", "2026-12-08T12:00:00Z", "cs2", Some("1"), 0.0);
+            off["markets"][1][field] = json!(false);
+            assert!(candidate(&off).is_none(), "{field}");
+        }
         let mut no_ml = event("y", "2026-12-08T12:00:00Z", "cs2", Some("1"), 0.0);
         no_ml["markets"] = json!([no_ml["markets"][0].clone()]);
         assert!(candidate(&no_ml).is_none());

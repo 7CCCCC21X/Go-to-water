@@ -102,6 +102,19 @@ fn addr_word(a: &Address) -> [u8; 32] {
     out
 }
 
+/// 读私钥环境变量的结果。不能用 `?` 直接带上 `VarError`：值不是 UTF-8 时，它的错误信息里就是
+/// 私钥原文，会被打进日志。
+fn env_secret(var: &str, r: Result<String, std::env::VarError>) -> Result<String> {
+    match r {
+        Ok(k) => Ok(k),
+        Err(std::env::VarError::NotPresent) => bail!("环境变量 {var} 未设置（私钥）"),
+        Err(std::env::VarError::NotUnicode(raw)) => {
+            raw.into_encoded_bytes().zeroize();
+            bail!("环境变量 {var}（私钥）不是有效的文本，应为 64 位十六进制")
+        }
+    }
+}
+
 pub struct Wallet {
     key: SigningKey,
     pub address: Address,
@@ -113,7 +126,8 @@ impl Wallet {
             .trim()
             .strip_prefix("0x")
             .unwrap_or(private_key.trim());
-        let mut bytes = hex::decode(h).context("私钥不是十六进制")?;
+        // 不带上底层错误：它会写出非法字符和它的位置（私钥的一部分）
+        let mut bytes = hex::decode(h).map_err(|_| anyhow!("私钥不是十六进制"))?;
         let key = SigningKey::from_slice(&bytes).map_err(|_| anyhow!("私钥非法"));
         bytes.zeroize();
         let key = key?;
@@ -123,8 +137,7 @@ impl Wallet {
 
     /// 从环境变量读私钥，读完立即清零字符串。
     pub fn from_env(var: &str) -> Result<Self> {
-        let mut key =
-            std::env::var(var).with_context(|| format!("环境变量 {var} 未设置（私钥）"))?;
+        let mut key = env_secret(var, std::env::var(var))?;
         let w = Self::from_hex(&key);
         key.zeroize();
         w
@@ -899,6 +912,20 @@ struct RateState {
     reset_at: Option<DateTime<Utc>>,
 }
 
+/// 限流窗口最多按这么久算（秒）。
+const MAX_RATE_RESET_SECS: i64 = 120;
+
+/// `RateLimit-Reset` → 窗口重置的时刻。文档写的是“距重置的秒数”；万一给的是 Unix 时间戳（有的
+/// 网关这么写）就换算成相对秒数。都限制在 2 分钟以内：一个异常的值不能让下单停几十年。
+fn reset_at_from(reset: i64, now: DateTime<Utc>) -> DateTime<Utc> {
+    let secs = if reset > 1_000_000_000 {
+        reset - now.timestamp()
+    } else {
+        reset
+    };
+    now + Duration::seconds(secs.clamp(0, MAX_RATE_RESET_SECS))
+}
+
 /// 限流按接口族分开记：交易所对下单、撤单 / 一般请求、读取用的是不同的桶，
 /// 混在一起时，读接口的余量会让下单“让路”判断失真。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -929,7 +956,7 @@ impl PredictRest {
         let rpc_url = cfg.effective_rpc_url()?;
         Ok(Self {
             rpc_url,
-            http: reqwest::Client::builder()
+            http: crate::net::keyed_client()
                 .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
                 .build()?,
             cfg,
@@ -971,7 +998,7 @@ impl PredictRest {
             r.remaining = Some(rem);
         }
         if let Some(reset) = get("ratelimit-reset") {
-            r.reset_at = Some(Utc::now() + Duration::seconds(reset as i64));
+            r.reset_at = Some(reset_at_from(reset as i64, Utc::now()));
         }
     }
 
@@ -1060,10 +1087,9 @@ impl PredictRest {
         if status == 429 {
             self.note_throttled(family);
         }
-        let text = resp
-            .text()
+        let text = crate::net::read_text_limited(resp, crate::net::MAX_BODY)
             .await
-            .map_err(|e| RestError::Transport(e.without_url().to_string()))?;
+            .map_err(RestError::Transport)?;
         Ok((status, text, used))
     }
 
@@ -1438,9 +1464,10 @@ impl PredictRest {
             .map_err(|e| anyhow!("RPC 请求失败: {}", e.without_url()))?
             .error_for_status()
             .map_err(|e| anyhow!("RPC HTTP 错误: {}", e.without_url()))?;
-        resp.json()
+        let body = crate::net::read_limited(resp, crate::net::MAX_BODY)
             .await
-            .map_err(|e| anyhow!("RPC 响应不是 JSON: {}", e.without_url()))
+            .map_err(|e| anyhow!("读取 RPC 响应：{e}"))?;
+        serde_json::from_slice(&body).map_err(|e| anyhow!("RPC 响应不是 JSON: {e}"))
     }
 
     pub async fn block_number(&self) -> Result<u64> {
@@ -2809,6 +2836,8 @@ enum Internal {
 }
 
 pub struct PredictExecutor {
+    /// 停用市场的 token → 市场 id（启动时一起清遗留挂单）
+    disabled_tokens: HashMap<String, MarketId>,
     rest: Arc<PredictRest>,
     wallet: Arc<Wallet>,
     maker: Address,
@@ -2845,6 +2874,7 @@ impl PredictExecutor {
         };
         let state = ExecState::new(&markets, cfg.settle_watch);
         Ok(Self {
+            disabled_tokens: HashMap::new(),
             rest: Arc::new(PredictRest::new(cfg.clone(), Some(wallet.clone()))?),
             wallet,
             maker,
@@ -2862,6 +2892,13 @@ impl PredictExecutor {
 
     pub fn rest(&self) -> Arc<PredictRest> {
         self.rest.clone()
+    }
+
+    /// 停用市场的 token（见 `AppConfig::disabled_predict_tokens`）：启动时这些 token 上的遗留挂单
+    /// 也一起撤掉、一起复查。
+    pub fn with_disabled_tokens(mut self, tokens: HashMap<String, MarketId>) -> Self {
+        self.disabled_tokens = tokens;
+        self
     }
 
     pub fn build_order(
@@ -3011,9 +3048,15 @@ impl PredictExecutor {
             .open_orders()
             .await
             .map_err(|e| anyhow!("读取 Predict 挂单失败：{e}"))?;
-        let leftovers = startup_leftovers(&open, &self.state.tokens);
+        // 停用市场的 token 也算：它们不报价、不记账，遗留挂单成交了没人知道
+        let watched = merged_tokens(&self.state.tokens, &self.disabled_tokens);
+        let leftovers = startup_leftovers(&open, &watched);
         if !leftovers.is_empty() {
-            warn!(n = leftovers.len(), "发现上次运行遗留的挂单，先全部撤掉");
+            let on_disabled = startup_leftovers(&open, &self.disabled_tokens).len();
+            warn!(
+                n = leftovers.len(),
+                on_disabled, "发现上次运行遗留的挂单（含停用市场上的），先全部撤掉"
+            );
             let r = self
                 .rest
                 .remove_orders_split(&leftovers, None)
@@ -3035,7 +3078,7 @@ impl PredictExecutor {
             tokio::time::sleep(std::time::Duration::from_secs(STARTUP_SETTLE_SECS)).await;
             // 再读一次，确认真的清干净了。撤单返回 401 的 id（记在 invalid 里）并没有被撤掉；
             // 带着它们启动的话，这些单不在本地账本里：成交了没人记账，也不计入风控
-            ensure_no_leftovers(&self.rest, &self.state.tokens, r.invalid.len()).await?;
+            ensure_no_leftovers(&self.rest, &watched, r.invalid.len()).await?;
         } else {
             // 没有遗留挂单也要等：停机前已撮合、还在结算的单不在 OPEN 列表里，立刻读余额的话
             // 持仓偏小（成交还没到账），之后到账时会被余额核对当成“对不上”而熔断
@@ -3633,6 +3676,17 @@ pub fn position_cost(
         return None;
     }
     avg.map(|avg| avg * amount as f64 / WEI as f64)
+}
+
+/// 两组 token → 市场 合在一起。
+pub fn merged_tokens(
+    a: &HashMap<String, MarketId>,
+    b: &HashMap<String, MarketId>,
+) -> HashMap<String, MarketId> {
+    a.iter()
+        .chain(b)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// 启动时要清掉的遗留挂单：我们管理的 token 上、当前账户的所有 OPEN 订单。
@@ -4602,6 +4656,24 @@ token_b = "222"
         assert_eq!(s.tracked[&1].state, TState::Settling);
     }
 
+    /// 限流重置时间：相对秒数照用；Unix 时间戳换算；离谱的值不超过 2 分钟
+    #[test]
+    fn rate_limit_reset_values_are_sane() {
+        let now = Utc::now();
+        assert_eq!(reset_at_from(30, now), now + Duration::seconds(30));
+        let epoch = now.timestamp() + 45;
+        assert_eq!(reset_at_from(epoch, now), now + Duration::seconds(45));
+        assert_eq!(
+            reset_at_from(4_000_000_000, now),
+            now + Duration::seconds(MAX_RATE_RESET_SECS)
+        );
+        assert_eq!(
+            reset_at_from(100_000, now),
+            now + Duration::seconds(MAX_RATE_RESET_SECS)
+        );
+        assert_eq!(reset_at_from(-5, now), now);
+    }
+
     /// 余额核对连到落后的节点（区块号倒退）：这一轮不用，不能拿旧余额覆盖
     #[test]
     fn balance_reads_from_a_lagging_node_are_skipped() {
@@ -4656,6 +4728,26 @@ token_b = "222"
             }
             assert!(removed, "via_placed_reply={via_placed_reply}: 撤单被吞掉了");
         }
+    }
+
+    /// 私钥读错时的报错里不能有私钥本身（不是 UTF-8、不是十六进制）
+    #[test]
+    fn key_errors_never_contain_the_key() {
+        use std::os::unix::ffi::OsStringExt;
+        let secret = &TEST_KEY[2..];
+        let mut raw = vec![0xffu8];
+        raw.extend_from_slice(secret.as_bytes());
+        let r = Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from_vec(raw),
+        ));
+        let e = format!("{:#}", env_secret("K", r).unwrap_err());
+        assert!(!e.contains(&secret[..16]), "{e}");
+        let bad = format!("{}zz", &secret[..62]);
+        let Err(e) = Wallet::from_hex(&bad) else {
+            panic!("非法私钥被接受了")
+        };
+        let e = format!("{e:#}");
+        assert!(!e.contains("position") && !e.contains('z'), "{e}");
     }
 
     /// 撤单回执证明交易所认得这张单（removal lock 拒撤、noop）：之前查不到的次数作废，
@@ -5462,5 +5554,11 @@ token_b = "222"
         // 我们的 token 上没有挂单：通过
         let other: HashMap<String, MarketId> = [("222".to_string(), "m".to_string())].into();
         ensure_no_leftovers(&rest, &other, 0).await.unwrap();
+        // 停用市场的 token（999）合进来以后，它上面的单也算遗留挂单
+        let disabled: HashMap<String, MarketId> = [("999".to_string(), "off".to_string())].into();
+        let err = ensure_no_leftovers(&rest, &merged_tokens(&other, &disabled), 0)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("88"), "{err}");
     }
 }

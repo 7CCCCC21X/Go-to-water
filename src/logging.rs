@@ -88,28 +88,54 @@ pub struct Alert {
     pub count: u32,
 }
 
-/// 最近的告警缓存：同时是一个 tracing 层，记录所有 warn / error 事件。
+/// 最近的告警缓存：同时是一个 tracing 层，记录本程序的 warn / error 事件。
+/// 错误和警告分开存：以前混在一起只留 100 条，刷屏的警告会把真正的错误挤掉。
 #[derive(Clone, Default)]
-pub struct Alerts(Arc<Mutex<VecDeque<Alert>>>);
+pub struct Alerts(Arc<Mutex<AlertBuf>>);
 
+#[derive(Default)]
+pub struct AlertBuf {
+    errors: VecDeque<Alert>,
+    warns: VecDeque<Alert>,
+}
+
+/// 每个级别最多留这么多条。
 const MAX_ALERTS: usize = 100;
+/// 新告警和最近这么多条里内容相同的合并（以前只和最新一条比，两条交替出现就合并不了）。
+const FOLD_LOOKBACK: usize = 20;
+/// 一条告警最多这么多字。
+const MAX_ALERT_CHARS: usize = 500;
 
 impl Alerts {
-    /// 最近的 `n` 条，新的在前。
+    /// 最近的 `n` 条，新的在前。错误至少占一半（有的话），不会被大量警告挤出去。
     pub fn recent(&self, n: usize) -> Vec<Alert> {
-        let q = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        q.iter().take(n).cloned().collect()
+        let b = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let errors = b
+            .errors
+            .len()
+            .min(n.div_ceil(2).max(n.saturating_sub(b.warns.len())));
+        let mut out: Vec<Alert> = b.errors.iter().take(errors).cloned().collect();
+        out.extend(b.warns.iter().take(n - errors).cloned());
+        out.sort_by_key(|a| std::cmp::Reverse(a.ts));
+        out
     }
 
     fn push(&self, a: Alert) {
-        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(last) = q.front_mut()
-            && last.level == a.level
-            && last.market == a.market
-            && last.message == a.message
+        let mut b = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let q = if a.level == "error" {
+            &mut b.errors
+        } else {
+            &mut b.warns
+        };
+        if let Some(i) = q
+            .iter()
+            .take(FOLD_LOOKBACK)
+            .position(|x| x.market == a.market && x.message == a.message)
         {
-            last.count += 1;
-            last.ts = a.ts;
+            let mut x = q.remove(i).expect("存在");
+            x.count += 1;
+            x.ts = a.ts;
+            q.push_front(x);
             return;
         }
         q.push_front(a);
@@ -117,11 +143,58 @@ impl Alerts {
     }
 }
 
+/// 看板上显示的告警内容：地址只留协议和主机（路径、参数里常带 key），依赖库源码的本机路径
+/// 去掉前缀，过长的截断。
+pub fn sanitize_alert(msg: &str) -> String {
+    const STOP: &[char] = &[
+        '"', '\'', '<', '>', '(', ')', '（', '）', '，', '。', '、', '；', ',', ';',
+    ];
+    let mut out = String::with_capacity(msg.len());
+    for tok in msg.split_inclusive(char::is_whitespace) {
+        let mut rest = tok;
+        loop {
+            let at = ["https://", "http://", "wss://", "ws://"]
+                .iter()
+                .filter_map(|p| rest.find(p))
+                .min();
+            let Some(at) = at else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..at]);
+            let url_part = &rest[at..];
+            let end = url_part
+                .find(|c: char| c.is_whitespace() || STOP.contains(&c))
+                .unwrap_or(url_part.len());
+            out.push_str(&crate::net::origin_only(&url_part[..end]));
+            rest = &url_part[end..];
+        }
+    }
+    // 依赖库 panic 的位置：…/.cargo/registry/src/<索引>/tokio-1.x/src/… → tokio-1.x/src/…
+    let marker = "/.cargo/registry/src/";
+    while let Some(i) = out.find(marker) {
+        let start = out[..i]
+            .rfind(|c: char| c.is_whitespace())
+            .map_or(0, |j| j + 1);
+        let after = i + marker.len();
+        let cut = out[after..].find('/').map_or(out.len(), |j| after + j + 1);
+        out.replace_range(start..cut, "");
+    }
+    if out.chars().count() > MAX_ALERT_CHARS {
+        out = out.chars().take(MAX_ALERT_CHARS).collect::<String>() + "…";
+    }
+    out
+}
+
 impl<S: Subscriber> Layer<S> for Alerts {
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let level = *event.metadata().level();
         // tracing 的级别越详细越“大”：INFO / DEBUG / TRACE 都比 WARN 大
         if level > Level::WARN {
+            return;
+        }
+        // 只收本程序自己的告警：依赖库（HTTP、TLS 等）的告警只进日志，不上看板
+        if !event.metadata().target().starts_with("prematch_mm") {
             return;
         }
         let mut fields = Map::new();
@@ -147,7 +220,7 @@ impl<S: Subscriber> Layer<S> for Alerts {
             ts: Utc::now(),
             level: level_name(level),
             market,
-            message,
+            message: sanitize_alert(&message),
             count: 1,
         });
     }
@@ -367,7 +440,63 @@ mod tests {
                 count: 1,
             });
         }
-        assert!(alerts.recent(usize::MAX).len() <= MAX_ALERTS);
+        assert!(alerts.recent(usize::MAX).len() <= 2 * MAX_ALERTS);
+    }
+
+    /// 两条警告交替刷屏：照样合并；错误不会被大量警告挤出看板
+    #[test]
+    fn alternating_alerts_fold_and_errors_are_not_crowded_out() {
+        let alerts = Alerts::default();
+        let warn = |m: &str| Alert {
+            ts: Utc::now(),
+            level: "warn",
+            market: None,
+            message: m.into(),
+            count: 1,
+        };
+        alerts.push(Alert {
+            level: "error",
+            ..warn("致命")
+        });
+        for i in 0..300 {
+            alerts.push(warn(if i % 2 == 0 { "A" } else { "B" }));
+        }
+        let r = alerts.recent(50);
+        assert_eq!(r.iter().filter(|a| a.level == "warn").count(), 2, "{r:?}");
+        assert!(r.iter().any(|a| a.level == "error"), "错误被挤掉了");
+        // 大量不同的警告：错误仍在
+        for i in 0..500 {
+            alerts.push(warn(&format!("w{i}")));
+        }
+        assert!(alerts.recent(50).iter().any(|a| a.level == "error"));
+        assert_eq!(alerts.recent(50).len(), 50);
+    }
+
+    /// 看板上的告警：地址里的 key、依赖库源码的本机路径去掉，太长的截断；别的库的告警不收
+    #[test]
+    fn alert_text_is_sanitized_and_foreign_targets_are_ignored() {
+        let s = sanitize_alert(
+            "请求 https://bsc.example.com/v2/SECRETKEY?x=1 失败（连接 wss://ws.example.com/ws/KEY2）",
+        );
+        assert!(!s.contains("SECRETKEY") && !s.contains("KEY2"), "{s}");
+        assert!(s.contains("https://bsc.example.com/…"), "{s}");
+        let p = sanitize_alert(
+            "panicked at /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.47.1/src/runtime/park.rs:12:5: boom",
+        );
+        assert!(
+            !p.contains("/root") && p.contains("tokio-1.47.1/src/runtime/park.rs:12:5"),
+            "{p}"
+        );
+        assert!(sanitize_alert(&"x".repeat(2000)).chars().count() <= MAX_ALERT_CHARS + 1);
+        let alerts = Alerts::default();
+        let sub = tracing_subscriber::registry().with(alerts.clone());
+        tracing::subscriber::with_default(sub, || {
+            tracing::warn!(target: "hyper::client", "外部库的告警");
+            tracing::warn!("本程序的告警");
+        });
+        let r = alerts.recent(10);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].message, "本程序的告警");
     }
 
     #[test]

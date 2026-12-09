@@ -633,6 +633,24 @@ impl AppConfig {
         out
     }
 
+    /// 停用（enabled = false）的市场在 Predict 上的 token → 市场 id。实盘启动时这些 token 上的
+    /// 遗留挂单也要撤掉：停用的市场不报价、不记账，挂单留在簿上成交了没人知道。
+    pub fn disabled_predict_tokens(
+        &self,
+    ) -> std::collections::HashMap<String, crate::types::MarketId> {
+        self.markets
+            .iter()
+            .filter(|m| m.enabled == Some(false))
+            .filter_map(|m| Some((m, m.predict.as_ref()?)))
+            .flat_map(|(m, p)| {
+                [p.token_a.trim(), p.token_b.trim()]
+                    .into_iter()
+                    .filter(|t| is_uint256_dec(t))
+                    .map(move |t| (t.to_string(), m.id.clone()))
+            })
+            .collect()
+    }
+
     /// 模拟盘按参考盘口撮合时用哪个参考市场：优先 Polymarket，没有就用 Kalshi。
     pub fn paper_reference_for(&self, m: &MarketConfig) -> Option<crate::pricing::book::RefSource> {
         self.references_for(m).into_iter().next()
@@ -773,6 +791,17 @@ impl AppConfig {
         if !(c.half_life_secs > 0.0 && c.max_age_secs > 0.0 && c.outlier_threshold > 0.0) {
             bail!("consensus.half_life_secs / max_age_secs / outlier_threshold 必须为正");
         }
+        // 无穷大 / 极大的秒数换算成时间时程序会崩溃（以前没拦）
+        let week = 7.0 * 86_400.0;
+        finite_range("consensus.half_life_secs", c.half_life_secs, 0.0, week)?;
+        finite_range("consensus.max_age_secs", c.max_age_secs, 0.0, week)?;
+        finite_range("consensus.outlier_threshold", c.outlier_threshold, 0.0, 1.0)?;
+        finite_range(
+            "consensus.single_source_dispersion",
+            c.single_source_dispersion,
+            0.0,
+            0.5,
+        )?;
         if c.weights.values().any(|w| !w.is_finite() || *w < 0.0)
             || !c.default_weight.is_finite()
             || c.default_weight < 0.0
@@ -801,6 +830,16 @@ impl AppConfig {
             bail!(
                 "toxicity: decay_half_life_secs > 0、penalty_k ≥ 0、max_penalty ≥ 0、burst_window_secs > 0，且都是有限数"
             );
+        }
+        // 报警线是“平均每股被对手赚走多少”：必须是负数，正数会让每一笔成交都触发冷却
+        if t.alarm_threshold >= 0.0 {
+            bail!(
+                "toxicity.alarm_threshold 必须是负数（例如 -0.02），当前 {}",
+                t.alarm_threshold
+            );
+        }
+        if t.horizon_secs > 86_400 || t.burst_window_secs > 86_400 {
+            bail!("toxicity.horizon_secs / burst_window_secs 不能超过一天");
         }
         // 全局 [quoter] 本身也要合法（没有市场、或每个市场都覆盖了某些字段时也要查）
         validate_quoter(&self.quoter).context("[quoter]")?;
@@ -848,6 +887,13 @@ impl AppConfig {
         {
             bail!("reconcile: 0 ≤ size_tolerance < 1, price_tolerance_ticks ≥ 0");
         }
+        // 无穷大的容差 = 旧单永远“够接近”，价格怎么变都不撤
+        finite_range(
+            "reconcile.price_tolerance_ticks",
+            rc.price_tolerance_ticks,
+            0.0,
+            100.0,
+        )?;
 
         for (name, s) in &self.schedules {
             s.validate().map_err(|e| anyhow!("时间表 {name}: {e}"))?;
@@ -900,17 +946,45 @@ impl AppConfig {
                 p.chain_id
             );
         }
+        let is_address = |a: &str| {
+            a.len() == 42 && a.starts_with("0x") && a[2..].chars().all(|c| c.is_ascii_hexdigit())
+        };
         let maker = p.maker_address.trim();
-        if !maker.is_empty()
-            && !(maker.len() == 42
-                && maker.starts_with("0x")
-                && maker[2..].chars().all(|c| c.is_ascii_hexdigit()))
-        {
+        if !maker.is_empty() && !is_address(maker) {
             bail!("predict.maker_address 必须是 0x 开头的 40 位十六进制地址");
+        }
+        let usdt = p.usdt_address.trim();
+        if !usdt.is_empty() && !is_address(usdt) {
+            bail!("predict.usdt_address 必须是 0x 开头的 40 位十六进制地址");
+        }
+        // 实盘：所有对外地址都要加密（本机地址除外）。明文的 http / ws 上，API key、签好的
+        // 订单和参考行情都可能被途中的人看到或改掉
+        if self.engine.mode == Mode::Live {
+            let rpc = p.effective_rpc_url()?;
+            for (name, url) in [
+                ("predict.base_url", p.base_url.as_str()),
+                ("predict.rpc_url", rpc.as_str()),
+                ("odds_api.base_url", self.odds_api.base_url.as_str()),
+                ("kalshi.base_url", self.kalshi.base_url.as_str()),
+                ("polymarket.ws_url", self.polymarket.ws_url.as_str()),
+                ("polymarket.gamma_url", self.polymarket.gamma_url.as_str()),
+            ] {
+                secure_or_loopback(name, url)?;
+            }
         }
         // 同一个 Predict 市场 / token 配给两场：余额核对、持仓同步和单场额度都会串
         let mut predict_ids: std::collections::HashMap<String, &str> = Default::default();
         for m in &self.markets {
+            // halt / unhalt 按 id 认市场：命令行里 all 表示全部、请求文件一行一个（# 开头是注释）
+            if m.id.trim().is_empty()
+                || m.id.chars().any(|c| c.is_whitespace() || c == '#')
+                || m.id.eq_ignore_ascii_case("all")
+            {
+                bail!(
+                    "市场 id {:?} 不能为空、不能有空格或 #，也不能叫 all（halt / unhalt 按 id 认市场）",
+                    m.id
+                );
+            }
             if !ids.insert(&m.id) {
                 bail!("市场 id 重复: {}", m.id);
             }
@@ -1094,9 +1168,10 @@ impl AppConfig {
                     )),
                     _ => {}
                 }
-            } else if self.polymarket.enabled {
+            } else if self.polymarket.enabled && self.references_for(m).is_empty() {
+                // 只配了 Kalshi 也是完整的配置：两个参考市场都没有才提醒
                 w.push(format!(
-                    "{}: 没有 [markets.polymarket]，这场没有 Poly 参考价（报价会加宽）",
+                    "{}: 没有 [markets.polymarket]，也没有可用的 Kalshi，这场没有参考价（报价会加宽）",
                     m.id
                 ));
             }
@@ -1116,6 +1191,23 @@ impl AppConfig {
         }
         w
     }
+}
+
+/// 地址必须是 https / wss，或者是本机（测试用的本地服务）。
+fn secure_or_loopback(name: &str, url: &str) -> Result<()> {
+    let u = reqwest::Url::parse(url.trim()).with_context(|| format!("{name} 不是合法的地址"))?;
+    let local = matches!(
+        u.host_str(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "::1")
+    );
+    if !local && !matches!(u.scheme(), "https" | "wss") {
+        bail!(
+            "{name} = {} 没有加密（{}://）：实盘只能用 https / wss",
+            crate::net::origin_only(url),
+            u.scheme()
+        );
+    }
+    Ok(())
 }
 
 fn positive(name: &str, d: Duration) -> Result<()> {
@@ -1179,6 +1271,10 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
     }
     if !(q.tick > 0.0 && q.tick < 0.5) {
         bail!("quoter.tick 非法 {}", q.tick);
+    }
+    // 冷却时间换算成时间点：极大的值会让程序崩溃
+    if !(0..=86_400).contains(&q.cooldown_secs) {
+        bail!("quoter.cooldown_secs 必须在 0 到 86400 秒之间");
     }
     // Predict 的价格只保留 3 位有效数字（0.1 以上就是 3 位小数）：比 0.001 更细的 tick 报出来的
     // 价格会被截断，每次下单都被拒——以前要到下单时才发现，市场随即熔断
@@ -1340,6 +1436,109 @@ mod tests {
             1,
         );
         assert!(AppConfig::parse(&nan).is_err());
+    }
+
+    /// 审计 P2-13：会让运行时崩溃、让撤单失效、或者让命令认错市场的配置，启动前就拦下
+    #[test]
+    fn values_that_would_crash_or_confuse_at_runtime_are_refused() {
+        let msg = |r: Result<AppConfig>| format!("{:#}", r.map(|_| ()).unwrap_err());
+        let with = |section: &str, line: &str| {
+            AppConfig::parse(&format!("{SAMPLE}\n[{section}]\n{line}\n"))
+        };
+        // 秒数是无穷大 / 极大：换算成时间时崩溃
+        assert!(msg(with("consensus", "max_age_secs = inf")).contains("max_age_secs"));
+        assert!(
+            msg(with("consensus", "single_source_dispersion = nan"))
+                .contains("single_source_dispersion")
+        );
+        let quoter = |line: &str| {
+            AppConfig::parse(&SAMPLE.replacen("[quoter]\n", &format!("[quoter]\n{line}\n"), 1))
+        };
+        assert!(msg(quoter("cooldown_secs = 9223372036854775807")).contains("cooldown_secs"));
+        // 无穷大的价格容差：旧单永远不撤
+        assert!(
+            msg(with("reconcile", "price_tolerance_ticks = inf")).contains("price_tolerance_ticks")
+        );
+        // 正的报警线：每笔成交都触发冷却
+        assert!(msg(with("toxicity", "alarm_threshold = 0.01")).contains("alarm_threshold"));
+        assert!(msg(with("predict", "usdt_address = \"0x12\"")).contains("usdt_address"));
+        // 市场 id 里有空格 / # / 叫 all：halt、unhalt 认不对
+        for bad in ["a b", "a#b", "ALL", " "] {
+            let text = SAMPLE.replacen("id = \"", &format!("id = \"{bad}"), 1);
+            let text = if bad.trim().is_empty() || bad.eq_ignore_ascii_case("all") {
+                let start = text.find("id = \"").unwrap();
+                let end = start + text[start..].find('\n').unwrap();
+                format!("{}id = \"{bad}\"{}", &text[..start], &text[end..])
+            } else {
+                text
+            };
+            assert!(msg(AppConfig::parse(&text)).contains("市场 id"), "{bad:?}");
+        }
+        // 实盘：对外地址必须加密（本机地址除外）
+        let live = SAMPLE.replacen("mode = \"paper\"", "mode = \"live\"", 1);
+        let live_with =
+            |section: &str, line: &str| AppConfig::parse(&format!("{live}\n[{section}]\n{line}\n"));
+        assert!(
+            msg(live_with(
+                "odds_api",
+                "base_url = \"http://odds.example.com\""
+            ))
+            .contains("odds_api.base_url")
+        );
+        assert!(
+            msg(live_with(
+                "predict",
+                "rpc_url = \"http://rpc.example.com/KEY\""
+            ))
+            .contains("predict.rpc_url")
+        );
+        let local = live_with("odds_api", "base_url = \"http://127.0.0.1:9000\"");
+        assert!(
+            local
+                .as_ref()
+                .err()
+                .is_none_or(|e| !format!("{e:#}").contains("base_url")),
+            "{:#}",
+            local.err().unwrap()
+        );
+        assert!(with("odds_api", "base_url = \"http://odds.example.com\"").is_ok());
+    }
+
+    /// 停用市场的 Predict token：实盘启动时它们上面的遗留挂单也要撤
+    #[test]
+    fn disabled_markets_predict_tokens_are_listed() {
+        let text = format!(
+            "{SAMPLE}\n[[markets]]\nid = \"off\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T00:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\nenabled = false\n[markets.predict]\nmarket_id = \"9\"\ntoken_a = \"901\"\ntoken_b = \"902\"\n\n[[markets]]\nid = \"on\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T00:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\n[markets.predict]\nmarket_id = \"8\"\ntoken_a = \"801\"\ntoken_b = \"802\"\n"
+        );
+        let cfg = AppConfig::parse(&text).unwrap();
+        let t = cfg.disabled_predict_tokens();
+        assert_eq!(t.len(), 2, "{t:?}");
+        assert_eq!(t["901"], "off");
+        assert!(t.values().all(|m| m == "off"), "启用的市场不在里面");
+    }
+
+    /// 只配了 Kalshi、没配 Polymarket 的市场：不提醒“没有参考价”
+    #[test]
+    fn kalshi_only_markets_are_not_flagged_as_missing_a_reference() {
+        let mut cfg = AppConfig::parse(SAMPLE).unwrap();
+        cfg.polymarket.enabled = true;
+        cfg.kalshi.enabled = true;
+        let m = &mut cfg.markets[0];
+        m.polymarket = None;
+        m.kalshi = Some(MarketKalshi {
+            ticker: None,
+            event: Some("KXCS2GAME-26DEC09ABC".into()),
+            ..Default::default()
+        });
+        let id = cfg.markets[0].id.clone();
+        let flagged = |c: &AppConfig| {
+            c.lint()
+                .iter()
+                .any(|w| w.starts_with(&id) && w.contains("没有参考价"))
+        };
+        assert!(!flagged(&cfg), "{:?}", cfg.lint());
+        cfg.markets[0].kalshi = None;
+        assert!(flagged(&cfg));
     }
 
     #[test]

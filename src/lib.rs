@@ -23,6 +23,7 @@ pub mod discover;
 pub mod engine;
 pub mod feeds;
 pub mod logging;
+pub mod net;
 pub mod oms;
 pub mod pricing;
 pub mod risk;

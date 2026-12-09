@@ -160,6 +160,8 @@ pub struct MarketState {
     anchor_ref_time: Option<DateTime<Utc>>,
     /// 参考市场（Polymarket、Kalshi）各自的状态。
     pub refs: BTreeMap<RefSource, RefState>,
+    /// 这场比赛会接 Kalshi：全局开关开着、而且这场填了有效的 ticker / event（看板显示用）
+    kalshi_on: bool,
     pub venue_book: Option<L2Book>,
     venue_book_at: Option<DateTime<Utc>>,
     venue_tradable: bool,
@@ -764,6 +766,7 @@ impl Engine {
                     anchor_seq: 0,
                     anchor_fp: None,
                     anchor_ref_time: None,
+                    kalshi_on: cfg.references_for(m).contains(&RefSource::Kalshi),
                     refs: RefSource::ALL
                         .into_iter()
                         .map(|s| (s, RefState::new(cfg.engine.reference_confirm)))
@@ -1492,6 +1495,9 @@ impl Engine {
                 if let Some(o) = m.orders.iter_mut().find(|o| o.client_id == client_id) {
                     if matches!(o.status, OrderStatus::PendingNew | OrderStatus::Unknown) {
                         o.status = OrderStatus::Live;
+                        // “在簿上活了多久”从接单时算：结果未知了一阵才确认接单的单，不能一确认就
+                        // 当成已经活过 20 秒、马上清掉这一侧的拒单退避（见 housekeeping）
+                        o.sent_at = now;
                     }
                     // 不在这里清退避：交易所 201 之后仍可能异步取消（post-only 会成交、余额不足）。
                     // 订单活过一段时间后才清（见 housekeeping）。
@@ -2183,7 +2189,8 @@ impl Engine {
                     poly_usable: m.refs.get(&RefSource::Polymarket).is_none_or(|r| r.usable),
                     kalshi: ref_view(RefSource::Kalshi),
                     kalshi_usable: m.refs.get(&RefSource::Kalshi).is_none_or(|r| r.usable),
-                    kalshi_configured: m.cfg.kalshi.is_some(),
+                    // 只配了 [markets.kalshi]、但 [kalshi] enabled = false：不算（不会拉 Kalshi）
+                    kalshi_configured: m.kalshi_on,
                     venue: VenueView {
                         bid: top.and_then(|t| t.bid).map(|l| LevelView {
                             price: l.price,
@@ -2731,6 +2738,65 @@ settlement_verified = true
 
     fn approx(a: Option<f64>, b: f64) -> bool {
         a.is_some_and(|x| (x - b).abs() < 1e-9)
+    }
+
+    /// 25 秒后才确认接单：这一侧的拒单退避要等它在簿上活过 20 秒才清，不是一确认就清
+    #[test]
+    fn a_late_acceptance_does_not_clear_the_reject_backoff_at_once() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let placed: Vec<(u64, QuoteSide)> = l
+            .cmds()
+            .iter()
+            .filter_map(|c| match c {
+                VenueCommand::Place {
+                    client_id, side, ..
+                } => Some((*client_id, *side)),
+                _ => None,
+            })
+            .collect();
+        let side = placed[0].1;
+        l.e.markets
+            .get_mut("m")
+            .unwrap()
+            .reject_backoff
+            .insert(side, (t0, 1));
+        // 两张单都是 25 秒后才确认接单（确认超时之前）
+        let t1 = t0 + Duration::seconds(25);
+        for (cid, _) in &placed {
+            l.exec(
+                ExecReport::Accepted {
+                    market: "m".into(),
+                    client_id: *cid,
+                    venue_id: format!("v{cid}"),
+                },
+                t1,
+            );
+        }
+        l.e.handle(Event::Tick, t1 + Duration::seconds(1));
+        assert!(
+            l.m().reject_backoff.contains_key(&side),
+            "刚确认接单就清了退避"
+        );
+        l.e.handle(Event::Tick, t1 + Duration::seconds(BACKOFF_CLEAR_SECS + 1));
+        assert!(!l.m().reject_backoff.contains_key(&side));
+    }
+
+    /// 看板上的“配了 Kalshi”：[kalshi] 关着的话不算（不会拉 Kalshi 行情）
+    #[test]
+    fn kalshi_is_shown_as_configured_only_when_it_will_be_used() {
+        let t0 = start() - Duration::hours(5);
+        let with = |enabled: bool| {
+            let cfg = format!(
+                "{}\n[markets.kalshi]\nevent = \"KXCS2GAME-26DEC09ABC\"\n\n[kalshi]\nenabled = {enabled}\n",
+                CFG.trim_end()
+            );
+            let h = Harness::new(&cfg, t0);
+            h.engine.snapshot(t0).markets[0].kalshi_configured
+        };
+        assert!(with(true));
+        assert!(!with(false));
     }
 
     /// 模拟盘按参考盘口撮合时只用引擎收下的帧：乱序、未来时间、参考市场不可用的都不算

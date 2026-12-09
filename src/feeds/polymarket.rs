@@ -381,23 +381,42 @@ pub async fn fetch_gamma_market(cfg: &PolymarketConfig, slug: &str) -> Result<Ga
             HTTP.get_or_init(|| c)
         }
     };
-    let v: Value = http
+    let resp = http
         .get(&url)
         .send()
         .await
         .with_context(|| format!("请求 {url}"))?
-        .error_for_status()?
-        .json()
-        .await?;
+        .error_for_status()?;
+    let body = crate::net::read_limited(resp, crate::net::MAX_BODY)
+        .await
+        .map_err(|e| anyhow!("读取 Gamma 响应：{e}"))?;
+    let v: Value = serde_json::from_slice(&body).context("解析 Gamma 响应")?;
     Ok(parse_gamma_market(&v))
 }
 
 /// 一个订阅：A 结果的 token → 市场 id。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PolySub {
     pub market: MarketId,
     pub token_a: String,
 }
+
+/// 补上的订阅加进列表（同一个市场 + token 只算一次）；同时排队的几个一起加，只重连一次。
+fn add_subs(subs: &mut Vec<PolySub>, first: PolySub, queue: &mut UnboundedReceiver<PolySub>) {
+    let mut add = |s: PolySub| {
+        if !subs.contains(&s) {
+            subs.push(s);
+        }
+    };
+    add(first);
+    while let Ok(s) = queue.try_recv() {
+        add(s);
+    }
+}
+
+/// 一条 WS 消息（和一帧）最大这么多字节：正常的盘口消息远小于此。默认的 64 MiB 意味着一条
+/// 异常消息就能让进程占用几十 MB 内存
+const WS_MAX_MESSAGE: usize = 4 << 20;
 
 /// WS 订阅任务。`new_subs`：启动时没解析出来、之后补上的订阅（加进来后立刻重连订阅全部）。
 pub async fn run(
@@ -411,7 +430,7 @@ pub async fn run(
         if subs.is_empty() {
             // 还没有可订阅的：等后台解析补上
             match new_subs.recv().await {
-                Some(sub) => subs.push(sub),
+                Some(sub) => add_subs(&mut subs, sub, &mut new_subs),
                 None => return,
             }
             continue;
@@ -419,8 +438,14 @@ pub async fn run(
         let started = std::time::Instant::now();
         match session(&cfg, &subs, &ev_tx, &mut new_subs).await {
             Ok(Some(sub)) => {
-                info!(market = %sub.market, "补上 Polymarket 订阅，重新连接");
-                subs.push(sub);
+                // 几个后台解析差不多同时完成时稍等一下，一起加上再重连（以前来一个重连一次）
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let before = subs.len();
+                add_subs(&mut subs, sub, &mut new_subs);
+                info!(
+                    added = subs.len() - before,
+                    "补上 Polymarket 订阅，重新连接"
+                );
                 continue;
             }
             Ok(None) => info!("Polymarket WS 连接关闭，准备重连"),
@@ -466,9 +491,12 @@ async fn session(
     new_subs: &mut UnboundedReceiver<PolySub>,
 ) -> Result<Option<PolySub>> {
     // 建连（含 TLS 握手）和每次发送都限时：卡住的握手 / 发送不能让整个采集任务永远挂住
+    let ws_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(WS_MAX_MESSAGE))
+        .max_frame_size(Some(WS_MAX_MESSAGE));
     let (mut ws, _) = tokio::time::timeout(
         WS_IO_TIMEOUT,
-        tokio_tungstenite::connect_async(cfg.ws_url.as_str()),
+        tokio_tungstenite::connect_async_with_config(cfg.ws_url.as_str(), Some(ws_config), false),
     )
     .await
     .map_err(|_| anyhow!("连接 Polymarket WS 超时（{} 秒）", WS_IO_TIMEOUT.as_secs()))?
@@ -915,5 +943,98 @@ mod tests {
         assert!(b[ASSET].best_bid().is_none());
         snapshot(&mut b);
         assert_eq!(b[ASSET].best_bid().unwrap().price, 0.5);
+    }
+
+    /// 本地假 Polymarket WS：数连接次数；`big` 时连上后先发一条 5 MiB 的盘口消息。
+    async fn mock_ws(conns: &'static std::sync::atomic::AtomicU32, big: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    return;
+                };
+                conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await else {
+                        return;
+                    };
+                    if big {
+                        let level = r#"{"price":"0.5","size":"10"},"#;
+                        let bids = level.repeat((5 << 20) / level.len());
+                        let msg = format!(
+                            r#"{{"event_type":"book","asset_id":"{ASSET}","bids":[{}],"asks":[]}}"#,
+                            bids.trim_end_matches(',')
+                        );
+                        let _ = ws.send(Message::Text(msg.into())).await;
+                    }
+                    while let Some(Ok(_)) = ws.next().await {}
+                });
+            }
+        });
+        format!("ws://{addr}")
+    }
+
+    fn sub(market: &str) -> PolySub {
+        PolySub {
+            market: market.into(),
+            token_a: format!("t-{market}"),
+        }
+    }
+
+    /// 几个订阅差不多同时补上：一起加、只重连一次（以前来一个断开重连一次）；重复的不加
+    #[tokio::test]
+    async fn subscriptions_added_together_reconnect_once() {
+        static CONNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let cfg = PolymarketConfig {
+            ws_url: mock_ws(&CONNS, false).await,
+            ..PolymarketConfig::default()
+        };
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (sub_tx, sub_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(cfg, vec![sub("m0")], ev_tx, sub_rx));
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        for m in ["m1", "m2", "m3", "m1"] {
+            sub_tx.send(sub(m)).unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+        task.abort();
+        assert_eq!(CONNS.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let mut subs = vec![sub("m0")];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tx.send(sub("m0")).unwrap();
+        tx.send(sub("m1")).unwrap();
+        add_subs(&mut subs, sub("m1"), &mut rx);
+        assert_eq!(subs, vec![sub("m0"), sub("m1")]);
+    }
+
+    /// 超大的消息（5 MiB）不收：断开重连，不会把它整个读进内存再解析
+    #[tokio::test]
+    async fn an_oversized_message_drops_the_connection() {
+        static CONNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let cfg = PolymarketConfig {
+            ws_url: mock_ws(&CONNS, true).await,
+            ..PolymarketConfig::default()
+        };
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_sub_tx, sub_rx) = tokio::sync::mpsc::unbounded_channel();
+        let s = PolySub {
+            market: "m".into(),
+            token_a: ASSET.into(),
+        };
+        let task = tokio::spawn(run(cfg, vec![s], ev_tx, sub_rx));
+        let mut got_book = false;
+        let mut got_down = false;
+        let end = tokio::time::Instant::now() + std::time::Duration::from_millis(2000);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(end, ev_rx.recv()).await {
+            match ev {
+                Event::Reference { .. } => got_book = true,
+                Event::ReferenceDown { .. } => got_down = true,
+                _ => {}
+            }
+        }
+        task.abort();
+        assert!(!got_book, "5 MiB 的消息被收下了");
+        assert!(got_down);
     }
 }

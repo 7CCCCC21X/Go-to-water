@@ -363,6 +363,14 @@ pub fn consensus(
         .map(|b| (b.p, b.weight))
         .collect();
     let candidates_before = books.iter().filter(|b| in_group(b)).count();
+    // 只有两家（或两个锚）时没有多数：相差超过剔除阈值就判断不了谁对，不报价。以前两家权重
+    // 一样时初值取两者的中点，各自离中点只有一半的差距，7¢ 的分歧也能通过
+    let group: Vec<f64> = books.iter().filter(|b| in_group(b)).map(|b| b.p).collect();
+    if let [a, b] = group[..]
+        && (a - b).abs() > cfg.outlier_threshold
+    {
+        return None;
+    }
 
     // 第二步：剔除偏离过大的公司
     for b in books.iter_mut().filter(|b| b.used) {
@@ -976,6 +984,32 @@ mod tests {
     fn two_soft_books_disagreeing_means_no_price() {
         let now = Utc::now();
         let cfg = ConsensusConfig::default();
+        // 权重一样、相差 7.2¢：没有多数，不报价（以前取中点，各自只偏 3.6¢，能通过）
+        assert!(
+            consensus(
+                &[
+                    qp("book1", 0.50, 0.05, 0, now),
+                    qp("book2", 0.572, 0.05, 0, now)
+                ],
+                &cfg,
+                now,
+                None
+            )
+            .is_none()
+        );
+        // 相差在阈值内：照常
+        assert!(
+            consensus(
+                &[
+                    qp("book1", 0.50, 0.05, 0, now),
+                    qp("book2", 0.53, 0.05, 0, now)
+                ],
+                &cfg,
+                now,
+                None
+            )
+            .is_some()
+        );
         assert!(
             consensus(
                 &[

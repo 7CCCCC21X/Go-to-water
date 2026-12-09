@@ -134,8 +134,8 @@ enum Cmd {
         /// 只看等级 ≤ 此值的比赛；不填就用配置里的 selection.max_tier（没有配置 = 5，不限）
         #[arg(long)]
         max_tier: Option<u8>,
-        /// 未来多少小时内开赛
-        #[arg(long, default_value_t = 48)]
+        /// 未来多少小时内开赛（1–720）
+        #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=720))]
         hours: u32,
         /// Polymarket 流动性（美元）下限
         #[arg(long, default_value_t = 0.0)]
@@ -830,9 +830,11 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
         97 => "BNB 测试网",
         _ => "其他链",
     };
+    // 只显示协议和主机：RPC 地址的路径 / 参数里常带服务商的 key
     let rpc = cfg
         .predict
         .effective_rpc_url()
+        .map(|u| prematch_mm::net::origin_only(&u))
         .unwrap_or_else(|e| format!("（{e}）"));
     println!("  链：{} {chain_name}，RPC {rpc}", cfg.predict.chain_id);
     let testnet_api = cfg.predict.base_url.contains("testnet");
@@ -1098,27 +1100,29 @@ async fn check_fetch(cfg: &AppConfig, now: chrono::DateTime<Utc>, issues: &mut V
                                 .find(|(n, _)| prematch_mm::feeds::normalize_name(n) == want)
                                 .map(|(_, id)| id.clone())
                         };
-                        match (find(&m.outcome_a), find(&m.outcome_b)) {
+                        // 和启动核对一样：Predict 上的名字以 outcome_a_name / outcome_b_name 为准
+                        // （没填才用 outcome_a / outcome_b）。以前这里只看队名，填了这两个字段的市场
+                        // 会被误报“名字对不上”
+                        let name_a = p.outcome_a_name.as_deref().unwrap_or(&m.outcome_a);
+                        let name_b = p.outcome_b_name.as_deref().unwrap_or(&m.outcome_b);
+                        match (find(name_a), find(name_b)) {
                             (Some(a), Some(b)) => {
                                 let same = a == p.token_a.trim() && b == p.token_b.trim();
                                 if same {
                                     println!("  ✓ token_a / token_b 与 Predict 一致");
                                 } else {
                                     println!("  ✗ token 和 Predict 对不上，应为：");
-                                    println!("      token_a = \"{a}\"   # {}", m.outcome_a);
-                                    println!("      token_b = \"{b}\"   # {}", m.outcome_b);
+                                    println!("      token_a = \"{a}\"   # {name_a}");
+                                    println!("      token_b = \"{b}\"   # {name_b}");
                                     issues.push(format!("{}：predict.token_a / token_b 与交易所不一致（见上面的建议值）", m.id));
                                 }
                             }
                             _ => {
                                 println!(
-                                    "  ✗ Predict 的结果名字和配置的队名（{} / {}）对不上",
-                                    m.outcome_a, m.outcome_b
+                                    "  ✗ Predict 的结果名字和配置的名字（{name_a} / {name_b}）对不上（可用 outcome_a_name / outcome_b_name 指定）"
                                 );
-                                issues.push(format!(
-                                    "{}：Predict 结果名字与 outcome_a / outcome_b 对不上",
-                                    m.id
-                                ));
+                                issues
+                                    .push(format!("{}：Predict 结果名字与配置的名字对不上", m.id));
                             }
                         }
                         if let Ok(tick) = cfg.quoter_for(m).map(|q| q.tick)
@@ -1371,14 +1375,15 @@ async fn cmd_cancel_all(path: Option<PathBuf>, only: Vec<String>, all_account: b
         println!("无效的订单 id（不属于这个账户或已失效）：{:?}", r.invalid);
     }
     // 撤完再查一次：告诉用户现在线上还剩几张（同样的范围）
-    match rest.open_orders().await {
+    let recheck = rest.open_orders().await.map(|left| {
+        left.into_iter()
+            .filter(|o| all_account || tokens.contains(&o.token_id))
+            .collect::<Vec<_>>()
+    });
+    match &recheck {
         Ok(left) => {
-            let left: Vec<_> = left
-                .into_iter()
-                .filter(|o| all_account || tokens.contains(&o.token_id))
-                .collect();
             println!("当前线上剩余 OPEN 挂单：{} 张", left.len());
-            for o in &left {
+            for o in left {
                 println!(
                     "  {} | 交易所 id {} | token {} | {}",
                     owner
@@ -1392,16 +1397,32 @@ async fn cmd_cancel_all(path: Option<PathBuf>, only: Vec<String>, all_account: b
             }
             if !left.is_empty() {
                 println!("还有挂单没撤掉（可能在 removal lock 里），稍后再运行一次");
-                std::process::exit(EXIT_ORDERS_LEFT);
             }
         }
-        Err(e) => println!("复查剩余挂单失败：{e}（请到 Predict 网页确认）"),
+        Err(e) => println!(
+            "复查剩余挂单失败：{e}。不能确认已经撤干净：请到 Predict 网页确认，或稍后再运行一次"
+        ),
     }
     if !r.rejected.is_empty() {
         println!("撤不掉的订单：{:?}，稍后再运行一次", r.rejected);
-        std::process::exit(EXIT_ORDERS_LEFT);
+    }
+    if let Some(code) = cancel_all_exit_code(
+        recheck.as_ref().map(Vec::len).map_err(|_| ()),
+        !r.rejected.is_empty(),
+    ) {
+        std::process::exit(code);
     }
     Ok(())
+}
+
+/// cancel-all 的退出码：复查失败（不能确认撤干净）、复查还有剩余、或者有撤不掉的单 →
+/// `EXIT_ORDERS_LEFT`。以前复查失败时返回 0，脚本会以为已经撤干净。
+fn cancel_all_exit_code(left: Result<usize, ()>, rejected: bool) -> Option<i32> {
+    match left {
+        Err(()) => Some(EXIT_ORDERS_LEFT),
+        Ok(n) if n > 0 || rejected => Some(EXIT_ORDERS_LEFT),
+        Ok(_) => None,
+    }
 }
 
 /// 状态文件（配置的路径，环境变量 `PREMATCH_STATE_FILE` 优先）。
@@ -1588,11 +1609,8 @@ fn cmd_unhalt(
     mode: Option<String>,
 ) -> Result<()> {
     let cfg = load_config(path)?;
-    let mut cands = Vec::new();
-    for (path, mode) in candidate_states(&cfg, mode.as_deref())? {
-        let (_, saved) = StateStore::open(path.clone(), &mode)?;
-        cands.push((path, mode, saved));
-    }
+    let explicit = mode.is_some();
+    let cands = open_candidates(candidate_states(&cfg, mode.as_deref())?, explicit)?;
     let single = cands.len() == 1;
     let paths = cands
         .iter()
@@ -1639,6 +1657,35 @@ fn cmd_unhalt(
         ids.join(", ")
     );
     Ok(())
+}
+
+/// 读出候选模式的状态文件。没写 `--mode` 时，读不了的那个（例如 dry-run 的文件坏了）跳过并
+/// 提示，不挡住另一个模式的解除；写了 `--mode`、或者一个都读不了，才报错。
+fn open_candidates(
+    cands: Vec<(PathBuf, String)>,
+    explicit: bool,
+) -> Result<Vec<(PathBuf, String, state::SavedState)>> {
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    for (path, mode) in cands {
+        match StateStore::open(path.clone(), &mode) {
+            Ok((_, saved)) => out.push((path, mode, saved)),
+            Err(e) if !explicit => {
+                println!(
+                    "跳过 {}（{mode} 模式）：读不了（{e:#}）。要处理这个模式请写 --mode {mode}",
+                    path.display()
+                );
+                errors.push(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if out.is_empty()
+        && let Some(e) = errors.pop()
+    {
+        return Err(e);
+    }
+    Ok(out)
 }
 
 /// 启动阶段的一步：等它完成；先收到停机信号就返回 None（调用方直接退出，还没挂任何单）。
@@ -1812,7 +1859,8 @@ async fn cmd_run(
                     .ok_or_else(|| anyhow::anyhow!("市场 {} 缺少 predict 配置", m.id))
             })
             .collect::<Result<_>>()?;
-        let mut exec = PredictExecutor::new(&cfg.predict, markets, dry_run)?;
+        let mut exec = PredictExecutor::new(&cfg.predict, markets, dry_run)?
+            .with_disabled_tokens(cfg.disabled_predict_tokens());
         // 启动对账：失败直接退出（非零退出码），不在不确定的状态下做市
         match or_shutdown(&mut shutdown, exec.startup(&ev_tx)).await {
             None => {
@@ -2429,6 +2477,51 @@ async fn run_cli(cli: Cli, alerts: logging::Alerts) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// unhalt 没写 --mode：另一个模式的状态文件坏了，不挡住这个模式的解除
+    #[test]
+    fn a_broken_state_file_of_the_other_mode_does_not_block_unhalt() {
+        let dir = std::env::temp_dir().join(format!(
+            "prematch-unhalt-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = dir.join("state.json");
+        let dry = dir.join("state.dry_run.json");
+        let (mut store, _) = StateStore::open(live.clone(), "live").unwrap();
+        store
+            .save(&state::SavedState::default(), Utc::now())
+            .unwrap();
+        std::fs::write(&dry, "{ broken").unwrap();
+        let cands = vec![
+            (live.clone(), "live".to_string()),
+            (dry.clone(), "dry_run".to_string()),
+        ];
+        let got = open_candidates(cands.clone(), false).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, live);
+        // 指定了坏的那个模式：报错
+        assert!(open_candidates(vec![cands[1].clone()], true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// discover --hours 太大会在换算时间时崩溃：参数阶段就拒绝
+    #[test]
+    fn discover_hours_are_bounded() {
+        assert!(Cli::try_parse_from(["prematch-mm", "discover", "--hours", "4294967295"]).is_err());
+        assert!(Cli::try_parse_from(["prematch-mm", "discover", "--hours", "0"]).is_err());
+        assert!(Cli::try_parse_from(["prematch-mm", "discover", "--hours", "72"]).is_ok());
+    }
+
+    /// cancel-all：复查失败（不能确认撤干净）也要非零退出，脚本才不会以为已经撤完
+    #[test]
+    fn cancel_all_exits_non_zero_unless_confirmed_clean() {
+        assert_eq!(cancel_all_exit_code(Err(()), false), Some(EXIT_ORDERS_LEFT));
+        assert_eq!(cancel_all_exit_code(Ok(2), false), Some(EXIT_ORDERS_LEFT));
+        assert_eq!(cancel_all_exit_code(Ok(0), true), Some(EXIT_ORDERS_LEFT));
+        assert_eq!(cancel_all_exit_code(Ok(0), false), None);
+    }
 
     /// 容器里程序是 PID 1，内核会忽略没有处理器的 SIGTERM。所以处理器必须在调用
     /// `shutdown_signal()` 时就注册好：之后、第一次 poll 之前（启动阶段）收到的信号不能丢。

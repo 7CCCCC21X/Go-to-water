@@ -21,7 +21,7 @@ use crate::types::MarketId;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::time::SystemTime;
@@ -119,6 +119,8 @@ pub struct Parsed {
     pub quotes: QuotesByMarket,
     /// 每个市场的内容指纹，见 [`entry_key`]
     keys: BTreeMap<MarketId, u64>,
+    /// 每个市场里没写 `at` 的公司（小写）：读数时间按文件保存时间算，见 [`ManualState::load`]
+    undated: BTreeMap<MarketId, BTreeSet<String>>,
     /// 要提醒人看的话（跳过的市场和条目、被改过的读数时间）
     pub notes: Vec<String>,
 }
@@ -168,7 +170,8 @@ pub fn parse(
     let mut skipped: Vec<String> = Vec::new();
     let mut late: Vec<String> = Vec::new();
     let mut undated: Vec<String> = Vec::new();
-    for q in f.quote {
+    let mut seen_books: HashMap<(MarketId, String), usize> = HashMap::new();
+    for (i, q) in f.quote.into_iter().enumerate() {
         let Some(market_names) = names.get(&q.market) else {
             if !skipped.contains(&q.market) {
                 skipped.push(q.market.clone());
@@ -176,6 +179,16 @@ pub fn parse(
             continue;
         };
         let ctx = || format!("市场 {} / {}", q.market, q.bookmaker);
+        // 同一场同一家公司写了两条：以前后面那条悄悄覆盖前面的（新读数写在上面、旧的忘了删，
+        // 生效的就是旧的）。整份拒收，让人删掉一条
+        if let Some(prev) = seen_books.insert((q.market.clone(), q.bookmaker.to_lowercase()), i + 1)
+        {
+            bail!(
+                "{}：写了两次（第 {prev} 条和第 {} 条 [[quote]]），请只保留一条",
+                ctx(),
+                i + 1
+            );
+        }
         let odds = resolve(&q.odds, Some(market_names)).with_context(ctx)?;
         if !(2..=3).contains(&odds.len()) || odds.iter().any(|o| !o.is_finite() || *o <= 1.0) {
             bail!(
@@ -206,7 +219,13 @@ pub fn parse(
             // 时钟误差内比保存时间晚一点的，也不能晚于保存时间（读数不可能来自未来）
             Some(at) => at.min(limit),
             None => match saved_at {
-                Some(t) => t,
+                Some(t) => {
+                    out.undated
+                        .entry(q.market.clone())
+                        .or_default()
+                        .insert(q.bookmaker.to_lowercase());
+                    t
+                }
                 None => {
                     undated.push(ctx());
                     continue;
@@ -255,6 +274,24 @@ pub fn parse(
 #[derive(Debug, Default)]
 pub struct ManualState {
     hashes: HashMap<MarketId, u64>,
+    /// 没写 `at` 的条目（市场、公司、赔率）第一次出现的时间。读数时间按它算，不按文件最近一次
+    /// 保存的时间：以前改了别的比赛再保存（同一场里别的公司变了、或者程序重启后重新读），
+    /// 26 分钟前写下的赔率会被当成 1 分钟前读的。存在手动赔率文件旁边，重启后接着用
+    pub first_seen: BTreeMap<String, DateTime<Utc>>,
+}
+
+fn seen_key(market: &str, bookmaker: &str, odds: &[f64]) -> String {
+    let odds: Vec<String> = odds.iter().map(|o| format!("{o:.4}")).collect();
+    format!("{market}|{bookmaker}|{}", odds.join(","))
+}
+
+/// 记录“没写 at 的条目第一次出现时间”的文件：手动赔率文件旁边的 `<文件名>.seen.json`。
+pub fn first_seen_path(path: &Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "manual_odds".into());
+    path.with_file_name(format!("{name}.seen.json"))
 }
 
 /// 一次加载的结果。
@@ -278,7 +315,21 @@ impl ManualState {
         now: DateTime<Utc>,
         names: &HashMap<MarketId, MarketNames>,
     ) -> Result<Loaded> {
-        let p = parse(text, mtime, now, names)?;
+        let mut p = parse(text, mtime, now, names)?;
+        // 没写 at 的条目：按第一次见到这条（同一公司、同样的赔率）的时间算；赔率改了就是新读数
+        let mut present = BTreeSet::new();
+        for (market, quotes) in p.quotes.iter_mut() {
+            let Some(books) = p.undated.get(market) else {
+                continue;
+            };
+            for q in quotes.iter_mut().filter(|q| books.contains(&q.bookmaker)) {
+                let key = seen_key(market, &q.bookmaker, &q.odds);
+                let first = *self.first_seen.entry(key.clone()).or_insert(q.as_of);
+                q.as_of = q.as_of.min(first);
+                present.insert(key);
+            }
+        }
+        self.first_seen.retain(|k, _| present.contains(k));
         let removed: Vec<MarketId> = self
             .hashes
             .keys()
@@ -318,6 +369,34 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     Some((m.modified().ok()?, m.len()))
 }
 
+fn content_hash(text: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+fn read_first_seen(path: &Path) -> BTreeMap<String, DateTime<Utc>> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// 尽力写（写不进去只提醒一次：手动赔率照常生效，只是重启后没写 at 的条目按文件保存时间算）。
+fn write_first_seen(path: &Path, seen: &BTreeMap<String, DateTime<Utc>>, warned: &mut bool) {
+    let tmp = path.with_extension("json.tmp");
+    let result = serde_json::to_string(seen)
+        .map_err(std::io::Error::other)
+        .and_then(|t| std::fs::write(&tmp, t))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = result
+        && !*warned
+    {
+        *warned = true;
+        warn!(path = %path.display(), "写不进记录文件（没写 at 的赔率第一次出现的时间），重启后这些条目按文件保存时间算：{e}");
+    }
+}
+
 /// 发现文件变了以后，等它静止这么久再读。
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 
@@ -329,7 +408,15 @@ pub async fn run(
 ) {
     let path = std::path::PathBuf::from(path);
     let mut last: Option<(SystemTime, u64)> = None;
-    let mut state = ManualState::default();
+    // 上次加载的内容（哈希）：修改时间只到秒、同一秒里改了价格而长度没变时，光看修改时间和大小
+    // 发现不了
+    let mut last_hash: Option<u64> = None;
+    let seen_path = first_seen_path(&path);
+    let mut seen_warned = false;
+    let mut state = ManualState {
+        first_seen: read_first_seen(&seen_path),
+        ..ManualState::default()
+    };
     let mut tick = tokio::time::interval(every.max(std::time::Duration::from_millis(200)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -355,7 +442,11 @@ pub async fn run(
             }
             continue;
         };
-        if Some(st) == last {
+        if Some(st) == last
+            && std::fs::read_to_string(&path)
+                .ok()
+                .is_none_or(|t| Some(content_hash(&t)) == last_hash)
+        {
             continue;
         }
         // 远程上传（railway volume files upload / scp）不是原子写：等文件静止一会儿再读。
@@ -377,12 +468,17 @@ pub async fn run(
             continue;
         }
         last = Some(st);
+        last_hash = Some(content_hash(&text));
+        let seen_before = state.first_seen.clone();
         match state.load(&text, st.0.into(), Utc::now(), &names) {
             Ok(Loaded {
                 changed,
                 removed,
                 notes,
             }) => {
+                if state.first_seen != seen_before {
+                    write_first_seen(&seen_path, &state.first_seen, &mut seen_warned);
+                }
                 for n in notes {
                     warn!(path = %path.display(), "{n}");
                 }
@@ -675,5 +771,114 @@ odds = { "the one" = 4.00, "Mouz" = 1.22 }
         // 文件被删：之前加载过的市场全部要撤
         assert_eq!(st.forget_all(), vec!["m1".to_string()]);
         assert!(st.forget_all().is_empty());
+    }
+
+    /// 同一场同一家公司写了两条：整份拒收（以前后面那条悄悄覆盖前面的）
+    #[test]
+    fn the_same_bookmaker_twice_in_one_match_is_refused() {
+        let t = ts("2026-12-05T14:10:00Z");
+        let text = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"Pinnacle\"\nodds = [1.30, 3.80]\n\n[[quote]]\nmarket = \"m1\"\nbookmaker = \"pinnacle\"\nodds = [1.22, 4.60]\n";
+        let err = format!("{:#}", parse(text, t, t, &names()).unwrap_err());
+        assert!(err.contains("两次"), "{err}");
+        // 不同比赛里的同一家公司没问题
+        let ok = text.replace(
+            "market = \"m1\"\nbookmaker = \"pinnacle\"",
+            "market = \"m2\"\nbookmaker = \"pinnacle\"",
+        );
+        assert!(parse(&ok, t, t, &names2()).is_ok());
+    }
+
+    /// 没写 at 的条目按第一次见到它的时间算：同一场别的公司变了（整场重新推送）、或者程序
+    /// 重启后重新读（带着记录），它都不会显得更新；赔率改了才是新读数
+    #[test]
+    fn an_undated_entry_keeps_the_time_it_was_first_seen() {
+        let t1 = ts("2026-12-05T14:00:00Z");
+        let v1 = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T14:00:00Z\"\n\n[[quote]]\nmarket = \"m1\"\nbookmaker = \"q\"\nodds = [1.55, 2.5]\n";
+        let mut st = ManualState::default();
+        st.load(v1, t1, t1, &names()).unwrap();
+        // 26 分钟后只改了 p：m1 整场重新推送，q 还是 14:00 读的
+        let t2 = t1 + chrono::Duration::minutes(26);
+        let v2 = v1
+            .replace("[1.5, 2.6]", "[1.6, 2.4]")
+            .replace("14:00:00Z\"", "14:26:00Z\"");
+        let got = st.load(&v2, t2, t2, &names()).unwrap();
+        let q_at = |l: &Loaded| {
+            l.changed[0]
+                .1
+                .iter()
+                .find(|q| q.bookmaker == "q")
+                .map(|q| q.as_of)
+        };
+        assert_eq!(q_at(&got), Some(t1), "没写 at 的旧赔率被当成新读的");
+        // 重启（带着记录）：还是 14:00
+        let mut restarted = ManualState {
+            first_seen: st.first_seen.clone(),
+            ..ManualState::default()
+        };
+        let got = restarted.load(&v2, t2, t2, &names()).unwrap();
+        assert_eq!(q_at(&got), Some(t1));
+        // q 的赔率改了：新读数，按这次保存的时间
+        let t3 = t2 + chrono::Duration::minutes(1);
+        let v3 = v2.replace("[1.55, 2.5]", "[1.5, 2.6]");
+        let got = restarted.load(&v3, t3, t3, &names()).unwrap();
+        assert_eq!(q_at(&got), Some(t3));
+        assert_eq!(restarted.first_seen.len(), 1, "旧赔率的记录要清掉");
+    }
+
+    /// 同一秒里改了价格、文件长度也没变（修改时间只到秒）：照样重新加载
+    #[tokio::test]
+    async fn an_edit_within_the_same_second_and_length_is_picked_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "prematch-manual-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manual.toml");
+        let fixed = SystemTime::now() - std::time::Duration::from_secs(5);
+        let write = |odds: &str| {
+            let text = format!(
+                "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = {odds}\nat = \"2026-12-05T14:00:00Z\"\n"
+            );
+            std::fs::write(&path, text).unwrap();
+            let f = std::fs::File::options().write(true).open(&path).unwrap();
+            f.set_modified(fixed).unwrap();
+        };
+        write("[1.50, 2.60]");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run(
+            path.to_string_lossy().to_string(),
+            std::time::Duration::from_millis(100),
+            names(),
+            tx,
+        ));
+        let first_odds = |ev: Event| match ev {
+            Event::Odds { quotes, .. } => Some(quotes[0].odds[0]),
+            _ => None,
+        };
+        let deadline = std::time::Duration::from_secs(3);
+        let got = tokio::time::timeout(deadline, async {
+            loop {
+                if let Some(o) = rx.recv().await.and_then(first_odds) {
+                    return o;
+                }
+            }
+        })
+        .await
+        .expect("第一版没有加载");
+        assert!((got - 1.5).abs() < 1e-9);
+        write("[1.60, 2.60]");
+        let got = tokio::time::timeout(deadline, async {
+            loop {
+                if let Some(o) = rx.recv().await.and_then(first_odds) {
+                    return o;
+                }
+            }
+        })
+        .await
+        .expect("同一秒、同样长度的修改没有被发现");
+        assert!((got - 1.6).abs() < 1e-9);
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -311,6 +311,10 @@ pub struct TimeMedian {
 /// 窗口里至少要有这么大比例的时间是真的观察到了，才给确认价。
 const MIN_COVERAGE: f64 = 0.5;
 
+/// 相隔不到这么久的两次变化合成一个点（后一次覆盖前一次）。窗口 20 秒最多两百来个点：以前每帧
+/// 变化都记一个点，盘口更新很密时一个窗口上万个点，每帧算中位数都要排序一遍
+const MIN_POINT_GAP_MS: i64 = 100;
+
 impl TimeMedian {
     pub fn new(window: Duration) -> Self {
         Self {
@@ -325,7 +329,7 @@ impl TimeMedian {
                 if t < *last_t || *last_v == v {
                     return; // 乱序，或者状态没变
                 }
-                if t == *last_t {
+                if t - *last_t < Duration::milliseconds(MIN_POINT_GAP_MS) {
                     *last_v = v;
                     // 改写之后可能和前一条状态相同：合并掉
                     let n = self.buf.len();
@@ -416,18 +420,28 @@ impl TimeMedian {
             }
         }
         let observed: f64 = spans.iter().map(|(_, w)| w).sum();
-        if observed < self.window.num_milliseconds() as f64 * MIN_COVERAGE {
+        let window_ms = self.window.num_milliseconds() as f64;
+        if observed < window_ms * MIN_COVERAGE {
             return None;
         }
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut acc = 0.0;
+        let mut median = None;
         for (v, w) in &spans {
             acc += w;
             if acc >= observed / 2.0 {
-                return Some(*v);
+                median = Some(*v);
+                break;
             }
         }
-        spans.last().map(|(v, _)| *v)
+        let v = median.or(spans.last().map(|(v, _)| *v))?;
+        // 没观察到的时间可能站在任何一边：中位数两边（不高于它 / 不低于它）各自都要有半个窗口的
+        // 时间支持，不管没观察到的那部分是什么价格它都是中位数，才算确认。以前只按观察到的时间
+        // 算：断线恢复后窗口里只观察了 10 秒时，5.1 秒的尖刺就能被确认（正常要 10 秒以上）
+        let half = window_ms / 2.0 - 1.0;
+        let below: f64 = spans.iter().filter(|(x, _)| *x <= v).map(|(_, w)| w).sum();
+        let above: f64 = spans.iter().filter(|(x, _)| *x >= v).map(|(_, w)| w).sum();
+        (below >= half && above >= half).then_some(v)
     }
 }
 
@@ -696,6 +710,53 @@ mod tests {
         thin.replace([(0.40, 10.0)], [(0.60, 10.0)], ts(0));
         assert_eq!(thin.impact_price(QuoteSide::Bid, 50.0), Some(0.40));
         assert!(L2Book::new().impact_price(QuoteSide::Ask, 50.0).is_none());
+    }
+
+    /// 断线恢复后窗口里只观察了 10 秒：5.1 秒的尖刺不能被确认（正常要持续半个窗口以上）；
+    /// 价格稳定的话 10 秒照常确认
+    #[test]
+    fn a_short_spike_right_after_a_reconnect_is_not_confirmed() {
+        let w = Duration::seconds(20);
+        let t0 = Utc::now();
+        let mut m = TimeMedian::new(w);
+        m.push(t0, 0.50);
+        m.gap(t0 + Duration::seconds(1));
+        // 断线 30 秒后恢复：0.50 持续 4.9 秒，然后 0.60 持续 5.1 秒
+        let back = t0 + Duration::seconds(31);
+        m.push(back, 0.50);
+        m.push(back + Duration::milliseconds(4900), 0.60);
+        assert_eq!(
+            m.value(back + Duration::seconds(10)),
+            None,
+            "5.1 秒的尖刺被确认了"
+        );
+        // 0.60 持续到半个窗口以上：确认
+        let v = m.value(back + Duration::milliseconds(15_100));
+        assert!(v.is_some_and(|v| (v - 0.60).abs() < 1e-9), "{v:?}");
+        // 恢复后价格一直稳定：10 秒照常确认
+        let mut s = TimeMedian::new(w);
+        s.push(t0, 0.50);
+        s.gap(t0 + Duration::seconds(1));
+        s.push(back, 0.55);
+        let v = s.value(back + Duration::seconds(10));
+        assert!(v.is_some_and(|v| (v - 0.55).abs() < 1e-9), "{v:?}");
+    }
+
+    /// 盘口每毫秒都在变：窗口里的点数有上限（以前每次变化一个点，20 秒两万个），结果不受影响
+    #[test]
+    fn time_median_keeps_a_bounded_number_of_points() {
+        let mut m = TimeMedian::new(Duration::seconds(20));
+        let t0 = Utc::now();
+        for i in 0..40_000 {
+            let v = if i % 2 == 0 { 0.50 } else { 0.51 };
+            m.push(t0 + Duration::milliseconds(i), v);
+        }
+        assert!(m.buf.len() <= 220, "{}", m.buf.len());
+        // 之后稳定在 0.60 超过半个窗口：确认价跟上
+        let t1 = t0 + Duration::milliseconds(40_000);
+        m.push(t1, 0.60);
+        let v = m.value(t1 + Duration::seconds(11)).unwrap();
+        assert!((v - 0.60).abs() < 1e-9, "{v}");
     }
 
     #[test]

@@ -4,6 +4,8 @@
 
 (() => {
   const POLL_MS = 2000;
+  // 一次请求最多等这么久：网络断了但连接没关（半开）时，fetch 会一直挂着，指示灯一直是绿的
+  const FETCH_TIMEOUT_MS = 5000;
   const STALE_MS = 10000;
 
   const app = document.getElementById('app');
@@ -384,9 +386,18 @@
   }
 
   async function poll() {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+    let again = true;
     try {
-      const r = await fetch('api/status', { cache: 'no-store', credentials: 'same-origin' });
+      const r = await fetch('api/status', {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        signal: ctl.signal,
+      });
       if (r.status === 401) {
+        // 密码改了（或登录失效）：不再轮询。一直带着错的密码请求，只会被服务端当成猜密码限速
+        again = false;
         onError('登录已失效，请刷新页面重新输入密码');
         return;
       }
@@ -398,10 +409,13 @@
         return;
       }
       onData(d);
-    } catch (_) {
-      onError('连接不上程序（可能正在重新部署或已停止）');
+    } catch (e) {
+      onError(e && e.name === 'AbortError'
+        ? `程序 ${FETCH_TIMEOUT_MS / 1000} 秒没有响应（网络中断？）`
+        : '连接不上程序（可能正在重新部署或已停止）');
     } finally {
-      setTimeout(poll, POLL_MS);
+      clearTimeout(timer);
+      if (again) setTimeout(poll, POLL_MS);
     }
   }
 
