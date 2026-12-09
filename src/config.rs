@@ -1180,6 +1180,15 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
     if !(q.tick > 0.0 && q.tick < 0.5) {
         bail!("quoter.tick 非法 {}", q.tick);
     }
+    // Predict 的价格只保留 3 位有效数字（0.1 以上就是 3 位小数）：比 0.001 更细的 tick 报出来的
+    // 价格会被截断，每次下单都被拒——以前要到下单时才发现，市场随即熔断
+    let k = q.tick / 0.001;
+    if k.round() < 1.0 || (k - k.round()).abs() > 1e-6 {
+        bail!(
+            "quoter.tick = {} 必须是 0.001 的整数倍（Predict 的价格最多 3 位有效数字）",
+            q.tick
+        );
+    }
     if !(q.min_price > 0.0 && q.min_price < q.max_price && q.max_price < 1.0) {
         bail!("quoter: 需要 0 < min_price < max_price < 1");
     }
@@ -1304,6 +1313,8 @@ mod tests {
         assert!(msg(quoter("poly_max_adjust = -0.02")).contains("poly_max_adjust"));
         // 价格上下限不在 tick 上：钳位出来的价格会被交易所拒
         assert!(msg(quoter("min_price = 0.035")).contains("tick"));
+        // 比 0.001 更细的 tick：价格超过 3 位有效数字，每次下单都会被拒
+        assert!(msg(quoter("tick = 0.0005")).contains("0.001"));
         let r = AppConfig::parse(&format!("{SAMPLE}\n[polymarket]\ndepth_band = 0\n")).map(|_| ());
         assert!(msg(r).contains("depth_band"));
         // 审计 P3-3：min_edge 大于半价差上限（永远挂不出单）

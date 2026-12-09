@@ -434,6 +434,11 @@ impl Quoter {
         self.basis_suspect.as_deref()
     }
 
+    /// 锚与参考市场偏差的平滑值（检查偏差突变用；还没检查过任何锚时为 None）。
+    pub fn basis_ewma(&self) -> Option<f64> {
+        self.basis_ewma
+    }
+
     /// 人工确认后解除熔断（也清掉“锚存疑”）。
     pub fn reset_halt(&mut self) {
         self.halted = None;
@@ -903,6 +908,13 @@ impl Quoter {
                 return Decision::cancel("只减仓阶段，且没有持仓");
             }
         }
+        // 整单卖出手上的持仓：不占 USDT；Predict 限价卖单至少 1 股
+        let min_sell = ceil_step(c.min_size.max(1.0));
+        // 手上能卖的全部（按数量步长向下取整，不向上凑：凑上去的那一点点并不在手上）
+        let sell_all = |max: f64, sellable: f64| -> Option<QuoteLevel> {
+            let size = ((sellable.min(max) + crate::risk::SELL_EPS) / step).floor() * step;
+            (size > 0.0 && size >= min_sell - 1e-9).then_some(QuoteLevel { price: 0.0, size })
+        };
         let mut size_for = |side_ok: bool,
                             cost: f64,
                             max: f64,
@@ -913,16 +925,21 @@ impl Quoter {
                 return None;
             }
             let mut size = floor_step(base.min(max));
-            if size > 0.0 && size <= sellable + 1e-9 {
-                // 整单卖出手上的持仓：不占 USDT；Predict 限价卖单至少 1 股
-                let need = ceil_step(c.min_size.max(1.0));
-                return (size >= need - 1e-9).then_some(QuoteLevel { price: 0.0, size });
+            if size > 0.0 && crate::risk::covers(sellable, size) {
+                return (size >= min_sell - 1e-9).then_some(QuoteLevel { price: 0.0, size });
             }
-            // 最小下单额：不够就在硬上限内补足，补不足就不挂
+            // 最小下单额：不够就在硬上限内补足；补不足的话，手上有持仓就改成把它卖掉（不占
+            // USDT），也没有就不挂
             let need = ceil_step(c.min_notional / cost.max(1e-6));
             if size < need {
                 if need <= max + 1e-9 {
                     size = need;
+                } else if let Some(l) = sell_all(max, sellable) {
+                    notes.push(format!(
+                        "{label} 达不到最小下单额 {:.2} USDT，改为卖出手上的 {:.2} 股",
+                        c.min_notional, l.size
+                    ));
+                    return Some(l);
                 } else {
                     notes.push(format!(
                         "{label} 达不到最小下单额 {:.2} USDT，不挂",
@@ -968,18 +985,45 @@ impl Quoter {
             };
             bid_budget = bb.max(0.0);
             ask_budget = ab.max(0.0);
-            let mut shrink = |lvl: Option<QuoteLevel>, budget: f64, cost: f64, label: &str| {
+            let mut shrink = |lvl: Option<QuoteLevel>,
+                              budget: f64,
+                              cost: f64,
+                              max: f64,
+                              sellable: f64,
+                              label: &str| {
                 let l = lvl?;
                 let size = floor_step(l.size.min(budget / cost.max(1e-6)));
                 let need = ceil_step(c.min_notional / cost.max(1e-6)).max(c.min_size);
                 if size <= 1e-9 || size + 1e-9 < need {
+                    // 买不起：手上有这一侧可卖的持仓就改成卖出（不占 USDT）
+                    if let Some(s) = sell_all(max, sellable) {
+                        notes.push(format!(
+                            "USDT 不够两边同时挂满，{label}改为卖出手上的 {:.2} 股",
+                            s.size
+                        ));
+                        return Some(QuoteLevel { size: s.size, ..l });
+                    }
                     notes.push(format!("USDT 不够两边同时挂满，{label}不挂"));
                     return None;
                 }
                 Some(QuoteLevel { size, ..l })
             };
-            bid_level = shrink(bid_level, bid_budget, bid, "买单");
-            ask_level = shrink(ask_level, ask_budget, 1.0 - ask, "卖单");
+            bid_level = shrink(
+                bid_level,
+                bid_budget,
+                bid,
+                bid_max,
+                x.risk.sellable_b,
+                "买单",
+            );
+            ask_level = shrink(
+                ask_level,
+                ask_budget,
+                1.0 - ask,
+                ask_max,
+                x.risk.sellable_a,
+                "卖单",
+            );
         }
         if bid_level.is_none() && ask_level.is_none() {
             notes.push("两边都不满足挂单条件（价格范围/数量/仓位上限/风控）".into());
@@ -1073,6 +1117,65 @@ mod tests {
     fn with_net(mut x: QuoteInputs, net: f64) -> QuoteInputs {
         x.risk = RiskView::unlimited(&pos_net(net));
         x
+    }
+
+    /// 手上 49.9999999995 股：整单卖 50 股并不在手上（交易所会因余额不足拒单，之后反复如此）。
+    /// 只有浮点误差那么小的差别才算“够”
+    #[test]
+    fn a_whole_sell_needs_the_shares_actually_held() {
+        use crate::risk::{Execution, covers};
+        let short = 50.0 - 5e-10;
+        assert!(!covers(short, 50.0));
+        assert_eq!(
+            Execution::choose_sellable(QuoteSide::Ask, short, 0.0, 50.0, true),
+            Execution::BuyB,
+            "按买 B 报（占 USDT），不能按卖 A"
+        );
+        let noise = 0.1 + 0.2 + 49.7; // 50 的浮点误差
+        assert!(covers(noise, 50.0));
+        let cfg = QuoterConfig {
+            base_size: 50.0,
+            max_net_shares: 1000.0,
+            ..QuoterConfig::default()
+        };
+        let mut x = with_net(inputs(0.5), short);
+        x.risk = x.risk.with_sellable(short, 0.0);
+        let Decision::Quote(p) = Quoter::new(cfg).decide(&x) else {
+            panic!("应当报价")
+        };
+        let ask = p.ask.expect("卖单");
+        assert!(
+            !x.risk.sells(QuoteSide::Ask, ask.size) || ask.size <= short,
+            "整单卖出的股数超过持仓：{ask:?}"
+        );
+    }
+
+    /// USDT 不够两边同时买：手上有这一侧可卖的持仓时改成卖出（不占 USDT），而不是这一侧不挂
+    #[test]
+    fn short_of_usdt_a_side_sells_what_it_holds_instead_of_going_dark() {
+        let cfg = QuoterConfig {
+            base_size: 50.0,
+            min_notional: 5.0,
+            max_net_shares: 1000.0,
+            ..QuoterConfig::default()
+        };
+        let mut pos = Position::default();
+        pos.apply(Execution::BuyA, 0.5, 5.0, 0.0);
+        pos.apply(Execution::BuyB, 0.5, 5.0, 0.0);
+        // 8 USDT：单边买得起、两边一起买不起；3 USDT：单边也凑不够最小下单额
+        for room in [8.0, 3.0] {
+            let mut x = inputs(0.5);
+            x.risk = RiskView::new(&pos, 1000.0, 1000.0, 0.0, room).with_sellable(5.0, 5.0);
+            let Decision::Quote(p) = Quoter::new(cfg.clone()).decide(&x) else {
+                panic!("应当报价")
+            };
+            for (label, side, lvl) in [("买", QuoteSide::Bid, p.bid), ("卖", QuoteSide::Ask, p.ask)]
+            {
+                let l = lvl.unwrap_or_else(|| panic!("{room}: {label}单不挂了：{:?}", p.notes));
+                assert!((l.size - 5.0).abs() < 1e-9, "{room} {label}: {l:?}");
+                assert!(x.risk.sells(side, l.size), "{room} {label}: 应当是卖出持仓");
+            }
+        }
     }
 
     /// 刚撤掉的减仓卖单可能已经成交：新的卖单可能是在开反向仓，不能再按减仓门槛报价

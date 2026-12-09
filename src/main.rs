@@ -2185,10 +2185,12 @@ async fn cmd_run(
                         market,
                         source,
                         top,
-                        ..
+                        signal,
                     },
                     PaperFillSource::Reference,
-                ) if paper_ref.get(market) == Some(source) => {
+                ) if paper_ref.get(market) == Some(source)
+                    && engine.accepts_reference(market, *source, signal.as_ref(), now) =>
+                {
                     reports.extend(p.on_book(market, top, now))
                 }
                 (Event::VenueBook { market, book }, PaperFillSource::Venue) => {

@@ -805,6 +805,15 @@ impl PollHealth {
     }
 }
 
+/// 这一轮读到的区块号能不能用：不比上一轮小（同一区块可以，节点还没出新块）。能用就记下来。
+fn block_advanced(last: &mut Option<u64>, block: u64) -> bool {
+    if last.is_some_and(|l| block < l) {
+        return false;
+    }
+    *last = Some(block);
+    true
+}
+
 /// 起一个后台任务；它 panic 了就熔断所有市场（看不到余额 / 成交 / 市场状态时不能继续报价）。
 /// 以前任务悄悄死掉，程序照常挂单。正常结束（例如比赛已开始、不再拉盘口）不算。
 fn spawn_watched<F>(name: &'static str, ev_tx: mpsc::UnboundedSender<Event>, fut: F)
@@ -980,6 +989,33 @@ impl PredictRest {
         }
     }
 
+    /// 读接口（GET）的额度用完了：等到窗口重置再发（最多等 MAX_RATE_WAIT_MS）。以前读接口的余量
+    /// 记下来却没人看，市场多、轮询密时一直撞 429，盘口、挂单列表、市场状态轮流读不到。
+    fn read_wait(&self) -> Option<std::time::Duration> {
+        let r = self.rate_of(RateFamily::Read);
+        let reset = r.reset_at?;
+        if r.remaining != Some(0) || reset <= Utc::now() {
+            return None;
+        }
+        Some(
+            (reset - Utc::now())
+                .to_std()
+                .unwrap_or_default()
+                .min(std::time::Duration::from_millis(MAX_RATE_WAIT_MS)),
+        )
+    }
+
+    /// 收到 429：这一族的额度按用完算；响应头没给重置时间就按 1 秒后。
+    fn note_throttled(&self, family: RateFamily) {
+        let mut map = self.rate.lock().unwrap_or_else(|e| e.into_inner());
+        let r = map.entry(family).or_default();
+        r.remaining = Some(0);
+        let soon = Utc::now() + Duration::seconds(1);
+        if r.reset_at.is_none_or(|t| t < soon) {
+            r.reset_at = Some(soon);
+        }
+    }
+
     /// 撤单被限流后要等多久（撤单这一族的窗口重置时间）。
     fn reset_wait(&self) -> std::time::Duration {
         let r = self.rate_of(RateFamily::Cancel);
@@ -1018,8 +1054,12 @@ impl PredictRest {
             .send()
             .await
             .map_err(|e| RestError::Transport(e.without_url().to_string()))?;
-        self.note_rate_limit(self.family(method, path), resp.headers());
+        let family = self.family(method, path);
+        self.note_rate_limit(family, resp.headers());
         let status = resp.status().as_u16();
+        if status == 429 {
+            self.note_throttled(family);
+        }
         let text = resp
             .text()
             .await
@@ -1035,7 +1075,16 @@ impl PredictRest {
         body: Option<&Value>,
     ) -> Result<Value, RestError> {
         let mut reauthed = false;
+        let read = self.family(&method, path) == RateFamily::Read;
         loop {
+            if read && let Some(wait) = self.read_wait() {
+                debug!(
+                    path,
+                    wait_ms = wait.as_millis() as u64,
+                    "读接口额度用完，等窗口重置"
+                );
+                tokio::time::sleep(wait).await;
+            }
             let (status, text, used) = self.send_once(&method, path, body, true).await?;
             // 刚登录不到 1 分钟的 JWT 不会是过期：这种 401 多半是请求本身的问题（例如批量撤单里
             // 混了无效 id），不重新登录，免得二分拆批时每一步都触发一次登录
@@ -1279,6 +1328,7 @@ impl PredictRest {
     pub async fn open_orders(&self) -> Result<Vec<VenueOrder>, RestError> {
         let mut out = Vec::new();
         let mut after: Option<String> = None;
+        let mut cursors: HashSet<String> = HashSet::new();
         for _ in 0..OPEN_ORDER_PAGES {
             let mut path = format!("{}?status=OPEN&first=150", self.cfg.orders_path);
             if let Some(c) = &after {
@@ -1306,12 +1356,20 @@ impl PredictRest {
             if after.is_none() || n == 0 {
                 return Ok(out);
             }
+            // 游标重复：接口在原地打转，再拉只会是重复数据
+            if let Some(c) = &after
+                && !cursors.insert(c.clone())
+            {
+                return Err(RestError::Parse(format!(
+                    "GET /v1/orders 返回了重复的翻页游标（第 {} 页），挂单列表拉不完",
+                    cursors.len() + 1
+                )));
+            }
         }
-        error!(
-            pages = OPEN_ORDER_PAGES,
-            "自己的挂单超过 {OPEN_ORDER_PAGES} 页仍没拉完，之后的挂单这一轮看不到"
-        );
-        Ok(out)
+        // 拉不完就是错误，不能当成完整列表：启动时会漏掉遗留挂单，cancel-all 会漏撤
+        Err(RestError::Parse(format!(
+            "自己的挂单超过 {OPEN_ORDER_PAGES} 页仍没拉完"
+        )))
     }
 
     /// 按 hash 查订单。只有交易所明确回 404 才返回 None；200 但内容不对是错误
@@ -1409,6 +1467,16 @@ impl PredictRest {
 
     pub async fn erc20_balance(&self, contract: &str, owner: &Address) -> Result<u128> {
         let params = json!([{ "to": contract, "data": erc20_balance_calldata(owner) }, "latest"]);
+        parse_uint_result(&self.rpc("eth_call", params).await?)
+    }
+
+    pub async fn erc20_balance_at(
+        &self,
+        contract: &str,
+        owner: &Address,
+        block: u64,
+    ) -> Result<u128> {
+        let params = json!([{ "to": contract, "data": erc20_balance_calldata(owner) }, format!("0x{block:x}")]);
         parse_uint_result(&self.rpc("eth_call", params).await?)
     }
 }
@@ -1533,12 +1601,16 @@ impl PredictMarket {
                 self.outcome_b_name
             );
         }
-        // 订单簿以 indexSet = 1 的结果计价
-        let index_a = oa.get("indexSet").and_then(Value::as_u64);
-        let book_outcome = match index_a {
-            Some(1) => BookOutcome::A,
-            Some(_) => BookOutcome::B,
-            None => bail!("{}: 结果缺少 indexSet", self.id),
+        // 订单簿以 indexSet = 1 的结果计价。两个结果的 indexSet 必须一个是 1、一个是 2，
+        // 否则看不出盘口按哪个结果计价（以前只看 A 的，B 的缺失或重复都没发现）
+        let index_of = |o: &Value| o.get("indexSet").and_then(Value::as_u64);
+        let book_outcome = match (index_of(oa), index_of(ob)) {
+            (Some(1), Some(2)) => BookOutcome::A,
+            (Some(2), Some(1)) => BookOutcome::B,
+            (a, b) => bail!(
+                "{}: 两个结果的 indexSet 是 {a:?} / {b:?}，应当一个是 1、一个是 2",
+                self.id
+            ),
         };
         if let Some(c) = self.cfg_book_outcome
             && c != book_outcome
@@ -1585,6 +1657,9 @@ impl PredictMarket {
             .get("decimalPrecision")
             .and_then(Value::as_u64)
             .ok_or_else(|| anyhow!("{}: 市场信息里没有 decimalPrecision", self.id))?;
+        if precision > 18 {
+            bail!("{}: 市场的 decimalPrecision = {precision} 不合理", self.id);
+        }
         let min_tick = 10f64.powi(-(precision as i32));
         let ratio = self.tick / min_tick;
         if self.tick + 1e-12 < min_tick || (ratio - ratio.round()).abs() > 1e-6 {
@@ -1885,6 +1960,42 @@ impl ExecState {
         }
     }
 
+    /// 把这些单一起撤（按 id / hash 分组）。
+    fn batch_remove(&mut self, client_ids: &[u64], now: DateTime<Utc>) -> Vec<IoAction> {
+        let mut by_id: (Vec<u64>, Vec<String>) = Default::default();
+        let mut by_hash: (Vec<u64>, Vec<String>) = Default::default();
+        for cid in client_ids {
+            let Some(t) = self.tracked.get_mut(cid) else {
+                continue;
+            };
+            t.begin(now);
+            match &t.order_id {
+                Some(id) => {
+                    by_id.0.push(*cid);
+                    by_id.1.push(id.clone());
+                }
+                None => {
+                    by_hash.0.push(*cid);
+                    by_hash.1.push(t.hash.clone());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if !by_id.0.is_empty() {
+            out.push(IoAction::RemoveIds {
+                client_ids: by_id.0,
+                ids: by_id.1,
+            });
+        }
+        if !by_hash.0.is_empty() {
+            out.push(IoAction::RemoveHashes {
+                client_ids: by_hash.0,
+                hashes: by_hash.1,
+            });
+        }
+        out
+    }
+
     fn query_action(t: &Tracked) -> IoAction {
         IoAction::QueryHash {
             client_id: t.client_id,
@@ -2013,10 +2124,14 @@ impl ExecState {
                 t.state = TState::Open;
                 t.next_check = None;
                 let mut actions = vec![];
-                if t.cancel_requested && !t.in_flight {
+                if t.cancel_requested {
+                    // 引擎早就要撤：记成“撤单中”。有查询在途时等它回来再撤（回来时看到撤单中会安排
+                    // 重撤）；以前停在 Open，那次查询回来什么也不做，撤单就丢了
                     t.state = TState::Cancelling;
-                    t.begin(now);
-                    actions.push(Self::remove_action(t));
+                    if !t.in_flight {
+                        t.begin(now);
+                        actions.push(Self::remove_action(t));
+                    }
                 }
                 (
                     vec![ExecReport::Accepted {
@@ -2085,8 +2200,10 @@ impl ExecState {
                         continue;
                     }
                     if has(&r.rejected) {
-                        // 还在 removal lock 里：订单仍在簿上
+                        // 还在 removal lock 里：订单仍在簿上。之前查不到的次数（读副本延迟）作废，
+                        // 否则再来一次假 404 就会把这张活单当成已撤
                         t.state = TState::Open;
+                        t.not_found = 0;
                         reports.push(ExecReport::CancelRejected {
                             market: t.market.clone(),
                             client_id: *cid,
@@ -2114,6 +2231,10 @@ impl ExecState {
                     } else if has(&r.noop) || has(&r.invalid) {
                         // noop：已经成交或已经撤了。先按 hash 查清楚：成交的话要等结算，
                         // 在那之前不能告诉引擎“已撤”，否则它会马上在同侧补单
+                        if has(&r.noop) {
+                            // 交易所认得这张单：之前的 404 是读副本延迟，重新数
+                            t.not_found = 0;
+                        }
                         t.begin(now);
                         actions.push(Self::query_action(t));
                     } else {
@@ -2132,14 +2253,20 @@ impl ExecState {
                     && client_ids.len() > 1
                     && e.code() != "reauth_failed" =>
             {
-                // 官方：一个 id 不属于我们，整批 401。拆开逐个撤，定位坏的那个
-                for cid in client_ids {
-                    if let Some(t) = self.tracked.get_mut(cid)
-                        && matches!(t.state, TState::Cancelling | TState::Open)
-                    {
-                        t.begin(now);
-                        actions.push(Self::remove_action(t));
-                    }
+                // 官方：一个 id 不属于我们，整批 401。对半拆开重撤，逐步定位坏的那个（以前一次拆成
+                // 单个，100 张单要发 100 个撤单请求、占满撤单名额）；拆到单个还 401 时按 hash 查
+                let live: Vec<u64> = client_ids
+                    .iter()
+                    .copied()
+                    .filter(|cid| {
+                        self.tracked
+                            .get(cid)
+                            .is_some_and(|t| matches!(t.state, TState::Cancelling | TState::Open))
+                    })
+                    .collect();
+                let (left, right) = live.split_at(live.len().div_ceil(2));
+                for half in [left, right] {
+                    actions.extend(self.batch_remove(half, now));
                 }
             }
             Err(e) if e.status() == Some(401) && e.code() != "reauth_failed" => {
@@ -2247,11 +2374,14 @@ impl ExecState {
                         client_id: cid,
                         venue_id: vo.id.clone(),
                     });
-                    if t.cancel_requested && !t.in_flight {
-                        // 引擎早就要撤：现在知道它在簿上了，撤掉
+                    if t.cancel_requested {
+                        // 引擎早就要撤：现在知道它在簿上了，撤掉。有查询在途时先记成“撤单中”，
+                        // 查询回来后安排重撤——以前停在 Open，查询回来什么也不做，撤单就丢了
                         t.state = TState::Cancelling;
-                        t.begin(now);
-                        actions.push(Self::remove_action(t));
+                        if !t.in_flight {
+                            t.begin(now);
+                            actions.push(Self::remove_action(t));
+                        }
                     }
                 }
                 TState::Cancelling if t.cancel_requested && !t.in_flight => {
@@ -2792,15 +2922,15 @@ impl PredictExecutor {
         Ok((body, hash, qty))
     }
 
-    /// 读某个市场在同一区块的 A/B 余额。
-    async fn read_balances(
+    /// 在指定区块读这场的 A、B 持仓（同一区块，避免两次读取跨区块）。
+    async fn read_balances_at(
         rest: &PredictRest,
         contracts: &Contracts,
         maker: &Address,
         m: &PredictMarket,
+        block: u64,
     ) -> Result<(u64, u128, u128)> {
         let ct = contracts.conditional_tokens(m.neg_risk, m.yield_bearing);
-        let block = rest.block_number().await?;
         let a = rest
             .erc1155_balance_at(ct, maker, &m.token_a, block)
             .await?;
@@ -2808,6 +2938,17 @@ impl PredictExecutor {
             .erc1155_balance_at(ct, maker, &m.token_b, block)
             .await?;
         Ok((block, a, b))
+    }
+
+    /// 读某个市场在最新区块的 A/B 余额。
+    async fn read_balances(
+        rest: &PredictRest,
+        contracts: &Contracts,
+        maker: &Address,
+        m: &PredictMarket,
+    ) -> Result<(u64, u128, u128)> {
+        let block = rest.block_number().await?;
+        Self::read_balances_at(rest, contracts, maker, m, block).await
     }
 
     /// 启动对账（实盘，非 dry-run）：登录、核对市场信息、撤掉遗留挂单、恢复持仓与资金。
@@ -3304,14 +3445,33 @@ impl PredictExecutor {
             spawn_watched("链上余额核对", watch_tx, async move {
                 let mut health: HashMap<MarketId, PollHealth> = HashMap::new();
                 let mut usdt_health = PollHealth::default();
+                let mut block_health = PollHealth::default();
+                let mut last_block: Option<u64> = None;
                 loop {
                     tick.tick().await;
+                    // 每轮只读一次区块号，所有持仓和 USDT 余额都在这个区块上读：读数彼此一致，
+                    // 请求也少（以前每场一次）。区块号比上一轮还小说明这次连到了落后的节点：
+                    // 整轮跳过——它的余额还没算上刚结算的成交，会把引擎刚扣掉的 USDT 加回去
+                    let block = match rest.block_number().await {
+                        Ok(b) => {
+                            block_health.ok("读取区块号");
+                            b
+                        }
+                        Err(e) => {
+                            block_health.failed("读取区块号", &format!("{e:#}"));
+                            continue;
+                        }
+                    };
+                    if !block_advanced(&mut last_block, block) {
+                        debug!(block, last = ?last_block, "RPC 节点落后于上一轮，跳过这一轮余额读取");
+                        continue;
+                    }
                     for m in markets
                         .iter()
                         .filter(|m| Utc::now() < m.start + Duration::hours(3))
                     {
                         let h = health.entry(m.id.clone()).or_default();
-                        match Self::read_balances(&rest, &contracts, &maker, m).await {
+                        match Self::read_balances_at(&rest, &contracts, &maker, m, block).await {
                             Ok((block, a, b)) => {
                                 h.ok(&format!("{} 读取链上持仓", m.id));
                                 if itx
@@ -3331,7 +3491,7 @@ impl PredictExecutor {
                             }
                         }
                     }
-                    match rest.erc20_balance(&usdt, &maker).await {
+                    match rest.erc20_balance_at(&usdt, &maker, block).await {
                         Ok(v) => {
                             usdt_health.ok("读取 USDT 余额");
                             let _ = ev_tx.send(Event::Collateral {
@@ -3888,6 +4048,19 @@ token_b = "222"
         let mut m = market_cfg();
         m.tick = 0.001;
         assert!(m.apply_meta(&meta(1, 2)).is_err());
+        // B 的 indexSet 缺失或和 A 重复：看不出盘口按哪个结果计价
+        for bad in [serde_json::json!(1), Value::Null] {
+            let mut v = meta(1, 2);
+            v["data"]["outcomes"][1]["indexSet"] = bad.clone();
+            let err = market_cfg().apply_meta(&v).unwrap_err().to_string();
+            assert!(err.contains("indexSet"), "{bad}: {err}");
+        }
+        // 不合理的精度（以前 10^-400 = 0，比较里出现 NaN，检查被绕过）
+        let err = market_cfg()
+            .apply_meta(&meta(1, 400))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("decimalPrecision"), "{err}");
         // 多结果市场：风控假设 A + B = 1 不成立
         let mut three = meta(1, 2);
         three["data"]["outcomes"]
@@ -4429,6 +4602,96 @@ token_b = "222"
         assert_eq!(s.tracked[&1].state, TState::Settling);
     }
 
+    /// 余额核对连到落后的节点（区块号倒退）：这一轮不用，不能拿旧余额覆盖
+    #[test]
+    fn balance_reads_from_a_lagging_node_are_skipped() {
+        let mut last = None;
+        assert!(block_advanced(&mut last, 100));
+        assert!(block_advanced(&mut last, 100), "同一区块可以");
+        assert!(!block_advanced(&mut last, 99), "倒退的区块不用");
+        assert_eq!(last, Some(100));
+        assert!(block_advanced(&mut last, 101));
+    }
+
+    /// 结果未知的单在查询途中被 OPEN 列表（或迟到的下单回执）证实在簿上，而引擎早就要撤：
+    /// 查询回来后要接着撤，不能停在 Open 把撤单吞掉
+    #[test]
+    fn a_cancel_requested_while_a_query_is_in_flight_is_not_lost() {
+        for via_placed_reply in [false, true] {
+            let mut s = st();
+            track(&mut s, 1, "0xaa");
+            s.on_placed(1, Err(RestError::Transport("timeout".into())), t0());
+            assert!(matches!(
+                s.on_tick(t0()).as_slice(),
+                [IoAction::QueryHash { client_id: 1, .. }]
+            ));
+            assert!(s.tracked[&1].in_flight);
+            s.on_cancel(1, "m", t0());
+            let t = t0() + Duration::seconds(1);
+            if via_placed_reply {
+                s.on_placed(
+                    1,
+                    Ok(CreateResult {
+                        order_id: "id1".into(),
+                        order_hash: "0xaa".into(),
+                    }),
+                    t,
+                );
+            } else {
+                s.on_open_orders(&[vo("id1", "0xaa", 0, "OPEN")], t);
+            }
+            // 在途的查询回来：还在簿上
+            let t = t + Duration::seconds(1);
+            s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "OPEN"))), t);
+            let mut removed = false;
+            for i in 1..=5 {
+                let acts = s.on_tick(t + Duration::seconds(i));
+                if acts
+                    .iter()
+                    .any(|a| matches!(a, IoAction::RemoveIds { client_ids, .. } | IoAction::RemoveHashes { client_ids, .. } if client_ids == &vec![1]))
+                {
+                    removed = true;
+                    break;
+                }
+            }
+            assert!(removed, "via_placed_reply={via_placed_reply}: 撤单被吞掉了");
+        }
+    }
+
+    /// 撤单回执证明交易所认得这张单（removal lock 拒撤、noop）：之前查不到的次数作废，
+    /// 再来一次假 404 不能把它当成已撤（活单还在簿上时引擎会在同侧补单）
+    #[test]
+    fn a_cancel_reply_that_knows_the_order_resets_the_404_count() {
+        for (name, rr) in [
+            (
+                "rejected",
+                RemoveResult {
+                    rejected: vec!["id1".into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "noop",
+                RemoveResult {
+                    noop: vec!["id1".into()],
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut s = st();
+            placed(&mut s, 1, "0xaa");
+            for i in 0..2 {
+                s.on_order_status(1, Ok(None), t0() + Duration::seconds(i));
+            }
+            let t = t0() + Duration::seconds(10);
+            s.on_cancel(1, "m", t);
+            s.on_removed(&[1], Ok(rr), t);
+            let (r, _) = s.on_order_status(1, Ok(None), t + Duration::seconds(2));
+            assert!(!has_cancelled(&r, 1), "{name}: 一次 404 就当成已撤：{r:?}");
+            assert!(s.tracked[&1].state != TState::Final, "{name}");
+        }
+    }
+
     /// P0-4：200 但内容不对是错误；应在簿上的单要连续 3 次 404 才当作已不存在
     #[test]
     fn malformed_200_is_an_error_and_404_needs_confirmation() {
@@ -4485,6 +4748,32 @@ token_b = "222"
         );
         assert!(acts.is_empty());
         assert_eq!(r.len(), 2);
+    }
+
+    /// 整批 401 对半拆，不是一次拆成单个：一个坏 id 在 8 张单里，只要几轮就定位到
+    #[test]
+    fn batch_401_is_bisected() {
+        let mut s = st();
+        let hashes: Vec<String> = (1..=8).map(|i| format!("0x{i:02x}")).collect();
+        for (i, h) in hashes.iter().enumerate() {
+            placed(&mut s, i as u64 + 1, h);
+        }
+        s.on_cancel_all(None, t0());
+        let all: Vec<u64> = (1..=8).collect();
+        let (_, acts) = s.on_removed(
+            &all,
+            Err(parse_error(401, r#"{"error":"unauthorized"}"#)),
+            t0(),
+        );
+        let sizes: Vec<usize> = acts
+            .iter()
+            .map(|a| match a {
+                IoAction::RemoveIds { client_ids, .. }
+                | IoAction::RemoveHashes { client_ids, .. } => client_ids.len(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(sizes, vec![4, 4], "{acts:?}");
     }
 
     /// P1-6：单笔撤单 401 → 查 → 仍在簿上 → 重撤；查单的重试永远是查单
@@ -4785,6 +5074,78 @@ token_b = "222"
             ..Default::default()
         };
         PredictRest::new(cfg, Some(Arc::new(Wallet::from_hex(TEST_KEY).unwrap()))).unwrap()
+    }
+
+    fn plain_rest(base: String) -> PredictRest {
+        let cfg = PredictConfig {
+            base_url: base,
+            use_jwt: false,
+            api_key_env: "PREMATCH_TEST_NO_SUCH_KEY".into(),
+            ..Default::default()
+        };
+        PredictRest::new(cfg, None).unwrap()
+    }
+
+    /// 读接口撞了 429：之后的读请求等窗口重置再发，不接着撞
+    #[tokio::test]
+    async fn reads_wait_for_the_rate_window_after_a_429() {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn handler(_head: &str, _body: &str) -> (u16, String) {
+            if CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return (
+                    429,
+                    r#"{"success":false,"message":"Too Many Requests"}"#.into(),
+                );
+            }
+            (200, r#"{"success":true,"data":[],"cursor":null}"#.into())
+        }
+        let rest = plain_rest(mock_http_full(handler).await);
+        assert!(rest.read_wait().is_none());
+        let e = rest.open_orders().await.unwrap_err();
+        assert_eq!(e.status(), Some(429));
+        let w = rest.read_wait().expect("429 之后要等");
+        assert!(w <= std::time::Duration::from_millis(1000), "{w:?}");
+        let t = std::time::Instant::now();
+        rest.open_orders().await.unwrap();
+        assert!(
+            t.elapsed() >= std::time::Duration::from_millis(800),
+            "没有等窗口重置：{:?}",
+            t.elapsed()
+        );
+        // 响应头说还有余量：不等
+        rest.rate.lock().unwrap().insert(
+            RateFamily::Read,
+            RateState {
+                remaining: Some(5),
+                reset_at: Some(Utc::now() + Duration::seconds(30)),
+            },
+        );
+        assert!(rest.read_wait().is_none());
+    }
+
+    /// 挂单列表翻页：游标原地打转、或页数超过上限，都是错误，不能当成完整列表
+    #[tokio::test]
+    async fn open_orders_paging_that_never_ends_is_an_error() {
+        fn same_cursor(_head: &str, _body: &str) -> (u16, String) {
+            (
+                200,
+                r#"{"success":true,"data":[{}],"cursor":"same"}"#.into(),
+            )
+        }
+        let rest = plain_rest(mock_http_full(same_cursor).await);
+        let e = rest.open_orders().await.unwrap_err();
+        assert!(e.to_string().contains("游标"), "{e}");
+        static PAGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn endless(_head: &str, _body: &str) -> (u16, String) {
+            let n = PAGE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (
+                200,
+                format!(r#"{{"success":true,"data":[{{}}],"cursor":"c{n}"}}"#),
+            )
+        }
+        let rest = plain_rest(mock_http_full(endless).await);
+        let e = rest.open_orders().await.unwrap_err();
+        assert!(e.to_string().contains("页"), "{e}");
     }
 
     /// 登录失败时，排队等同一把锁的请求一起失败，不再一个接一个地重新登录（每次都要等超时）

@@ -13,6 +13,14 @@
 use crate::types::QuoteSide;
 use serde::{Deserialize, Serialize};
 
+/// 手上的 `held` 股够不够整单卖出 `size` 股。容差只留浮点误差（1e-11 股）：以前是 1e-9 股，
+/// 49.9999999995 股会被当成 50 股整单卖出，交易所因余额不足拒单，这一侧暂停后又重复同样的单。
+pub const SELL_EPS: f64 = 1e-11;
+
+pub fn covers(held: f64, size: f64) -> bool {
+    held + SELL_EPS >= size
+}
+
 /// 一笔报价在撮合层的实际执行方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Execution {
@@ -44,9 +52,9 @@ impl Execution {
         allow_sell: bool,
     ) -> Execution {
         match side {
-            QuoteSide::Bid if allow_sell && sellable_b + 1e-9 >= size => Execution::SellB,
+            QuoteSide::Bid if allow_sell && covers(sellable_b, size) => Execution::SellB,
             QuoteSide::Bid => Execution::BuyA,
-            QuoteSide::Ask if allow_sell && sellable_a + 1e-9 >= size => Execution::SellA,
+            QuoteSide::Ask if allow_sell && covers(sellable_a, size) => Execution::SellA,
             QuoteSide::Ask => Execution::BuyB,
         }
     }
@@ -311,7 +319,7 @@ impl RiskView {
 
     /// 这一侧挂 `size` 股能否整单用“卖出持仓”实现（不占 USDT）。
     pub fn sells(&self, side: QuoteSide, size: f64) -> bool {
-        size > 0.0 && size <= self.sellable(side) + 1e-9
+        size > 0.0 && covers(self.sellable(side), size)
     }
 
     /// 净仓上限 `max_net` 之内，这一侧还能再加多少股（同侧可能已成交的量按已成交算）。

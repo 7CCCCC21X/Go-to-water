@@ -297,6 +297,8 @@ const UNHALT_CHECK_SECS: i64 = 2;
 const FAIR_REFRESH_SECS: i64 = 10;
 /// 链上持仓与重启前记录的容差（股）。
 const POSITION_MATCH_TOL: f64 = 1e-3;
+/// 买入成交后这么久内，链上 USDT 读数只能让余额变少（节点可能还没同步到这笔成交）。
+const USDT_FILL_GRACE_SECS: i64 = 60;
 
 impl MarketState {
     /// 开赛时间：配置值与所有数据源中最早的一个（保守，宁可早撤）。
@@ -508,6 +510,13 @@ pub struct Engine {
     /// 执行通道异常（见 [`Event::VenueHealth`]）：有值时所有市场只撤不挂
     venue_degraded: Option<String>,
     usdt_balance: Option<f64>,
+    /// 配置里停用（enabled = false）的市场。
+    disabled: HashSet<MarketId>,
+    /// 停用了、但状态文件里还有持仓（或未核对的敞口）的市场 → 最坏亏损。这些仓位在比赛结算前
+    /// 风险仍在，照样占用全局额度；以前完全不算，其他市场可以把全局额度用满
+    inactive_reserve: BTreeMap<MarketId, f64>,
+    /// 最近一次买入成交（成交时已从 `usdt_balance` 里扣过）的时间，见 [`USDT_FILL_GRACE_SECS`]
+    last_buy_fill_at: Option<DateTime<Utc>>,
     /// 最近成交（新的在前），给看板用。
     recent_fills: VecDeque<FillView>,
     selection: SelectionConfig,
@@ -608,11 +617,12 @@ struct Totals {
 }
 
 impl Totals {
-    fn of(markets: &BTreeMap<MarketId, MarketState>) -> Self {
+    /// `reserved`：不在报价的市场（停用了但还有持仓）占住的最坏亏损，见 `Engine::inactive_reserve`。
+    fn of(markets: &BTreeMap<MarketId, MarketState>, reserved: f64) -> Self {
         let mut t = Totals {
             committed: HashMap::with_capacity(markets.len()),
             buy: HashMap::with_capacity(markets.len()),
-            total_committed: 0.0,
+            total_committed: reserved,
             total_buy: 0.0,
         };
         for m in markets.values() {
@@ -796,6 +806,14 @@ impl Engine {
             own_orders_on_book: cfg.engine.mode == Mode::Live,
             venue_degraded: None,
             usdt_balance: None,
+            disabled: cfg
+                .markets
+                .iter()
+                .filter(|m| !m.enabled.unwrap_or(true))
+                .map(|m| m.id.clone())
+                .collect(),
+            inactive_reserve: BTreeMap::new(),
+            last_buy_fill_at: None,
             recent_fills: VecDeque::new(),
             selection: cfg.selection.clone(),
             base_quoter: cfg.quoter.clone(),
@@ -848,6 +866,10 @@ impl Engine {
                 if !values.is_empty() {
                     m.anchor_fp = Some(fp);
                     m.anchor_ref_time = Some(t);
+                    // 恢复的锚也算一个“新锚”：报价器要检查它和参考市场的偏差（作为之后判断偏差
+                    // 突变的基准）。以前序号停在 0，和报价器的初始值一样，这个锚被当成已经检查过，
+                    // 重启后的第一次偏差突变就不会触发冷却
+                    m.anchor_seq = m.anchor_seq.max(1);
                     // 存下来的是按滞后对齐后的值（见 anchor_baseline）：补在同一个时刻，查得到原值
                     let at = t + baseline_delay(self.engine_cfg.reference_confirm);
                     for (src, v) in values {
@@ -865,6 +887,38 @@ impl Engine {
                     realized = sm.position.realized(),
                     fees = sm.position.fees,
                     "恢复重启前的持仓记录"
+                );
+            }
+        }
+        // 不在报价的市场：停用的照样按最坏亏损占用全局额度；配置里已经删掉的当作已结算，只提醒
+        self.inactive_reserve.clear();
+        for (id, sm) in &saved.markets {
+            if self.markets.contains_key(id) {
+                continue;
+            }
+            let mut worst = committed_worst_case(&sm.position, std::iter::empty());
+            if sm.unknown_exposure {
+                worst = worst.max(max_event_loss);
+            }
+            if worst <= 1e-9 {
+                continue;
+            }
+            if self.disabled.contains(id) {
+                warn!(
+                    market = %id,
+                    a = sm.position.a,
+                    b = sm.position.b,
+                    unknown_exposure = sm.unknown_exposure,
+                    "市场已停用，但状态文件里还有持仓（或未核对的敞口）：比赛结算前，它的最坏亏损 {worst:.2} USDT 照样占用全局额度。已经结算的话，把它从配置里删掉"
+                );
+                self.inactive_reserve.insert(id.clone(), worst);
+            } else {
+                warn!(
+                    market = %id,
+                    a = sm.position.a,
+                    b = sm.position.b,
+                    unknown_exposure = sm.unknown_exposure,
+                    "状态文件里有一场不在配置里的比赛还有持仓（或未核对的敞口），按已结算处理，最坏亏损 {worst:.2} USDT 不计入全局额度。还没结算的话，把它加回配置并设 enabled = false"
                 );
             }
         }
@@ -992,11 +1046,12 @@ impl Engine {
 
     fn evaluate_all(&mut self, now: DateTime<Utc>) {
         // 全局占用只算一次，每评估完一个市场只更新它那一项（以前每个市场都全量重算，O(M²)）
-        let mut totals = Totals::of(&self.markets);
+        let mut totals = Totals::of(&self.markets, self.inactive_reserved());
         let ids: Vec<MarketId> = self.markets.keys().cloned().collect();
         for id in ids {
             self.evaluate_with(&id, now, &mut totals);
         }
+        self.persist_if_halts_changed(now);
     }
 
     pub fn handle(&mut self, ev: Event, now: DateTime<Utc>) {
@@ -1255,7 +1310,16 @@ impl Engine {
                 self.evaluate(&market, now);
             }
             Event::Collateral { usdt } => {
-                self.usdt_balance = Some(usdt);
+                // 刚有买入成交（已经从余额里扣了）：之后一小段时间里读到更高的余额，可能来自还没
+                // 同步到这笔成交的 RPC 节点——不能用它把扣掉的钱加回去，只接受不高于当前值的读数
+                let recent_buy = self
+                    .last_buy_fill_at
+                    .is_some_and(|t| now - t < Duration::seconds(USDT_FILL_GRACE_SECS));
+                let next = match self.usdt_balance {
+                    Some(cur) if recent_buy && usdt > cur => cur,
+                    _ => usdt,
+                };
+                self.usdt_balance = Some(next);
                 self.evaluate_all(now);
             }
             Event::VenueHealth { healthy, reason } => {
@@ -1571,6 +1635,9 @@ impl Engine {
                 if let Some(u) = self.usdt_balance.as_mut() {
                     *u -= exec.collateral_per_share(price) * shares + fee;
                 }
+                if exec.is_buy() {
+                    self.last_buy_fill_at = Some(now);
+                }
                 // 和 markout 结算用同一个公允价（见 evaluate 里的 mark_fair）
                 let fair_at_fill = m.mark_fair.or(m.last_fused_fair).unwrap_or(price);
                 m.tox.on_fill(&self.tox_cfg, ts, side, fair_at_fill);
@@ -1670,8 +1737,25 @@ impl Engine {
     }
 
     pub fn evaluate(&mut self, id: &str, now: DateTime<Utc>) {
-        let mut totals = Totals::of(&self.markets);
+        let mut totals = Totals::of(&self.markets, self.inactive_reserved());
         self.evaluate_with(id, now, &mut totals);
+        self.persist_if_halts_changed(now);
+    }
+
+    /// 报价器刚熔断（或锚刚存疑 / 刚恢复）：和上次落盘的不一样就马上写。以前要等定时落盘（最多
+    /// 5 秒），这期间崩溃的话熔断就丢了；刚熔断就运行 unhalt 时，命令行读到的也还是“没熔断”
+    fn persist_if_halts_changed(&mut self, now: DateTime<Utc>) {
+        if self.store.is_none() {
+            return;
+        }
+        let changed = self.markets.iter().any(|(id, m)| {
+            let prev = self.saved.markets.get(id);
+            m.quoter.halted() != prev.and_then(|p| p.halted.as_deref())
+                || m.quoter.suspect() != prev.and_then(|p| p.suspect.as_deref())
+        });
+        if changed {
+            self.persist(now);
+        }
     }
 
     fn evaluate_with(&mut self, id: &str, now: DateTime<Utc>, totals: &mut Totals) {
@@ -1821,9 +1905,12 @@ impl Engine {
             m.quoter.decide(&inputs)
         };
 
-        if let Decision::Quote(p) = &decision {
-            m.last_fused_fair = Some(p.fair);
-        }
+        // 报价用的公允价只在报价时有意义：停挂后清掉，以前一直显示停挂前的值（看板、状态行、
+        // 按它估的持仓盈亏都停在旧价上）
+        m.last_fused_fair = match &decision {
+            Decision::Quote(p) => Some(p.fair),
+            Decision::CancelAll { .. } => None,
+        };
         if let Decision::CancelAll {
             refresh_anchor: true,
             ..
@@ -1980,8 +2067,41 @@ impl Engine {
         self.persist(now);
     }
 
+    /// 这一帧参考盘口会不会被引擎收下：参考市场可用、时间不在未来、不比上一帧旧。模拟盘按参考
+    /// 盘口撮合时只用收下的帧——以前先撮合再过滤，乱序、未来时间、已标记不可用（例如已停止
+    /// 接单）的盘口也能造成模拟成交
+    pub fn accepts_reference(
+        &self,
+        market: &str,
+        source: RefSource,
+        signal: Option<&RefSignal>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(m) = self.markets.get(market) else {
+            return false;
+        };
+        if signal.is_some_and(|s| s.ts > now + Duration::seconds(FUTURE_QUOTE_TOLERANCE_SECS)) {
+            return false;
+        }
+        match m.refs.get(&source) {
+            None => true,
+            Some(st) => {
+                st.usable
+                    && match (signal, st.signal) {
+                        (Some(new), Some(old)) => new.ts >= old.ts,
+                        _ => true,
+                    }
+            }
+        }
+    }
+
     pub fn total_committed(&self) -> f64 {
-        self.markets.values().map(|m| m.committed()).sum()
+        self.markets.values().map(|m| m.committed()).sum::<f64>() + self.inactive_reserved()
+    }
+
+    /// 停用了、比赛还没结算、状态文件里还有持仓（或未核对敞口）的市场占住的最坏亏损合计。
+    fn inactive_reserved(&self) -> f64 {
+        self.inactive_reserve.values().sum()
     }
 
     /// 给网页看板的状态快照。
@@ -2021,7 +2141,8 @@ impl Engine {
                     })
                 };
                 let top = m.venue_book.as_ref().map(|b| b.top());
-                let mark_price = m.last_fused_fair.or(m.fair.as_ref().map(|f| f.p));
+                // 持仓估值：锚 + 参考市场确认漂移（不报价时也照常更新），和 markout 同一口径
+                let mark_price = m.mark_fair.or(m.fair.as_ref().map(|f| f.p));
                 MarketView {
                     id: m.id.clone(),
                     sport: m.cfg.sport.clone(),
@@ -2612,6 +2733,47 @@ settlement_verified = true
         a.is_some_and(|x| (x - b).abs() < 1e-9)
     }
 
+    /// 模拟盘按参考盘口撮合时只用引擎收下的帧：乱序、未来时间、参考市场不可用的都不算
+    #[test]
+    fn paper_fills_only_use_reference_frames_the_engine_accepts() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        let sig = |ev: &Event| match ev {
+            Event::Reference { signal, .. } => *signal,
+            _ => unreachable!(),
+        };
+        let accepts = |h: &Harness, ev: &Event, now| {
+            h.engine
+                .accepts_reference("m", RefSource::Polymarket, sig(ev).as_ref(), now)
+        };
+        let first = reference(t0, 0.49, 0.51, 1000.0);
+        assert!(accepts(&h, &first, t0));
+        h.send(first, t0);
+        let t1 = t0 + Duration::seconds(5);
+        assert!(accepts(&h, &reference(t1, 0.49, 0.51, 1000.0), t1));
+        // 比上一帧旧
+        let old = reference(t0 - Duration::seconds(1), 0.30, 0.31, 1000.0);
+        assert!(!accepts(&h, &old, t1));
+        // 时间在未来
+        let future = reference(t1 + Duration::minutes(5), 0.30, 0.31, 1000.0);
+        assert!(!accepts(&h, &future, t1));
+        // 参考市场标记不可用（例如已停止接单）
+        h.send(
+            Event::ReferenceStatus {
+                source: RefSource::Polymarket,
+                market: "m".into(),
+                usable: false,
+                reason: "closed".into(),
+            },
+            t1,
+        );
+        assert!(!accepts(&h, &reference(t1, 0.49, 0.51, 1000.0), t1));
+        assert!(
+            !h.engine
+                .accepts_reference("other", RefSource::Polymarket, None, t1)
+        );
+    }
+
     // ───── 实盘模式：手工回报执行结果（不经模拟盘）─────
 
     const CFG_LIVE: &str = r#"
@@ -2768,6 +2930,60 @@ token_b = "222"
         );
         let usdt = l.e.snapshot(t0).usdt_balance.unwrap();
         assert!((usdt - (1000.0 - price * size)).abs() < 1e-9, "{usdt}");
+    }
+
+    /// 买入成交已经从余额里扣了钱：紧接着从落后节点读到的旧余额（更高）不能把它加回去；
+    /// 过了宽限期照常采用读数，更低的读数随时采用
+    #[test]
+    fn a_stale_balance_read_right_after_a_buy_fill_does_not_refund_it() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(Event::Collateral { usdt: 1000.0 }, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let placed = l.accept_all(t0);
+        let (cid, price, size) = placed
+            .iter()
+            .find_map(|c| match c {
+                VenueCommand::Place {
+                    client_id,
+                    side: QuoteSide::Bid,
+                    price,
+                    size,
+                    ..
+                } => Some((*client_id, *price, *size)),
+                _ => None,
+            })
+            .unwrap();
+        l.exec(
+            ExecReport::Fill {
+                market: "m".into(),
+                client_id: cid,
+                fill_id: "f1".into(),
+                price,
+                shares: size,
+                fee: 0.0,
+                ts: t0,
+            },
+            t0,
+        );
+        let after_fill = 1000.0 - price * size;
+        let usdt = |l: &Live, t| l.e.snapshot(t).usdt_balance.unwrap();
+        // 落后节点：还是成交前的 1000
+        let t = t0 + Duration::seconds(10);
+        l.e.handle(Event::Collateral { usdt: 1000.0 }, t);
+        assert!((usdt(&l, t) - after_fill).abs() < 1e-9, "{}", usdt(&l, t));
+        // 更低的读数照常采用
+        l.e.handle(
+            Event::Collateral {
+                usdt: after_fill - 5.0,
+            },
+            t,
+        );
+        assert!((usdt(&l, t) - (after_fill - 5.0)).abs() < 1e-9);
+        // 宽限期过后：采用读数（例如充值了）
+        let t = t0 + Duration::seconds(USDT_FILL_GRACE_SECS + 1);
+        l.e.handle(Event::Collateral { usdt: 1200.0 }, t);
+        assert!((usdt(&l, t) - 1200.0).abs() < 1e-9);
     }
 
     /// P1-3：允许卖出持仓时，USDT 用光也能挂卖单平仓
@@ -4367,6 +4583,64 @@ token_b = "222"
         e.attach_store(store, saved, now).unwrap();
     }
 
+    /// 停用的市场在状态文件里还有持仓（比赛没结算）：它的最坏亏损占住全局额度，其他市场
+    /// 不能把全局额度用满；配置里已经删掉的市场当作已结算，不占
+    #[test]
+    fn a_disabled_market_with_a_saved_position_still_holds_global_room() {
+        let extra = r#"
+[[markets]]
+id = "old"
+sport = "cs2"
+schedule = "esports"
+start_time = "2030-01-01T10:00:00Z"
+outcome_a = "C"
+outcome_b = "D"
+settlement_verified = true
+enabled = false
+[markets.predict]
+market_id = "456"
+token_a = "333"
+token_b = "444"
+"#;
+        let cfg =
+            format!("{CFG_LIVE}{extra}\n[risk]\nmax_total_loss = 240\nmax_event_loss = 200\n");
+        let t0 = start() - Duration::hours(5);
+        let mut prev = Position::default();
+        prev.apply(Execution::BuyA, 0.46, 500.0, 0.0);
+        let worst = 0.46 * 500.0;
+        for (id, reserved) in [("old", true), ("gone", false)] {
+            let path = tmp_state(&format!("inactive-{id}"));
+            let mut saved = SavedState::default();
+            saved.markets.insert(
+                id.into(),
+                SavedMarket {
+                    position: prev.clone(),
+                    ..Default::default()
+                },
+            );
+            let (mut store, _) = StateStore::open(path.clone(), "live").unwrap();
+            store.save(&saved, t0).unwrap();
+            let mut l = Live::new(&cfg, t0);
+            with_store(&mut l.e, &path, "live", t0);
+            let expect = if reserved { worst } else { 0.0 };
+            assert!(
+                (l.e.total_committed() - expect).abs() < 1e-6,
+                "{id}: {}",
+                l.e.total_committed()
+            );
+            l.e.handle(odds(t0, 1.95, 1.95), t0);
+            l.accept_all(t0);
+            let own = l.m().committed();
+            if reserved {
+                // 全局只剩 240 − 230 = 10
+                assert!(own <= 240.0 - worst + 1e-6, "{id}: {own}");
+            } else {
+                assert!(own > 240.0 - worst, "{id}: 没被占用时照常报价：{own}");
+            }
+            assert!(l.e.total_committed() <= 240.0 + 1e-6, "{id}");
+        }
+    }
+
     #[test]
     fn halts_and_realized_loss_survive_a_restart() {
         let path = tmp_state("restart");
@@ -5025,6 +5299,77 @@ token_b = "222"
         assert!(h2.market().quoter.suspect().is_none());
         h2.send(Event::Tick, t3 + Duration::seconds(1));
         assert!(h2.quotes().0.is_some(), "{:?}", h2.market().last_decision);
+    }
+
+    /// 重启后恢复的锚也要和参考市场核对一次（记下偏差的基准）：以前序号停在 0，被当成已核对，
+    /// 之后第一次偏差突变不会触发冷却
+    #[test]
+    fn a_restored_anchor_is_checked_against_the_reference() {
+        let t0 = start() - Duration::hours(5);
+        let mut h0 = Harness::new(CFG, t0);
+        h0.send(odds(t0, 1.95, 1.95), t0);
+        let fp = h0.market().anchor_fp.unwrap();
+        let path = tmp_state("anchor-seq");
+        let mut saved = SavedState::default();
+        saved.markets.insert(
+            "m".into(),
+            SavedMarket {
+                anchor_fp: Some(fp),
+                anchor_ref_time: Some(t0 - Duration::minutes(2)),
+                anchor_ref_values: BTreeMap::from([("polymarket".to_string(), 0.5)]),
+                ..Default::default()
+            },
+        );
+        let (mut store, _) = StateStore::open(path.clone(), "paper").unwrap();
+        store.save(&saved, t0).unwrap();
+        let mut h = Harness::new(CFG, t0);
+        with_store(&mut h.engine, &path, "paper", t0);
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(20), 0.49, 0.51);
+        let t1 = t0 + Duration::seconds(20);
+        h.send(odds(t1, 1.95, 1.95), t1);
+        assert_eq!(h.market().anchor_fp, Some(fp), "同一组赔率：沿用恢复的锚");
+        assert!(
+            h.market().quoter.basis_ewma().is_some(),
+            "恢复的锚没有和参考市场核对"
+        );
+    }
+
+    /// 锚刚存疑（或刚熔断）就写进状态文件，不等定时落盘：这期间崩溃不会丢，命令行也读得到
+    #[test]
+    fn a_new_suspect_or_halt_is_written_at_once() {
+        let path = tmp_state("persist-now");
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        with_store(&mut h.engine, &path, "paper", t0);
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(15), 0.29, 0.31);
+        let t1 = t0 + Duration::seconds(15);
+        h.send(odds(t1, 1.43, 3.3), t1);
+        assert!(h.market().quoter.suspect().is_some());
+        let on_disk: SavedState =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            on_disk
+                .markets
+                .get("m")
+                .is_some_and(|m| m.suspect.is_some()),
+            "锚存疑还没写进状态文件"
+        );
+    }
+
+    /// 停挂之后不再显示停挂前报价用的公允价（看板、状态行）；持仓估值用一直在更新的估值公允价
+    #[test]
+    fn the_quoting_fair_is_cleared_once_quoting_stops() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert!(h.market().last_fused_fair.is_some());
+        let t1 = t0 + Duration::seconds(1);
+        h.engine.manual_halt("m", "test", t1);
+        assert!(h.market().last_fused_fair.is_none());
+        let view = h.engine.snapshot(t1);
+        let mv = &view.markets[0];
+        assert!(mv.fused_fair.is_none());
+        assert!(mv.fair.is_some());
     }
 
     /// 参考盘口每 5 秒一帧、定时器每 5 秒一次，持续到 `to`。
