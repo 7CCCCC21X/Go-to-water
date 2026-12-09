@@ -37,10 +37,20 @@ const INDEX_HTML: &str = include_str!("dashboard/index.html");
 const APP_CSS: &str = include_str!("dashboard/app.css");
 const APP_JS: &str = include_str!("dashboard/app.js");
 
-/// 同时处理的连接数上限（看板在公网上，防止被占满）。
-const MAX_CONNECTIONS: usize = 32;
+/// 同时处理的连接数上限（看板在公网上，防止被占满）。每个连接只是一个很小的任务；以前只有 32 个，
+/// 有人开 32 个只发半个请求头的连接，管理员和健康检查就都连不上了。
+const MAX_CONNECTIONS: usize = 512;
+/// 请求头必须在这么久之内收完（只发半个请求头的连接很快被踢掉）。
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+/// 一个连接从建立到结束最多这么久（不让慢慢读响应的连接一直占着名额）。
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 /// 密码错误时的延迟，拖慢暴力猜测。
 const AUTH_FAIL_DELAY: Duration = Duration::from_millis(400);
+/// 最多这么多个“密码错误”的请求同时在等延迟；再多就直接回 429，不再占着连接等
+/// （以前每个错误请求都占着一个连接名额等 400 毫秒，每秒几十个错误请求就能把名额占满）。
+const AUTH_FAIL_SLOTS: usize = 8;
+/// `Authorization` 头最长这么多字节（正常的 Basic 头不到 200 字节），超过的不解码直接拒绝。
+const MAX_AUTH_HEADER: usize = 1024;
 const MIN_PASSWORD_CHARS: usize = 12;
 
 // ---------------------------------------------------------------- 快照
@@ -298,6 +308,7 @@ impl Auth {
     pub fn check(&self, headers: &HeaderMap) -> bool {
         let Some(value) = headers
             .get(header::AUTHORIZATION)
+            .filter(|v| v.len() <= MAX_AUTH_HEADER)
             .and_then(|v| v.to_str().ok())
         else {
             return false;
@@ -348,6 +359,8 @@ struct Shared {
     auth: Auth,
     status: watch::Receiver<Bytes>,
     fail_delay: Duration,
+    /// 密码错误时等延迟的名额（见 [`AUTH_FAIL_SLOTS`]）
+    fail_slots: Semaphore,
 }
 
 /// 启动看板服务（一直运行）。`status` 是主循环发布的最新快照 JSON。
@@ -365,6 +378,7 @@ async fn serve_with(
         auth,
         status,
         fail_delay,
+        fail_slots: Semaphore::new(AUTH_FAIL_SLOTS),
     });
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
@@ -393,11 +407,14 @@ async fn serve_with(
             });
             let conn = http1::Builder::new()
                 .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
+                .header_read_timeout(HEADER_TIMEOUT)
+                .max_buf_size(64 * 1024)
                 .keep_alive(false)
                 .serve_connection(TokioIo::new(stream), svc);
-            if let Err(e) = conn.await {
-                debug!("看板连接结束：{e}");
+            match tokio::time::timeout(CONNECTION_TIMEOUT, conn).await {
+                Ok(Err(e)) => debug!("看板连接结束：{e}"),
+                Err(_) => debug!("看板连接超时，断开"),
+                Ok(Ok(())) => {}
             }
         });
     }
@@ -420,7 +437,13 @@ async fn respond(
     }
     if !shared.auth.check(headers) {
         if !shared.fail_delay.is_zero() {
-            tokio::time::sleep(shared.fail_delay).await;
+            match shared.fail_slots.try_acquire() {
+                Ok(_slot) => tokio::time::sleep(shared.fail_delay).await,
+                // 同时在猜密码的太多：不再陪它等，直接拒绝
+                Err(_) => {
+                    return reply(StatusCode::TOO_MANY_REQUESTS, TEXT, "请求太频繁");
+                }
+            }
         }
         let mut r = reply(StatusCode::UNAUTHORIZED, TEXT, "需要密码");
         r.headers_mut().insert(
@@ -498,6 +521,7 @@ mod tests {
             auth: Auth::new(&cfg()),
             status: rx,
             fail_delay: Duration::ZERO,
+            fail_slots: Semaphore::new(AUTH_FAIL_SLOTS),
         }
     }
 
@@ -600,6 +624,84 @@ mod tests {
         );
         let r = respond(&s, &Method::POST, "/api/status", &ok).await;
         assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    /// 只发半个请求头、一直不发完的连接：很快被踢掉；开很多个也占不满名额，管理员和
+    /// 健康检查照样能连上
+    #[tokio::test]
+    async fn idle_half_open_connections_do_not_lock_out_the_dashboard() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, rx) = watch::channel(Bytes::from_static(b"{}"));
+        tokio::spawn(serve_with(listener, Auth::new(&cfg()), rx, Duration::ZERO));
+        let mut idle = Vec::new();
+        for _ in 0..64 {
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(b"GET /api/status HTTP/1.1\r\nHost: x\r\n")
+                .await
+                .unwrap();
+            idle.push(c);
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let r = client
+            .get(format!("http://{addr}/healthz"))
+            .send()
+            .await
+            .expect("64 个半开连接就把健康检查挡住了");
+        assert_eq!(r.text().await.unwrap(), "ok");
+        let r = client
+            .get(format!("http://{addr}/api/status"))
+            .basic_auth("me", Some("correct horse battery"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+    }
+
+    /// 超长的 Authorization 头不解码；同时在猜密码的请求太多时直接回 429，不占着连接等
+    #[tokio::test]
+    async fn oversized_auth_headers_and_password_floods_are_cut_short() {
+        let auth = Auth::new(&cfg());
+        let mut h = HeaderMap::new();
+        // 密码是对的，但前面塞了 3000 个字符的用户名：超长，不解码直接拒绝
+        let long = format!(
+            "Basic {}",
+            STANDARD.encode(format!("{}:correct horse battery", "u".repeat(3000)))
+        );
+        h.insert(header::AUTHORIZATION, HeaderValue::from_str(&long).unwrap());
+        assert!(!auth.check(&h));
+        let s = Arc::new(Shared {
+            auth,
+            status: watch::channel(Bytes::from_static(b"{}")).1,
+            fail_delay: Duration::from_millis(300),
+            fail_slots: Semaphore::new(AUTH_FAIL_SLOTS),
+        });
+        let wrong = basic("x:wrong password!!");
+        let t0 = std::time::Instant::now();
+        let tasks: Vec<_> = (0..40)
+            .map(|_| {
+                let s = s.clone();
+                let h = wrong.clone();
+                tokio::spawn(async move { respond(&s, &Method::GET, "/", &h).await.status() })
+            })
+            .collect();
+        let mut limited = 0;
+        for t in tasks {
+            if t.await.unwrap() == StatusCode::TOO_MANY_REQUESTS {
+                limited += 1;
+            }
+        }
+        assert_eq!(
+            limited,
+            40 - AUTH_FAIL_SLOTS,
+            "超出名额的错误请求应该马上被拒"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

@@ -256,6 +256,10 @@ impl RefState {
             && let Some(s) = self.signal
         {
             self.confirm.push(now, s.micro);
+        } else if !good && self.confirm.is_observing() {
+            // 连接还活着（有心跳），但现在的盘口已经不合格了：例如比赛等级信息到了、深度要求
+            // 变严了，而盘口一直没变、没有新的一帧。从现在起不算观察到，确认价不能继续沿用
+            self.confirm.gap(now);
         }
         // 没有确认价的时段在历史里记成中断：锚定时刻落在里面时，基准用恢复后的第一个确认价，
         // 不能沿用中断前的旧价（参考市场断线期间跟着赔率一起动了的话，恢复后会被算成一大笔
@@ -1147,8 +1151,10 @@ impl Engine {
                 let new_tier = meta.tier;
                 m.poly_meta = Some(meta);
                 if new_tier != old_tier {
-                    let over =
-                        new_tier.and_then(|t| self.selection.tier_quoter.get(&t.to_string()));
+                    // ignore_tier_rules：这场不受比赛等级规则约束，等级对应的报价参数也不套用
+                    let over = new_tier
+                        .filter(|_| !m.cfg.ignore_tier_rules)
+                        .and_then(|t| self.selection.tier_quoter.get(&t.to_string()));
                     match quoter_with_overrides(&self.base_quoter, over, m.cfg.quoter.as_ref()) {
                         Ok(q) => m.quoter.cfg = q,
                         // 配置加载时已对每个等级校验过，正常不会走到这里
@@ -3552,6 +3558,53 @@ token_b = "222"
                 ..Default::default()
             },
         }
+    }
+
+    /// 比赛等级信息到了、深度要求变严，而参考盘口一直没变（只有心跳）：
+    /// 现在不合格的盘口不能继续算“观察到”，确认价不能一直沿用
+    #[test]
+    fn a_stricter_depth_rule_stops_confirming_a_static_book() {
+        let cfg = format!("{CFG}\n[selection.tier_quoter.4]\npoly_min_depth = 5000\n");
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(15), 0.49, 0.51);
+        let observing = |h: &Harness| {
+            h.market().refs[&RefSource::Polymarket]
+                .confirm
+                .is_observing()
+        };
+        assert!(observing(&h));
+        let t1 = t0 + Duration::seconds(16);
+        h.send(meta(Some(4), "Some Cup"), t1);
+        let mut t = t1;
+        while t < t1 + Duration::seconds(60) {
+            t += Duration::seconds(5);
+            h.send(
+                Event::ReferenceAlive {
+                    market: "m".into(),
+                    source: RefSource::Polymarket,
+                },
+                t,
+            );
+            h.send(Event::Tick, t);
+        }
+        assert!(!observing(&h), "不合格的盘口还在算观察");
+        let st = &h.market().refs[&RefSource::Polymarket];
+        assert_eq!(st.confirm.value(t), None);
+    }
+
+    /// ignore_tier_rules：这场不受等级规则约束，等级对应的报价参数也不套用
+    #[test]
+    fn ignore_tier_rules_also_skips_tier_quoter_overrides() {
+        let cfg = CFG.replace(
+            "settlement_verified = true\n",
+            "settlement_verified = true\nignore_tier_rules = true\n",
+        ) + "\n[selection.tier_quoter.1]\nbase_size = 80\n";
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        let before = h.market().quoter.cfg.base_size;
+        h.send(meta(Some(1), "Major"), t0);
+        assert_eq!(h.market().quoter.cfg.base_size, before);
     }
 
     #[test]

@@ -698,6 +698,8 @@ impl AppConfig {
 
     /// 全局 [quoter] → 等级覆盖 → 该场比赛自己的覆盖。
     pub fn quoter_for_tier(&self, m: &MarketConfig, tier: Option<u8>) -> Result<QuoterConfig> {
+        // ignore_tier_rules：这场不受比赛等级规则约束，等级对应的报价参数也不套用
+        let tier = tier.filter(|_| !m.ignore_tier_rules);
         quoter_with_overrides(&self.quoter, self.tier_override(tier), m.quoter.as_ref())
             .with_context(|| format!("市场 {} 的 quoter 覆盖项（等级 {tier:?}）", m.id))
     }

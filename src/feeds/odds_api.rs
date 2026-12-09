@@ -196,6 +196,18 @@ impl Forced {
     }
 }
 
+/// 该不该用免费接口刷新一下额度：额度用完（`budget_min` 为 None），或者按剩下的额度算出来的
+/// 轮询间隔比探测间隔还长——例如月初探测得太早，服务端还没重置，读到的是上个月剩下的一点，
+/// 以前就会按“剩 21 次撑一个月”轮询，整个月几乎拿不到赔率。距上次探测不到 `probe_every` 不探。
+fn should_probe(
+    budget_min: Option<Duration>,
+    last_probe: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    probe_every: Duration,
+) -> bool {
+    budget_min.is_none_or(|m| m > probe_every) && last_probe.is_none_or(|t| now - t >= probe_every)
+}
+
 /// 这个 sport 现在轮不轮询：至少有一场比赛落在某个轮询档位里。
 fn pollable(
     by_sport: &BTreeMap<String, Vec<OddsApiMarket>>,
@@ -532,9 +544,23 @@ pub async fn run(
             })
             .count()
             .max(1);
-        let Some(budget_min) = budget.min_interval(&cfg, now, streams) else {
+        let budget_min = budget.min_interval(&cfg, now, streams);
+        if budget_min.is_some() && should_probe(budget_min, last_probe, now, cfg.probe_every) {
+            // 额度紧到轮询间隔比探测间隔还长：刷新一下余量（免费），服务端重置了就恢复正常轮询
+            last_probe = Some(now);
+            match probe(&http, &cfg, &key, &mut budget).await {
+                Ok(()) => info!(remaining = ?budget.remaining, "已刷新 The Odds API 额度"),
+                Err(ApiError::BadKey(code)) => {
+                    error!("The Odds API key 无效（{code}），停止轮询");
+                    return;
+                }
+                Err(e) => warn!("刷新 The Odds API 额度失败：{e:?}"),
+            }
+            continue;
+        }
+        let Some(budget_min) = budget_min else {
             // 额度用完：低频用免费接口探测是否恢复（每月 1 日重置），期间引擎会因锚过期自动撤单
-            if last_probe.is_none_or(|t| now - t >= cfg.probe_every) {
+            if should_probe(None, last_probe, now, cfg.probe_every) {
                 last_probe = Some(now);
                 match probe(&http, &cfg, &key, &mut budget).await {
                     Ok(()) if !budget.exhausted(&cfg) => {
@@ -924,6 +950,42 @@ mod tests {
         assert!(t0.elapsed() >= ms(400));
         assert!(!forced.contains("z"));
         assert_eq!(refresh.pending(), 0, "请求都取走了，不会堆着");
+    }
+
+    /// 月初探测得太早（服务端还没重置）读到上个月剩下的一点：之后要定期再探测，
+    /// 不能按“剩 21 次撑一个月”轮询一整个月
+    #[test]
+    fn a_tight_budget_keeps_being_refreshed() {
+        let cfg = OddsApiConfig::default();
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 5).unwrap();
+        let b = Budget {
+            remaining: Some(cfg.reserve_credits as f64 + 1.0),
+            last_cost: Some(1.0),
+            month: Some(year_month(now)),
+        };
+        let m = b.min_interval(&cfg, now, 1).unwrap();
+        assert!(m > Duration::days(20), "{m:?}");
+        assert!(should_probe(
+            Some(m),
+            Some(now - cfg.probe_every),
+            now,
+            cfg.probe_every
+        ));
+        assert!(!should_probe(
+            Some(m),
+            Some(now - Duration::minutes(1)),
+            now,
+            cfg.probe_every
+        ));
+        // 额度正常：不用探测
+        assert!(!should_probe(
+            Some(Duration::minutes(2)),
+            None,
+            now,
+            cfg.probe_every
+        ));
+        // 额度用完：按探测间隔探测
+        assert!(should_probe(None, None, now, cfg.probe_every));
     }
 
     #[test]

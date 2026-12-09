@@ -1847,7 +1847,40 @@ async fn cmd_run(
                 // 占位符（还没填）的 token_a / slug 都按没填算：check 已经提示过，
                 // 不拿去订阅、不去查 Gamma，也不后台重试
                 let token = match (p.token(), p.slug_filled()) {
-                    (Some(t), _) => Some(t.to_string()),
+                    // 直接给了 token、也填了 slug：照样去 Gamma 读一次比赛等级、开赛时间和是否在接单。
+                    // 以前这时不读，[selection] 的等级规则要等第一次定期复查（最多 10 分钟）才生效，
+                    // 这期间不该做的比赛（低等级、黑名单联赛）照常挂单
+                    (Some(t), Some(slug)) => {
+                        match polymarket::fetch_gamma_market(&cfg.polymarket, slug).await {
+                            Ok(g) => {
+                                if let Some(start) = g.game_start {
+                                    let _ = ev_tx.send(Event::StartTime {
+                                        market: m.id.clone(),
+                                        source: "polymarket".into(),
+                                        start,
+                                    });
+                                }
+                                if let Err(reason) = g.usable() {
+                                    warn!(market = %m.id, "Polymarket 参考不可用：{reason}");
+                                    let _ = ev_tx.send(Event::ReferenceStatus {
+                                        source: RefSource::Polymarket,
+                                        market: m.id.clone(),
+                                        usable: false,
+                                        reason,
+                                    });
+                                }
+                                let _ = ev_tx.send(Event::PolyMeta {
+                                    market: m.id.clone(),
+                                    meta: g.meta,
+                                });
+                            }
+                            Err(e) => {
+                                warn!(market = %m.id, "读取 Polymarket 比赛信息失败（之后定期复查时再读）：{e:#}")
+                            }
+                        }
+                        Some(t.to_string())
+                    }
+                    (Some(t), None) => Some(t.to_string()),
                     (None, Some(slug)) => {
                         let name = p
                             .outcome_a_name
