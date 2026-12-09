@@ -409,6 +409,27 @@ pub struct MarketPolymarket {
     pub outcome_a_name: Option<String>,
 }
 
+impl MarketPolymarket {
+    /// 填好的 token_a：去掉首尾空白后是十进制的 token id。没填、占位符（“填写…”）、格式不对的都算没有。
+    ///
+    /// 模板里留着的占位符 token 不能挡住填好的 slug：以前只要 `token_a` 有值就直接拿去订阅行情，
+    /// 占位符也一样，这场比赛就永远收不到 Polymarket 盘口（`check` 却显示有这个参考市场）。
+    pub fn token(&self) -> Option<&str> {
+        self.token_a
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| is_uint256_dec(t))
+    }
+
+    /// 填好的 slug（不是占位符）。
+    pub fn slug_filled(&self) -> Option<&str> {
+        self.slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !is_placeholder(s))
+    }
+}
+
 /// 这场比赛在 Kalshi 上的市场。Kalshi 每场比赛是一个事件，里面每支队伍一个市场（YES = 该队赢）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -598,7 +619,7 @@ impl AppConfig {
         if self.polymarket.enabled
             && m.polymarket
                 .as_ref()
-                .is_some_and(|p| filled(&p.token_a) || filled(&p.slug))
+                .is_some_and(|p| p.token().is_some() || p.slug_filled().is_some())
         {
             out.push(RefSource::Polymarket);
         }
@@ -1057,13 +1078,19 @@ impl AppConfig {
                 ));
             }
             if let Some(p) = &m.polymarket {
-                let slug_bad = p.slug.as_deref().is_some_and(is_placeholder);
-                let token_bad = p.token_a.as_deref().is_some_and(|t| !is_uint256_dec(t));
-                if slug_bad || token_bad || (p.slug.is_none() && p.token_a.is_none()) {
-                    w.push(format!(
+                // token_a 写了东西、但既不是占位符也不是 token id（例如贴成了十六进制）
+                let token_malformed =
+                    p.token().is_none() && p.token_a.as_deref().is_some_and(|t| !is_placeholder(t));
+                match (p.token(), p.slug_filled()) {
+                    (None, None) => w.push(format!(
                         "{}: polymarket 的 slug/token_a 未填或是占位符，不会有 Poly 参考价",
                         m.id
-                    ));
+                    )),
+                    (None, Some(_)) if token_malformed => w.push(format!(
+                        "{}: polymarket.token_a 不是十进制的 token id，已忽略，改用 slug 去查",
+                        m.id
+                    )),
+                    _ => {}
                 }
             } else if self.polymarket.enabled {
                 w.push(format!(
@@ -1510,6 +1537,75 @@ outcome_b = "Celtics"
             lint.iter().any(|w| w.contains("settlement_verified")),
             "{lint:?}"
         );
+    }
+
+    #[test]
+    fn placeholder_polymarket_token_does_not_block_a_real_slug() {
+        use crate::pricing::book::RefSource;
+        let pm = |token: Option<&str>, slug: Option<&str>| MarketPolymarket {
+            token_a: token.map(String::from),
+            slug: slug.map(String::from),
+            outcome_a_name: None,
+        };
+        // 模板里留着占位符 token，slug 已经填好：按 slug 去查（以前拿“填写”去订阅行情）
+        let p = pm(Some("填写"), Some("cs2-mouz-one-2026-12-05"));
+        assert_eq!(p.token(), None);
+        assert_eq!(p.slug_filled(), Some("cs2-mouz-one-2026-12-05"));
+        assert_eq!(pm(Some("  "), Some("s")).token(), None, "空串也算没填");
+        // 填好的 token 优先，首尾空白去掉；占位符 slug 算没填
+        let p = pm(Some(" 7132104567925221 "), Some("填写 slug"));
+        assert_eq!(p.token(), Some("7132104567925221"));
+        assert_eq!(p.slug_filled(), None);
+        // 贴成了十六进制：不是 token id，不能拿去订阅
+        assert_eq!(pm(Some("0xabc123"), None).token(), None);
+
+        let with = |pm_toml: &str| {
+            let text = format!("{SAMPLE}\n[polymarket]\nenabled = true\n").replace(
+                "[markets.odds_api]\nsport_key = \"x\"",
+                &format!(
+                    "[markets.polymarket]\n{pm_toml}\n\n[markets.odds_api]\nsport_key = \"x\""
+                ),
+            );
+            AppConfig::parse(&text).unwrap()
+        };
+        let poly_lint = |cfg: &AppConfig| {
+            cfg.lint()
+                .into_iter()
+                .filter(|w| w.starts_with("cs2-test") && w.contains("polymarket"))
+                .collect::<Vec<_>>()
+        };
+        // 占位符 token + 真 slug：有 Poly 参考，体检不该说“不会有参考价”
+        let cfg = with("token_a = \"填写\"\nslug = \"cs2-mouz-one-2026-12-05\"");
+        assert!(
+            cfg.references_for(&cfg.markets[0])
+                .contains(&RefSource::Polymarket)
+        );
+        assert!(poly_lint(&cfg).is_empty(), "{:?}", poly_lint(&cfg));
+        // 格式不对的 token + 真 slug：能用，但要说一声
+        let cfg = with("token_a = \"0xabc123\"\nslug = \"cs2-mouz-one-2026-12-05\"");
+        assert!(
+            cfg.references_for(&cfg.markets[0])
+                .contains(&RefSource::Polymarket)
+        );
+        assert!(
+            poly_lint(&cfg)[0].contains("改用 slug"),
+            "{:?}",
+            poly_lint(&cfg)
+        );
+        // 两个都是占位符：没有 Poly 参考
+        let cfg = with("token_a = \"填写\"\nslug = \"填写\"");
+        assert!(
+            !cfg.references_for(&cfg.markets[0])
+                .contains(&RefSource::Polymarket)
+        );
+        assert!(poly_lint(&cfg)[0].contains("不会有 Poly 参考价"));
+        // 格式不对的 token、没有 slug：同样没有（以前被当成“填了”）
+        let cfg = with("token_a = \"0xabc123\"");
+        assert!(
+            !cfg.references_for(&cfg.markets[0])
+                .contains(&RefSource::Polymarket)
+        );
+        assert!(poly_lint(&cfg)[0].contains("不会有 Poly 参考价"));
     }
 
     #[test]

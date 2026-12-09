@@ -157,6 +157,89 @@ pub fn quotes_for(event: &OddsEvent, names: &[String], now: DateTime<Utc>) -> Ve
 /// 提前刷新的请求多久没被执行就作废（分钟）。
 const FORCED_TTL_MINS: i64 = 10;
 
+/// 等待执行的提前刷新请求（sport → 请求时间）。
+#[derive(Debug, Default)]
+struct Forced(HashMap<String, DateTime<Utc>>);
+
+impl Forced {
+    /// 记下请求，返回有没有新增的 sport——只有新增才值得把轮询任务提前叫醒
+    /// （已经在等的，它的时间已经算进下次唤醒了）。
+    /// 只记现在在轮询的 sport：已开赛、离开赛还早的拉不了，记了只会一直挂着。
+    fn add(
+        &mut self,
+        sports: impl IntoIterator<Item = String>,
+        now: DateTime<Utc>,
+        pollable: impl Fn(&str) -> bool,
+    ) -> bool {
+        let mut new = false;
+        for s in sports {
+            if !self.0.contains_key(&s) && pollable(&s) {
+                self.0.insert(s, now);
+                new = true;
+            }
+        }
+        new
+    }
+
+    /// 清掉太久没执行的，和已经不轮询的（记下之后比赛开始了）。
+    fn prune(&mut self, now: DateTime<Utc>, pollable: impl Fn(&str) -> bool) {
+        self.0
+            .retain(|s, t| now - *t < Duration::minutes(FORCED_TTL_MINS) && pollable(s));
+    }
+
+    fn contains(&self, sport: &str) -> bool {
+        self.0.contains_key(sport)
+    }
+
+    fn remove(&mut self, sport: &str) {
+        self.0.remove(sport);
+    }
+}
+
+/// 这个 sport 现在轮不轮询：至少有一场比赛落在某个轮询档位里。
+fn pollable(
+    by_sport: &BTreeMap<String, Vec<OddsApiMarket>>,
+    cfg: &OddsApiConfig,
+    sport: &str,
+    now: DateTime<Utc>,
+) -> bool {
+    by_sport.get(sport).is_some_and(|ms| {
+        ms.iter()
+            .any(|m| tier_interval(cfg, m.start, now).is_some())
+    })
+}
+
+/// 等到 `deadline`，或者等到来了一个新的提前刷新请求。返回 true 表示被新请求叫醒。
+///
+/// 以前只要还有一个请求在等（包括一个永远轮不到的：比赛已经开始的 sport 会挂满 10 分钟），
+/// 就完全不听新的请求，另一个 sport 的提前刷新要等到下次唤醒（最多 60 秒）才被看到。
+/// 现在一直听，但只有新的 sport 才叫醒；已经在等的 sport 再来请求不叫醒，免得每来一条
+/// Poly 行情就空转一圈。
+async fn wait_for_work(
+    deadline: tokio::time::Instant,
+    refresh: &RefreshSignal,
+    forced: &mut Forced,
+    sport_of: &HashMap<MarketId, String>,
+    pollable: impl Fn(&str, DateTime<Utc>) -> bool,
+) -> bool {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return false,
+            _ = refresh.notified() => {
+                let now = Utc::now();
+                let sports: Vec<String> = refresh
+                    .take()
+                    .iter()
+                    .filter_map(|id| sport_of.get(id).cloned())
+                    .collect();
+                if forced.add(sports, now, |s| pollable(s, now)) {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
 /// 额度预算。
 #[derive(Debug, Clone, Default)]
 pub struct Budget {
@@ -397,8 +480,8 @@ pub async fn run(
         .flat_map(|(s, ms)| ms.iter().map(move |m| (m.id.clone(), s.clone())))
         .collect();
     let mut last_fetch: HashMap<String, DateTime<Utc>> = HashMap::new();
-    // 提前刷新的请求（sport → 请求时间）：过期作废，免得永远挂着
-    let mut forced: HashMap<String, DateTime<Utc>> = HashMap::new();
+    // 提前刷新的请求：过期作废，免得永远挂着
+    let mut forced = Forced::default();
     // 被限流后暂停到这个时间（指数退避）
     let mut paused_until: Option<DateTime<Utc>> = None;
     let mut rate_backoff = Duration::seconds(30);
@@ -409,12 +492,13 @@ pub async fn run(
 
     loop {
         let now = Utc::now();
-        for id in refresh.take() {
-            if let Some(s) = sport_of.get(&id) {
-                forced.entry(s.clone()).or_insert(now);
-            }
-        }
-        forced.retain(|_, t| now - *t < Duration::minutes(FORCED_TTL_MINS));
+        let requested: Vec<String> = refresh
+            .take()
+            .iter()
+            .filter_map(|id| sport_of.get(id).cloned())
+            .collect();
+        forced.add(requested, now, |s| pollable(&by_sport, &cfg, s, now));
+        forced.prune(now, |s| pollable(&by_sport, &cfg, s, now));
         if let Some(until) = paused_until {
             if now < until {
                 tokio::time::sleep((until - now).to_std().unwrap_or_default()).await;
@@ -477,7 +561,7 @@ pub async fn run(
                 .filter_map(|m| tier_interval(&cfg, m.start, now))
                 .min();
             let Some(desired) = desired else { continue };
-            let force = forced.contains_key(sport);
+            let force = forced.contains(sport);
             let interval = if force {
                 budget_min
             } else {
@@ -577,13 +661,11 @@ pub async fn run(
             .to_std()
             .unwrap_or_default()
             .max(std::time::Duration::from_millis(200));
-        // 已经有待处理的提前刷新时不再被通知唤醒：它的时间已经算进 next_wake 了，
-        // 每来一条 Poly 行情就醒一次只是空转
-        let listen = forced.is_empty();
-        tokio::select! {
-            _ = tokio::time::sleep(sleep) => {}
-            _ = refresh.notified(), if listen => {}
-        }
+        let deadline = tokio::time::Instant::now() + sleep;
+        wait_for_work(deadline, &refresh, &mut forced, &sport_of, |s, now| {
+            pollable(&by_sport, &cfg, s, now)
+        })
+        .await;
     }
 }
 
@@ -754,6 +836,94 @@ mod tests {
         b.update_from_headers_at(&h, jan1);
         assert!(!b.from_previous_month(jan1));
         assert!(b.min_interval(&cfg, jan1, 1).unwrap() < Duration::hours(3));
+    }
+
+    fn market(id: &str, sport: &str, start: DateTime<Utc>) -> OddsApiMarket {
+        OddsApiMarket {
+            id: id.into(),
+            cfg: MarketOddsApi {
+                sport_key: sport.into(),
+                ..mcfg(None)
+            },
+            start,
+        }
+    }
+
+    #[test]
+    fn early_refresh_requests_only_wait_for_sports_that_are_polled() {
+        let cfg = OddsApiConfig::default();
+        let now = Utc::now();
+        let by_sport = BTreeMap::from([
+            (
+                "live".to_string(),
+                vec![market("m1", "live", now + Duration::hours(2))],
+            ),
+            (
+                "started".to_string(),
+                vec![market("m2", "started", now - Duration::minutes(5))],
+            ),
+        ]);
+        let ok = |s: &str| pollable(&by_sport, &cfg, s, now);
+        assert!(ok("live") && !ok("started") && !ok("unknown"));
+        let mut f = Forced::default();
+        // 已开赛的 sport：拉不了，不记（以前会挂满 10 分钟，期间别的 sport 的请求叫不醒轮询）
+        assert!(!f.add(["started".to_string()], now, ok));
+        assert!(!f.contains("started"));
+        assert!(f.add(["live".to_string()], now, ok));
+        assert!(!f.add(["live".to_string()], now, ok), "已经在等的不算新增");
+        // 记下之后比赛开始了：清掉
+        let later = now + Duration::hours(3);
+        f.prune(later, |s| pollable(&by_sport, &cfg, s, later));
+        assert!(!f.contains("live"));
+        // 超过 10 分钟没执行：作废
+        assert!(f.add(["live".to_string()], now, ok));
+        f.prune(now + Duration::minutes(FORCED_TTL_MINS), ok);
+        assert!(!f.contains("live"));
+        f.add(["live".to_string()], now, ok);
+        f.remove("live");
+        assert!(!f.contains("live"));
+    }
+
+    #[tokio::test]
+    async fn a_new_sports_refresh_request_wakes_the_poller_while_another_is_pending() {
+        let sport_of: HashMap<MarketId, String> = HashMap::from([
+            ("mx".to_string(), "x".to_string()),
+            ("my".to_string(), "y".to_string()),
+            ("mz".to_string(), "z".to_string()),
+        ]);
+        // z 现在不轮询（已开赛）
+        let ok = |s: &str, _: DateTime<Utc>| s != "z";
+        let refresh = RefreshSignal::default();
+        let mut forced = Forced::default();
+        // x 的提前刷新在等额度（它的时间已经算进这次要睡的时间里）
+        forced.add(["x".to_string()], Utc::now(), |_| true);
+        let ms = std::time::Duration::from_millis;
+
+        // 睡到一半 y 的请求来了：马上醒（以前有请求在等就不听，要睡到点——实盘是最多 60 秒）
+        let r = refresh.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(ms(50)).await;
+            r.request("my");
+        });
+        let t0 = tokio::time::Instant::now();
+        let woke = wait_for_work(t0 + ms(2000), &refresh, &mut forced, &sport_of, ok).await;
+        assert!(woke && forced.contains("y"));
+        assert!(t0.elapsed() < ms(1000), "{:?}", t0.elapsed());
+
+        // x 自己再来请求、或者不轮询的 z 来请求：不用醒，睡到点
+        let r = refresh.clone();
+        tokio::spawn(async move {
+            for id in ["mx", "mz", "mx", "nope"] {
+                tokio::time::sleep(ms(30)).await;
+                r.request(id);
+            }
+        });
+        let t0 = tokio::time::Instant::now();
+        let woke = wait_for_work(t0 + ms(400), &refresh, &mut forced, &sport_of, ok).await;
+        assert!(!woke);
+        assert!(t0.elapsed() >= ms(400));
+        assert!(!forced.contains("z"));
+        assert_eq!(refresh.pending(), 0, "请求都取走了，不会堆着");
     }
 
     #[test]

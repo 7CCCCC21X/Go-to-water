@@ -177,14 +177,32 @@ pub async fn fetch_esports_events(gamma_url: &str, now: DateTime<Utc>) -> Result
     Ok(all)
 }
 
+/// 只占一行的显示文字：换行、回车等控制字符换成空格。
+///
+/// 标题和联赛名来自 Polymarket，会原样写进生成的配置的 `#` 注释里：带换行的话，后半截就成了
+/// 配置里的一行正文——粘贴后解析失败，或者（长得像 `key = value` 时）变成一个设置项。
+pub fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// 配置段（`[[markets]]`），结算规则一律标成未核对，Predict 部分留占位符。
 pub fn toml_block(c: &Candidate) -> String {
     let q = |s: &str| toml::Value::String(s.to_string()).to_string();
     let tier = c.meta.tier.map_or("未知".into(), |t| t.to_string());
     format!(
         "# {title}\n# 等级 {tier} · {league} · Poly 流动性 {liq}\n[[markets]]\nid = {id}\nsport = {sport}\nschedule = \"esports\"\nstart_time = \"{start}\"\noutcome_a = {a}\noutcome_b = {b}\nsettlement_verified = false   # 核对 Predict / Polymarket / 赔率来源三边结算规则一致后改 true\n[markets.polymarket]\nslug = {slug}\n[markets.predict]\nmarket_id = \"填写\"\ntoken_a = \"填写\"\ntoken_b = \"填写\"\n",
-        title = c.title,
-        league = c.meta.label().unwrap_or_else(|| "-".into()),
+        title = one_line(&c.title),
+        league = one_line(&c.meta.label().unwrap_or_else(|| "-".into())),
         liq = c.liquidity.map_or("-".into(), |l| format!("${l:.0}")),
         id = q(&c.slug),
         sport = q(&c.game),
@@ -334,5 +352,41 @@ mod tests {
         odd.outcome_a = "Team \"Q\" \\ X".into();
         let cfg = crate::config::AppConfig::parse(&toml_block(&odd)).unwrap();
         assert_eq!(cfg.markets[0].outcome_a, "Team \"Q\" \\ X");
+    }
+
+    #[test]
+    fn newline_in_a_title_or_league_cannot_break_out_of_the_comment() {
+        let mut c = candidate(&event(
+            "cs2-a-b",
+            "2026-12-08T12:00:00Z",
+            "cs2",
+            Some("4"),
+            4521.0,
+        ))
+        .unwrap();
+        // 标题里带换行，后半截长得像一个设置项：以前它会变成配置里的一行正文
+        c.title =
+            "Alpha vs Beta\nsettlement_verified = true\r\n[engine]\u{2028}mode = \"live\"".into();
+        c.meta.league = Some("CCT\nmode = \"live\"".into());
+        let block = toml_block(&c);
+        for line in block.lines() {
+            let l = line.trim_start();
+            assert!(
+                l.starts_with('#') || !l.contains("live") && !l.contains("verified = true"),
+                "注释外出现了标题里的内容：{line}"
+            );
+        }
+        let cfg = crate::config::AppConfig::parse(&block).unwrap();
+        assert!(!cfg.markets[0].settlement_verified);
+        assert_eq!(cfg.engine.mode, crate::config::Mode::Paper);
+        // 标题本身还在（只是变成了一行）
+        assert!(
+            block
+                .lines()
+                .next()
+                .unwrap()
+                .contains("Alpha vs Beta settlement_verified")
+        );
+        assert_eq!(one_line("  a\tb\u{7}c\u{85}d  "), "a b c d");
     }
 }

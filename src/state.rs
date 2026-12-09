@@ -65,14 +65,31 @@ pub fn path_for_mode(configured: &Path, mode: &str) -> PathBuf {
     configured.with_file_name(name)
 }
 
+/// 请求文件的路径：状态文件名去掉 `.json` 再加后缀，`state.json` → `state.unhalt`、
+/// `state.paper.json` → `state.paper.unhalt`；没有 `.json` 后缀就直接加在后面。
+/// 不能用 `with_extension`：状态文件没有扩展名时，模拟盘的 `state.paper` 会被当成
+/// “扩展名是 paper”，和实盘的 `state` 算出同一个 `state.unhalt`，两个模式会吃掉对方的请求。
+fn request_path(state_path: &Path, suffix: &str) -> PathBuf {
+    let name = state_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".into());
+    let base = if name.to_ascii_lowercase().ends_with(".json") {
+        &name[..name.len() - ".json".len()]
+    } else {
+        name.as_str()
+    };
+    state_path.with_file_name(format!("{base}.{suffix}"))
+}
+
 /// 解除熔断的请求文件：和状态文件放在一起，`state.json` → `state.unhalt`。
 pub fn unhalt_path(state_path: &Path) -> PathBuf {
-    state_path.with_extension("unhalt")
+    request_path(state_path, "unhalt")
 }
 
 /// 人工暂停的请求文件：`state.json` → `state.halt`。每行 `市场 id [原因]`。
 pub fn halt_path(state_path: &Path) -> PathBuf {
-    state_path.with_extension("halt")
+    request_path(state_path, "halt")
 }
 
 pub struct StateStore {
@@ -181,19 +198,59 @@ impl StateStore {
     }
 }
 
-/// 读出请求文件的有效行并删掉文件（删不掉就不处理，免得重复执行）。
-fn take_lines(path: &Path) -> Vec<String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+/// 认领后的请求文件名：`state.halt` → `state.halt.taking`。
+fn claimed_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".taking");
+    path.with_file_name(name)
+}
+
+/// 把请求文件改名“认领”下来（改名是原子的）。没有请求文件返回 false。
+fn claim(path: &Path) -> bool {
+    match std::fs::rename(path, claimed_path(path)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {
-            warn!(path = %path.display(), "读取请求文件失败：{e}");
-            return Vec::new();
+            warn!(path = %path.display(), "认领请求文件失败，本次不处理：{e}");
+            false
+        }
+    }
+}
+
+/// 读出已认领的请求文件并删掉。删不掉就不处理（返回 None），免得下一轮重复执行。
+fn take_claimed(path: &Path) -> Option<String> {
+    let claimed = claimed_path(path);
+    let text = match std::fs::read_to_string(&claimed) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(String::new()),
+        Err(e) => {
+            warn!(path = %claimed.display(), "读取请求文件失败：{e}");
+            return None;
         }
     };
-    if let Err(e) = std::fs::remove_file(path) {
-        warn!(path = %path.display(), "删除请求文件失败，本次不处理：{e}");
+    if let Err(e) = std::fs::remove_file(&claimed) {
+        warn!(path = %claimed.display(), "删除请求文件失败，本次不处理：{e}");
+        return None;
+    }
+    Some(text)
+}
+
+/// 读出请求文件的有效行并删掉文件。
+///
+/// 先改名认领、再读、再删。`prematch-mm halt` 写请求是“读出旧内容 → 追加 → 整个替换”，
+/// 如果这里是“读 → 删”，它在两步之间替换进来的新请求会被一起删掉：命令行显示已写入，
+/// 程序却从没处理。认领之后它再写的是一个新文件，留给下一轮。
+/// 上次认领后没来得及处理（进程崩溃）留下的文件，这次一起处理。
+fn take_lines(path: &Path) -> Vec<String> {
+    let Some(mut text) = take_claimed(path) else {
         return Vec::new();
+    };
+    if claim(path) {
+        text.push('\n');
+        text.push_str(&take_claimed(path).unwrap_or_default());
     }
     parse_unhalt(&text)
 }
@@ -325,6 +382,60 @@ mod tests {
             PathBuf::from("/data/state.paper.unhalt")
         );
         assert_eq!(unhalt_path(p), PathBuf::from("/data/state.unhalt"));
+        assert_eq!(halt_path(p), PathBuf::from("/data/state.halt"));
+        // 状态文件没有扩展名：各模式的请求文件也必须各是各的
+        let bare = Path::new("/data/state");
+        let per_mode: Vec<PathBuf> = ["live", "paper", "dry_run"]
+            .iter()
+            .map(|m| unhalt_path(&path_for_mode(bare, m)))
+            .collect();
+        assert_eq!(
+            per_mode,
+            vec![
+                PathBuf::from("/data/state.unhalt"),
+                PathBuf::from("/data/state.paper.unhalt"),
+                PathBuf::from("/data/state.dry_run.unhalt"),
+            ]
+        );
+        assert_ne!(
+            halt_path(&path_for_mode(bare, "live")),
+            halt_path(&path_for_mode(bare, "paper"))
+        );
+    }
+
+    /// 程序读请求文件和命令行追加请求交错时，后写入的请求不能被悄悄删掉
+    #[test]
+    fn a_request_written_while_the_engine_is_taking_is_not_lost() {
+        let dir = tmpdir("race");
+        let path = dir.join("state.json");
+        let (store, _) = StateStore::open(path.clone(), "live").unwrap();
+        let halt = halt_path(&path);
+        request_halt(&path, &["m1".into()], "先来的").unwrap();
+        // 程序认领了文件、还没读完的时候，命令行又写了一条
+        assert!(claim(&halt));
+        request_halt(&path, &["m2".into()], "后来的").unwrap();
+        assert_eq!(
+            parse_unhalt(&take_claimed(&halt).unwrap()),
+            vec!["m1 先来的"]
+        );
+        // 后来的那条还在，下一轮处理
+        assert_eq!(
+            store.take_halt_requests(),
+            vec![("m2".to_string(), "后来的".to_string())]
+        );
+        assert!(store.take_halt_requests().is_empty());
+        // 认领之后进程崩溃：留下的文件下次启动时和新请求一起处理
+        request_halt(&path, &["m3".into()], "崩溃前").unwrap();
+        assert!(claim(&halt));
+        request_halt(&path, &["m4".into()], "重启后").unwrap();
+        assert_eq!(
+            store.take_halt_requests(),
+            vec![
+                ("m3".to_string(), "崩溃前".to_string()),
+                ("m4".to_string(), "重启后".to_string())
+            ]
+        );
+        assert!(!claimed_path(&halt).exists() && !halt.exists());
     }
 
     #[test]

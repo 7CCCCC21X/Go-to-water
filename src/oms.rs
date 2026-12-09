@@ -103,7 +103,37 @@ pub fn reconcile(
 ) -> Vec<Action> {
     let mut cancels = Vec::new();
     let mut places = Vec::new();
+    // 一侧所有未终结的单实际占着的 USDT（卖出持仓的单不占）
+    let resting_cost = |side: QuoteSide| -> f64 {
+        orders
+            .iter()
+            .filter(|o| o.side == side)
+            .map(|o| o.exec.collateral_per_share(o.price) * o.remaining())
+            .sum()
+    };
+    // 计划里一侧的目标要占的 USDT：整单卖出持仓时为 0
+    let planned_cost = |side: QuoteSide| -> f64 {
+        let Some(p) = plan else { return 0.0 };
+        let level = match side {
+            QuoteSide::Bid => p.bid,
+            QuoteSide::Ask => p.ask,
+        };
+        match level {
+            Some(l) if !p.risk.is_some_and(|r| r.sells(side, l.size)) => {
+                l.size
+                    * match side {
+                        QuoteSide::Bid => l.price,
+                        QuoteSide::Ask => 1.0 - l.price,
+                    }
+            }
+            _ => 0.0,
+        }
+    };
     for side in [QuoteSide::Bid, QuoteSide::Ask] {
+        let other_side = match side {
+            QuoteSide::Bid => QuoteSide::Ask,
+            QuoteSide::Ask => QuoteSide::Bid,
+        };
         let side_orders: Vec<&OwnOrder> = orders.iter().filter(|o| o.side == side).collect();
         let busy = side_orders.iter().any(|o| {
             matches!(
@@ -145,14 +175,32 @@ pub fn reconcile(
                 QuoteSide::Ask => o.price >= plan.ask_keep_min - 1e-9,
             };
             let expiry_ok = o.expires_at <= max_expiry && o.expires_at > now;
-            // 旧单可能比目标价更贵（1 个 tick 容差内）：按旧单自己的价格重新核对风险额度和 USDT 份额
-            let risk_ok = plan.risk.is_none_or(|r| rem <= r.cap(side, o.price) + 1e-9);
+            // 旧单可能比目标价更贵（1 个 tick 容差内）：按旧单自己的价格、自己的执行方式重新核对
+            // 风险额度（买单看 USDT，卖出持仓的单看可卖持仓；两种方式不能互相顶替）
+            let risk_ok = plan
+                .risk
+                .is_none_or(|r| rem <= r.cap_for(o.exec, o.price) + 1e-9);
             let budget = match side {
                 QuoteSide::Bid => plan.bid_budget,
                 QuoteSide::Ask => plan.ask_budget,
             };
-            let budget_ok =
-                !budget.is_finite() || o.exec.collateral_per_share(o.price) * rem <= budget + 1e-6;
+            // USDT 份额：买单占的钱要么在这一侧的份额之内，要么连同另一侧（实际占用和计划占用
+            // 取大的）一起放得下。计划把这一侧当成“卖出持仓”时份额是 0、另一侧可以用掉整份额度，
+            // 而簿上的旧买单还占着钱：不撤的话两边加起来会超出余额
+            let own_cost = o.exec.collateral_per_share(o.price) * rem;
+            let budget_ok = match plan.risk {
+                _ if own_cost <= 1e-9 => true,
+                None => !budget.is_finite() || own_cost <= budget + 1e-6,
+                Some(r) => {
+                    let share = if budget.is_finite() {
+                        budget
+                    } else {
+                        planned_cost(side)
+                    };
+                    let other = resting_cost(other_side).max(planned_cost(other_side));
+                    own_cost <= share + 1e-6 || own_cost + other <= r.collateral_room + 1e-6
+                }
+            };
             price_ok && size_ok && bound_ok && expiry_ok && risk_ok && budget_ok
         };
         let keep = active.iter().find(|o| keepable(o)).map(|o| o.client_id);
@@ -229,6 +277,66 @@ mod tests {
     }
 
     const T: f64 = 0.01;
+
+    /// 簿上的旧买单 USDT 已经不够时，不能因为“改成卖出持仓也挂得下”就留着
+    #[test]
+    fn resting_buy_is_not_kept_on_the_strength_of_sellable_inventory() {
+        use crate::risk::{Position, RiskView};
+        let mut pos = Position::default();
+        pos.apply(Execution::BuyA, 0.5, 60.0, 0.0);
+        // 卖侧目标 50 股 @0.55；手上 60 股 A 可卖，USDT 只剩 5 美元
+        let mut p = plan(None, Some((0.55, 50.0)));
+        p.risk = Some(RiskView::new(&pos, 150.0, 1000.0, 0.0, 5.0).with_sellable(60.0, 0.0));
+        // 旧单是“买 B 50 股 @0.45”，要 22.5 美元：撤
+        let buy_b = order(1, QuoteSide::Ask, 0.55, 50.0, OrderStatus::Live);
+        let acts = rc(std::slice::from_ref(&buy_b), Some(&p));
+        assert_eq!(acts, vec![Action::Cancel { client_id: 1 }], "{acts:?}");
+        // 旧单是“卖 A 50 股”：不占 USDT，原样保留——哪怕它自己锁着这 50 股
+        let sell_a = OwnOrder {
+            exec: Execution::SellA,
+            ..order(2, QuoteSide::Ask, 0.55, 50.0, OrderStatus::Live)
+        };
+        assert!(rc(std::slice::from_ref(&sell_a), Some(&p)).is_empty());
+        // 持仓不够整单卖出时（只剩 40 股），卖单也要撤
+        let mut small = Position::default();
+        small.apply(Execution::BuyA, 0.5, 40.0, 0.0);
+        let mut p2 = plan(None, Some((0.55, 50.0)));
+        p2.risk = Some(RiskView::new(&small, 150.0, 1000.0, 0.0, 5.0).with_sellable(40.0, 0.0));
+        let acts = rc(std::slice::from_ref(&sell_a), Some(&p2));
+        assert_eq!(acts, vec![Action::Cancel { client_id: 2 }], "{acts:?}");
+    }
+
+    /// 计划把一侧当成“卖出持仓”（不占 USDT）时，另一侧可以用掉整份额度；
+    /// 簿上那张还占着 USDT 的旧买单必须一起算，放不下就撤
+    #[test]
+    fn stale_buy_on_a_planned_sell_side_counts_against_the_shared_usdt() {
+        use crate::risk::{Position, RiskView};
+        let mut pos = Position::default();
+        pos.apply(Execution::BuyA, 0.5, 50.0, 0.0);
+        let risk = |room: f64| {
+            Some(RiskView::new(&pos, 150.0, 1000.0, 0.0, room).with_sellable(50.0, 0.0))
+        };
+        // 买侧要买 50 股 @0.47（23.5 美元）；卖侧计划整单卖出 50 股 A
+        let mut p = plan(Some((0.47, 50.0)), Some((0.55, 50.0)));
+        // 卖侧簿上是旧的“买 B 50 股 @0.45”（22.5 美元）。额度 40：单看它放得下，两边合计 46 放不下
+        let stale = order(1, QuoteSide::Ask, 0.55, 50.0, OrderStatus::Live);
+        p.risk = risk(40.0);
+        let acts = rc(std::slice::from_ref(&stale), Some(&p));
+        assert!(acts.contains(&Action::Cancel { client_id: 1 }), "{acts:?}");
+        // 额度够两边一起用（100）时保留，不为了换执行方式丢掉排队位置
+        p.risk = risk(100.0);
+        let acts = rc(std::slice::from_ref(&stale), Some(&p));
+        assert!(!acts.contains(&Action::Cancel { client_id: 1 }), "{acts:?}");
+        // 两侧都是计划内的买单、合计在额度内：互不影响
+        let none = Position::default();
+        let mut q = plan(Some((0.47, 50.0)), Some((0.55, 50.0)));
+        q.risk = Some(RiskView::new(&none, 150.0, 1000.0, 0.0, 46.5));
+        let both = [
+            order(1, QuoteSide::Bid, 0.47, 50.0, OrderStatus::Live),
+            order(2, QuoteSide::Ask, 0.55, 50.0, OrderStatus::Live),
+        ];
+        assert!(rc(&both, Some(&q)).is_empty());
+    }
 
     /// P1-4：容差内保留的旧单可能更贵：按旧单自己的价格重新核对风险额度
     #[test]

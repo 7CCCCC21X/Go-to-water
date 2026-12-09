@@ -14,7 +14,7 @@
 //! 定价，只有在 B token 实际等于“A 没赢”时才成立。
 
 use super::devig::{DevigMethod, devig};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -90,6 +90,13 @@ const MIN_WEIGHT_SHARE: f64 = 0.01;
 /// 有效时间取“权重占比至少这么多”的报价里最旧的一个：一条新鲜但权重很低的报价，
 /// 不能掩盖主导定价的锚已经很久没更新。
 const SIGNIFICANT_WEIGHT_SHARE: f64 = 0.10;
+/// 没有哪一条报价的占比够大时（十几家软庄各占百分之几），有效时间取“按权重从旧到新
+/// 累计到这个比例”的那一条：四分之一的权重已经这么旧了，整体就算这么旧。
+const STALE_WEIGHT_QUANTILE: f64 = 0.25;
+/// 同组里和最新一条相差不超过这么久的报价算“一样新”，按公司名固定取一条。
+/// 同一个交易所的两个站点交替刷新时，代表不会来回换，公允价和赔率指纹也就不会跟着抖
+/// （指纹一变就会被当成“锚变了”，漂移基准被重置）。
+const GROUP_TIE_SECS: i64 = 120;
 
 impl Default for ConsensusConfig {
     fn default() -> Self {
@@ -172,19 +179,31 @@ pub fn latest_per_bookmaker(quotes: &[BookQuote]) -> Vec<BookQuote> {
     latest_per_group(quotes, |k| k.to_string())
 }
 
-/// 同一组（同一个流动性来源）只保留最新的一条。
+/// 同一组（同一个流动性来源）只保留一条：最新的；有几条差不多一样新（见 [`GROUP_TIE_SECS`]）
+/// 时取公司名最小的那条，同名取最新的。
 fn latest_per_group(quotes: &[BookQuote], group: impl Fn(&str) -> String) -> Vec<BookQuote> {
-    let mut by: HashMap<String, BookQuote> = HashMap::new();
+    let mut by: HashMap<String, Vec<&BookQuote>> = HashMap::new();
     for q in quotes {
-        let key = group(&q.bookmaker.to_lowercase());
-        match by.get(&key) {
-            Some(existing) if existing.as_of >= q.as_of => {}
-            _ => {
-                by.insert(key, q.clone());
-            }
-        }
+        by.entry(group(&q.bookmaker.to_lowercase()))
+            .or_default()
+            .push(q);
     }
-    let mut out: Vec<BookQuote> = by.into_values().collect();
+    let tie = Duration::seconds(GROUP_TIE_SECS);
+    let mut out: Vec<BookQuote> = by
+        .into_values()
+        .filter_map(|qs| {
+            let newest = qs.iter().map(|q| q.as_of).max()?;
+            qs.into_iter()
+                .filter(|q| newest - q.as_of <= tie)
+                .min_by(|a, b| {
+                    a.bookmaker
+                        .to_lowercase()
+                        .cmp(&b.bookmaker.to_lowercase())
+                        .then(b.as_of.cmp(&a.as_of))
+                })
+                .cloned()
+        })
+        .collect();
     out.sort_by(|a, b| a.bookmaker.cmp(&b.bookmaker));
     out
 }
@@ -217,7 +236,18 @@ pub fn consensus(
             Ok(d) => {
                 bf.margin = d.margin;
                 match binary_prob(&d.probs, draw_rule) {
-                    None => bf.note = Some("三路赔率需要在市场配置里指定 draw_rule".into()),
+                    None => {
+                        bf.note = Some(
+                            match (d.probs.len(), draw_rule) {
+                                (3, None) => "三路赔率需要在市场配置里指定 draw_rule",
+                                (2, Some(_)) => {
+                                    "这个市场平局单独结算（draw_rule），两路赔率里没有平局的概率，不能用来定价"
+                                }
+                                _ => "赔率的结果数不对（只支持两路或三路）",
+                            }
+                            .into(),
+                        )
+                    }
                     Some(p) if d.margin > cfg.max_margin => {
                         bf.p = p;
                         bf.note = Some(format!("抽水 {:.1}% 超过上限", d.margin * 100.0));
@@ -320,14 +350,31 @@ pub fn consensus(
         .map(|(q, b)| (q, b.weight))
         .collect();
     let priced_weight: f64 = priced.iter().map(|(_, w)| w).sum();
-    // 有效时间：占比不小的报价里最旧的那个
+    // 有效时间：占比不小的报价里最旧的那个；并且不晚于“按权重从旧到新累计到四分之一”的那条。
+    // 后一条管的是没有哪家占比够大的情况（十几家软庄各占百分之几）：以前这时退回到最新的一条，
+    // 大半报价早就不更新了，锚看起来却是新鲜的
+    let mut by_age: Vec<(DateTime<Utc>, f64)> = priced.iter().map(|(q, w)| (q.as_of, *w)).collect();
+    by_age.sort_by_key(|(t, _)| *t);
+    let mut acc = 0.0;
+    let quantile = by_age
+        .iter()
+        .find(|(_, w)| {
+            acc += w;
+            acc >= priced_weight * STALE_WEIGHT_QUANTILE - 1e-12
+        })
+        .map(|(t, _)| *t)?;
     let as_of = priced
         .iter()
         .filter(|(_, w)| *w >= priced_weight * SIGNIFICANT_WEIGHT_SHARE)
         .map(|(q, _)| q.as_of)
         .min()
-        .or_else(|| priced.iter().map(|(q, _)| q.as_of).max())?;
-    let fingerprint = odds_fingerprint(priced.iter().map(|(q, _)| *q));
+        .map_or(quantile, |t| t.min(quantile));
+    // 指纹按组名算：同组换了一个站点当代表、赔率没变，不算“锚变了”
+    let fingerprint = fingerprint_of(
+        priced
+            .iter()
+            .map(|(q, _)| (cfg.group_of(&q.bookmaker), q.odds.as_slice())),
+    );
 
     Some(FairValue {
         p,
@@ -344,14 +391,16 @@ pub fn consensus(
 /// 赔率指纹。用 FNV-1a 自己算（不用 `DefaultHasher`：它的算法不保证跨 Rust 版本稳定，
 /// 指纹会存进状态文件，重启后要和新算的比对）。
 pub fn odds_fingerprint<'a>(quotes: impl Iterator<Item = &'a BookQuote>) -> u64 {
-    let mut items: Vec<(String, Vec<i64>)> = quotes
-        .map(|q| {
+    fingerprint_of(quotes.map(|q| (q.bookmaker.to_lowercase(), q.odds.as_slice())))
+}
+
+/// （名字, 赔率）列表的指纹，和顺序无关。
+fn fingerprint_of<'a>(items: impl Iterator<Item = (String, &'a [f64])>) -> u64 {
+    let mut items: Vec<(String, Vec<i64>)> = items
+        .map(|(name, odds)| {
             (
-                q.bookmaker.to_lowercase(),
-                q.odds
-                    .iter()
-                    .map(|o| (o * 10_000.0).round() as i64)
-                    .collect(),
+                name,
+                odds.iter().map(|o| (o * 10_000.0).round() as i64).collect(),
             )
         })
         .collect();
@@ -734,9 +783,97 @@ mod tests {
         .unwrap();
         assert_eq!(fv.books.len(), 2, "{:?}", fv.books);
         assert!(
-            fv.books.iter().any(|b| b.bookmaker == "betfair_ex_uk"),
-            "保留最新的一条"
+            fv.books.iter().any(|b| b.bookmaker == "betfair_ex_eu"),
+            "两个站点差不多一样新：固定取名字靠前的那个"
         );
+        // 一个站点明显更旧（超过 2 分钟）：用新的那个
+        let fv = consensus(
+            &[
+                qp("pinnacle", 0.50, 0.03, 0, now),
+                qp("betfair_ex_eu", 0.52, 0.01, 600, now),
+                qp("betfair_ex_uk", 0.52, 0.01, 0, now),
+            ],
+            &cfg,
+            now,
+            None,
+        )
+        .unwrap();
+        assert!(fv.books.iter().any(|b| b.bookmaker == "betfair_ex_uk"));
+    }
+
+    /// 同一个交易所的两个站点交替刷新：代表不来回换，赔率指纹和公允价都不抖
+    /// （指纹一变会被当成“锚变了”，漂移基准跟着重置）
+    #[test]
+    fn alternating_exchange_sites_do_not_churn_the_fingerprint() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        // 两个站点的赔率差一点点。uk 有时比 eu 新、有时比 eu 旧：代表一直是 eu
+        let round = |uk_age: i64| {
+            consensus(
+                &[
+                    q("pinnacle", 1.90, 1.95, 60, now),
+                    q("betfair_ex_eu", 1.93, 1.97, 10, now),
+                    q("betfair_ex_uk", 1.94, 1.96, uk_age, now),
+                ],
+                &cfg,
+                now,
+                None,
+            )
+            .unwrap()
+        };
+        let a = round(20);
+        let b = round(0);
+        assert_eq!(a.fingerprint, b.fingerprint);
+        assert_eq!(a.p, b.p);
+        // 代表换了但赔率一模一样：指纹按组算，也不变
+        let same = |eu_age: i64, uk_age: i64| {
+            consensus(
+                &[
+                    q("betfair_ex_eu", 1.93, 1.97, eu_age, now),
+                    q("betfair_ex_uk", 1.93, 1.97, uk_age, now),
+                ],
+                &cfg,
+                now,
+                None,
+            )
+            .unwrap()
+        };
+        let (x, y) = (same(0, 600), same(600, 0));
+        assert_ne!(x.books[0].bookmaker, y.books[0].bookmaker);
+        assert_eq!(x.fingerprint, y.fingerprint);
+        // 赔率真的变了：指纹要变
+        let moved = consensus(&[q("betfair_ex_eu", 1.90, 2.00, 0, now)], &cfg, now, None).unwrap();
+        assert_ne!(x.fingerprint, moved.fingerprint);
+    }
+
+    /// 没有哪一家占比够大时（很多家软庄），有效时间不能退回到最新的一条
+    #[test]
+    fn as_of_reflects_stale_majority_when_no_single_quote_is_significant() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig {
+            // 关掉新鲜度衰减：12 家权重一样，每家约 8.3%（都不到 10%）
+            half_life_secs: 1e12,
+            ..ConsensusConfig::default()
+        };
+        // 11 家 20 分钟没更新，只有 1 家是刚更新的
+        let mut quotes: Vec<BookQuote> = (0..11)
+            .map(|i| q(&format!("soft{i:02}"), 1.90, 1.90, 1200, now))
+            .collect();
+        quotes.push(q("soft99", 1.90, 1.90, 5, now));
+        let fv = consensus(&quotes, &cfg, now, None).unwrap();
+        assert_eq!(fv.n_used, 12);
+        assert_eq!(
+            fv.as_of,
+            now - Duration::seconds(1200),
+            "大半报价已经 20 分钟没更新，不能显示成 5 秒前"
+        );
+        // 反过来：只有 1 家旧、11 家新 → 那一家不到四分之一，不拖累整体
+        let mut quotes: Vec<BookQuote> = (0..11)
+            .map(|i| q(&format!("soft{i:02}"), 1.90, 1.90, 5, now))
+            .collect();
+        quotes.push(q("soft99", 1.90, 1.90, 1200, now));
+        let fv = consensus(&quotes, &cfg, now, None).unwrap();
+        assert_eq!(fv.as_of, now - Duration::seconds(5));
     }
 
     #[test]

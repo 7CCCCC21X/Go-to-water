@@ -317,6 +317,11 @@ impl TimeMedian {
                 }
                 if t == *last_t {
                     *last_v = v;
+                    // 改写之后可能和前一条状态相同：合并掉
+                    let n = self.buf.len();
+                    if n >= 2 && self.buf[n - 2].1 == v {
+                        self.buf.pop_back();
+                    }
                 } else {
                     self.buf.push_back((t, v));
                 }
@@ -340,7 +345,12 @@ impl TimeMedian {
     }
 
     /// 从 `t` 起没有合格的观察（断线、盘口不合格）。
+    ///
+    /// `t` 可以早于最后一条记录：断线是事后才发现的，`t` 是“最后一次确认连接活着”的时间，
+    /// 而在那之后可能又按心跳补记过一次观察。那次观察之后没有任何数据，所以从它的时刻起算中断
+    /// （当成乱序丢掉的话，会一直停在“观察中”，断线的时间全算成看到了旧价格）。
     pub fn gap(&mut self, t: DateTime<Utc>) {
+        let t = self.buf.back().map_or(t, |(last, _)| t.max(*last));
         self.append(t, None);
     }
 
@@ -351,6 +361,14 @@ impl TimeMedian {
     /// 现在是否处在“观察中”（最后一个状态是价格，不是中断）。
     pub fn is_observing(&self) -> bool {
         matches!(self.buf.back(), Some((_, Some(_))))
+    }
+
+    /// 观察是从什么时候中断的（现在不在中断里、或者从没观察过时为 None）。
+    pub fn unobserved_since(&self) -> Option<DateTime<Utc>> {
+        match self.buf.back() {
+            Some((t, None)) => Some(*t),
+            _ => None,
+        }
     }
 
     /// 这一段连续观察（上一次中断之后）里第一次看到的价格。
@@ -407,7 +425,8 @@ impl TimeMedian {
 /// 外部赔率的 as-of 往往早于我们收到它的时间，漂移要从 as-of 那一刻算起。
 #[derive(Debug, Clone)]
 pub struct SeriesBuffer {
-    buf: VecDeque<(DateTime<Utc>, f64)>,
+    /// (从这一刻起, 值)。`None` = 从这一刻起没有数据（断线、还没有确认价），见 [`gap`](Self::gap)。
+    buf: VecDeque<(DateTime<Utc>, Option<f64>)>,
     max_age: Duration,
     max_points: usize,
 }
@@ -422,15 +441,36 @@ impl SeriesBuffer {
     }
 
     pub fn push(&mut self, t: DateTime<Utc>, v: f64) {
-        // 乱序数据直接丢弃，保证单调
-        if let Some((last_t, last_v)) = self.buf.back() {
-            if t < *last_t {
-                return;
+        self.append(t, Some(v));
+    }
+
+    /// 从 `t` 起没有数据。之后 [`at`](Self::at) 查这段时间返回 None，不会把中断前的旧值
+    /// 当成这段时间的值。`t` 可以早于最后一个点（中断是事后才发现的）：从最后一个点起算。
+    pub fn gap(&mut self, t: DateTime<Utc>) {
+        let t = self.buf.back().map_or(t, |(last, _)| t.max(*last));
+        self.append(t, None);
+    }
+
+    fn append(&mut self, t: DateTime<Utc>, v: Option<f64>) {
+        match self.buf.back() {
+            Some((last_t, last_v)) => {
+                // 乱序数据直接丢弃，保证单调
+                if t < *last_t {
+                    return;
+                }
+                // 与上一个状态相同：不存（`at` 返回“t 之前最后一个点”，重复值不增加信息）
+                let same = match (last_v, v) {
+                    (Some(a), Some(b)) => (a - b).abs() < 1e-12,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if same {
+                    return;
+                }
             }
-            // 与上一个值相同：不存（`at` 返回“t 之前最后一个点”，重复值不增加信息）
-            if (*last_v - v).abs() < 1e-12 {
-                return;
-            }
+            // 开头的“没有数据”没有意义
+            None if v.is_none() => return,
+            None => {}
         }
         self.buf.push_back((t, v));
         let cutoff = t - self.max_age;
@@ -455,33 +495,42 @@ impl SeriesBuffer {
         if !v.is_finite() || self.buf.front().is_some_and(|(t0, _)| *t0 <= t) {
             return;
         }
-        self.buf.push_front((t, v));
+        self.buf.push_front((t, Some(v)));
     }
 
-    /// 时刻 t 的值：t 之前（含）最后一个点。t 早于全部数据时返回 None。
+    /// 时刻 t 的值：t 之前（含）最后一个点。t 早于全部数据、或落在没有数据的时段里时返回 None。
     pub fn at(&self, t: DateTime<Utc>) -> Option<f64> {
         let idx = self.buf.partition_point(|(ts, _)| *ts <= t);
-        if idx == 0 {
-            None
-        } else {
-            Some(self.buf[idx - 1].1)
-        }
+        if idx == 0 { None } else { self.buf[idx - 1].1 }
     }
 
-    /// t 之后（含）的第一个点：锚定时刻还没有参考数据时（刚启动、刚重连），
+    /// t 之后（含）的第一个值：锚定时刻没有参考数据时（刚启动、断线期间），
     /// 用锚定之后第一次看到的参考价作基准，而不是每次都用“当前价”（那样漂移永远是 0）。
     pub fn first_after(&self, t: DateTime<Utc>) -> Option<f64> {
         let idx = self.buf.partition_point(|(ts, _)| *ts < t);
-        self.buf.get(idx).map(|(_, v)| *v)
+        self.buf.iter().skip(idx).find_map(|(_, v)| *v)
     }
 
-    /// 锚定时刻的参考价：优先 [`at`](Self::at)，其次 [`first_after`](Self::first_after)。
-    pub fn reference_at(&self, t: DateTime<Utc>) -> Option<f64> {
-        self.at(t).or_else(|| self.first_after(t))
+    /// 锚定时刻的参考价。
+    ///
+    /// 1. 当时有值：用它；
+    /// 2. 当时刚中断不久（不超过 `max_stale`，和“参考数据多久不更新算过期”同一个尺度）：
+    ///    中断前的值还算数。重连后的第一帧不能当基准（可能是被人推过的价格），几秒前确认过的价格可以；
+    /// 3. 中断已久、或者还从没有过数据：用之后第一个值。中断期间参考市场可能跟着赔率一起动了，
+    ///    拿中断前的旧价当基准会算出一大笔并不存在的漂移。
+    pub fn reference_at(&self, t: DateTime<Utc>, max_stale: Duration) -> Option<f64> {
+        let idx = self.buf.partition_point(|(ts, _)| *ts <= t);
+        let at = match idx.checked_sub(1).map(|i| self.buf[i]) {
+            Some((_, Some(v))) => Some(v),
+            Some((since, None)) if t - since <= max_stale && idx >= 2 => self.buf[idx - 2].1,
+            _ => None,
+        };
+        at.or_else(|| self.first_after(t))
     }
 
+    /// 最后一个值（跳过“没有数据”的标记）。
     pub fn last(&self) -> Option<(DateTime<Utc>, f64)> {
-        self.buf.back().copied()
+        self.buf.iter().rev().find_map(|(t, v)| v.map(|v| (*t, v)))
     }
 
     pub fn len(&self) -> usize {
@@ -694,7 +743,71 @@ mod tests {
         assert_eq!(s.last().unwrap().1, 0.60);
         // 锚定时刻早于全部数据：用锚定之后第一个点
         assert_eq!(s.first_after(ts(100)), Some(0.60));
-        assert_eq!(s.reference_at(ts(1)), Some(0.55));
+        assert_eq!(s.reference_at(ts(1), Duration::seconds(30)), Some(0.55));
+    }
+
+    /// 没有数据的时段不沿用之前的值：锚定时刻落在里面时，基准是恢复后的第一个值
+    #[test]
+    fn series_gaps_are_not_filled_with_the_last_value() {
+        let mut s = SeriesBuffer::new(Duration::hours(12));
+        s.gap(ts(0)); // 开头的中断没有意义
+        assert!(s.is_empty());
+        s.push(ts(10), 0.50);
+        s.gap(ts(100)); // 断线
+        s.gap(ts(150)); // 重复标记不占位置
+        assert_eq!(s.len(), 2);
+        s.push(ts(400), 0.62); // 恢复，价格已经变了
+        let stale = Duration::seconds(30);
+        assert_eq!(s.at(ts(50)), Some(0.50));
+        assert_eq!(s.at(ts(200)), None, "断线期间没有值");
+        assert_eq!(s.first_after(ts(200)), Some(0.62));
+        assert_eq!(
+            s.reference_at(ts(200), stale),
+            Some(0.62),
+            "断线已久：用恢复后的值"
+        );
+        assert_eq!(s.reference_at(ts(99), stale), Some(0.50));
+        // 刚断线不久（≤30 秒）：断线前确认过的价格还算数
+        assert_eq!(s.reference_at(ts(120), stale), Some(0.50));
+        assert_eq!(s.reference_at(ts(131), stale), Some(0.62));
+        assert_eq!(s.at(ts(500)), Some(0.62));
+        // 还在中断里、已经很久：既没有当时的值，也没有之后的值
+        s.gap(ts(600));
+        assert_eq!(s.reference_at(ts(700), stale), None);
+        assert_eq!(s.last(), Some((ts(400), 0.62)));
+        // 事后才发现的中断：时刻早于最后一个点时，从最后一个点起算
+        let mut late = SeriesBuffer::new(Duration::hours(12));
+        late.push(ts(0), 0.50);
+        late.push(ts(40), 0.51);
+        late.gap(ts(20));
+        assert_eq!(late.at(ts(30)), Some(0.50));
+        assert_eq!(late.at(ts(40)), None);
+        // 重启恢复的基准补在最前面
+        let mut r = SeriesBuffer::new(Duration::hours(12));
+        r.seed(ts(5), 0.40);
+        r.gap(ts(50));
+        r.push(ts(200), 0.41);
+        assert_eq!(r.reference_at(ts(5), stale), Some(0.40));
+        assert_eq!(r.reference_at(ts(100), stale), Some(0.41));
+    }
+
+    /// 断线是事后才发现的：中断时刻可以早于最后一条记录，不能被当成乱序丢掉
+    #[test]
+    fn time_median_gap_before_the_last_entry_still_ends_the_observation() {
+        let mut m = TimeMedian::new(Duration::seconds(20));
+        m.push(ts(0), 0.50);
+        m.gap(ts(30)); // 第一次断线
+        m.push(ts(100), 0.50); // 靠心跳恢复观察（心跳其实是 ts(95) 收到的）
+        assert!(m.is_observing());
+        // 之后再没有数据。事后发现断线：最后一次确认活着是 ts(95)，早于上面那条记录
+        m.gap(ts(95));
+        assert!(!m.is_observing(), "不能一直停在“观察中”");
+        // 补记的那次观察长度为 0，和第一次断线连成一段
+        assert_eq!(m.unobserved_since(), Some(ts(30)));
+        // 断线的两分钟不算观察到：恢复后的头几秒没有确认价
+        m.push(ts(220), 0.60);
+        assert_eq!(m.value(ts(225)), None);
+        assert_eq!(m.value(ts(232)), Some(0.60));
     }
 
     #[test]

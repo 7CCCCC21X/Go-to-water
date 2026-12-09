@@ -1084,11 +1084,20 @@ impl PredictRest {
 
     /// 按 id 撤单，并处理“整批 401”：官方说明一批里只要有一个 id 不属于我们，整批返回 401。
     /// 二分拆开，定位出坏 id（记入 `invalid`），其余照常撤掉。启动清残单、cancel-all、撤账本外挂单都用它。
-    pub async fn remove_orders_split(&self, ids: &[String]) -> Result<RemoveResult, RestError> {
+    /// `permits`：运行中传撤单名额，每个请求只在发出时占一个（等限流、拆批之间都不占）。
+    pub async fn remove_orders_split(
+        &self,
+        ids: &[String],
+        permits: Option<&Arc<Semaphore>>,
+    ) -> Result<RemoveResult, RestError> {
         let mut total = RemoveResult::default();
         let mut stack: Vec<Vec<String>> = ids.chunks(REMOVE_BATCH).map(|c| c.to_vec()).collect();
         while let Some(batch) = stack.pop() {
-            match self.remove_orders(&batch).await {
+            let result = match permits {
+                Some(p) => remove_paced(self, p, false, &batch).await,
+                None => self.remove_orders(&batch).await,
+            };
+            match result {
                 Ok(r) => total.merge(r),
                 Err(e) if e.status() == Some(401) && e.code() != "reauth_failed" => {
                     if batch.len() == 1 {
@@ -1776,13 +1785,19 @@ impl ExecState {
                 continue;
             }
             t.cancel_requested = true;
-            if matches!(t.state, TState::Open | TState::Cancelling) && !t.in_flight {
-                t.state = TState::Cancelling;
-                t.begin(now);
-                match &t.order_id {
-                    Some(id) => by_id.push((t.client_id, id.clone())),
-                    None => by_hash.push((t.client_id, t.hash.clone())),
-                }
+            if !matches!(t.state, TState::Open | TState::Cancelling) {
+                continue;
+            }
+            // 先标成“撤单中”再看有没有在途请求（和 on_cancel 一致）。有查询在途的单如果留在
+            // Open，查询回来看到 OPEN 时不会补发撤单，这张单就一直留在簿上
+            t.state = TState::Cancelling;
+            if t.in_flight {
+                continue;
+            }
+            t.begin(now);
+            match &t.order_id {
+                Some(id) => by_id.push((t.client_id, id.clone())),
+                None => by_hash.push((t.client_id, t.hash.clone())),
             }
         }
         let mut out = Vec::new();
@@ -2232,20 +2247,33 @@ impl ExecState {
             }
             // 只有交易所明确回 404 才会走到这里（格式不对的 200 是错误，见 PredictRest::order_by_hash）
             Ok(None) => match t.state {
-                TState::Unknown | TState::Placing if t.checks >= 3 => {
-                    let market = t.market.clone();
-                    self.forget(client_id);
-                    reports.push(ExecReport::Rejected {
-                        market,
-                        client_id,
-                        reason: "unknown_place_not_found: 下单结果未知，多次按 hash 查询都不存在，视为未下单".into(),
-                    });
-                }
                 TState::Unknown | TState::Placing => {
-                    t.schedule(now + Duration::seconds(3), NextAction::Query)
+                    // 要连续几次明确的 404 才当作没下成。不能按查询次数算：超时、5xx 的查询
+                    // 什么都没证明，两次超时之后的第一个 404（主从延迟时可能是假的）就会让
+                    // 引擎重新下单，原单变成账本外的孤儿
+                    t.not_found += 1;
+                    if t.not_found >= NOT_FOUND_CONFIRM {
+                        let market = t.market.clone();
+                        self.forget(client_id);
+                        reports.push(ExecReport::Rejected {
+                            market,
+                            client_id,
+                            reason: "unknown_place_not_found: 下单结果未知，多次按 hash 查询都不存在，视为未下单".into(),
+                        });
+                    } else {
+                        t.schedule(now + Duration::seconds(3), NextAction::Query);
+                    }
                 }
-                // 已结束的单查不到了：不用再看
-                TState::Final => self.forget(client_id),
+                // 已结束的单查不到了：观察期内也要连续几次才放手。撤单前已撮合的部分靠后面的
+                // 查询来记成交，单次假 404 就不看的话，这笔成交只能等余额核对报警
+                TState::Final => {
+                    t.not_found += 1;
+                    if t.not_found >= NOT_FOUND_CONFIRM || !t.watching(now, settle_watch) {
+                        self.forget(client_id);
+                    } else {
+                        t.schedule(now + Duration::seconds(5), NextAction::Query);
+                    }
+                }
                 TState::Settling => {
                     t.not_found += 1;
                     if t.not_found >= 5 && !t.faulted {
@@ -2588,16 +2616,12 @@ impl PredictExecutor {
             .open_orders()
             .await
             .map_err(|e| anyhow!("读取 Predict 挂单失败：{e}"))?;
-        let leftovers: Vec<String> = open
-            .iter()
-            .filter(|o| self.state.tokens.contains_key(&o.token_id))
-            .map(|o| o.id.clone())
-            .collect();
+        let leftovers = startup_leftovers(&open, &self.state.tokens);
         if !leftovers.is_empty() {
             warn!(n = leftovers.len(), "发现上次运行遗留的挂单，先全部撤掉");
             let r = self
                 .rest
-                .remove_orders_split(&leftovers)
+                .remove_orders_split(&leftovers, None)
                 .await
                 .map_err(|e| anyhow!("撤销遗留挂单失败：{e}"))?;
             if !r.rejected.is_empty() {
@@ -2610,9 +2634,13 @@ impl PredictExecutor {
             info!(
                 removed = r.removed.len(),
                 noop = r.noop.len(),
+                invalid = r.invalid.len(),
                 "遗留挂单已撤，等 {STARTUP_SETTLE_SECS} 秒让撤单前的成交结算完再读持仓"
             );
             tokio::time::sleep(std::time::Duration::from_secs(STARTUP_SETTLE_SECS)).await;
+            // 再读一次，确认真的清干净了。撤单返回 401 的 id（记在 invalid 里）并没有被撤掉；
+            // 带着它们启动的话，这些单不在本地账本里：成交了没人记账，也不计入风控
+            ensure_no_leftovers(&self.rest, &self.state.tokens, r.invalid.len()).await?;
         }
         // 持仓：链上余额为准，成本用 Predict 的平均买入价
         for id in &ids {
@@ -2823,11 +2851,7 @@ impl PredictExecutor {
                 let permits = cancel_permits.clone();
                 tokio::spawn(async move {
                     // 不在账本里的单：可能混着别的账户的 id，整批 401 时二分定位
-                    let result = {
-                        let _p = permits.acquire_owned().await;
-                        rest.remove_orders_split(&ids).await
-                    };
-                    match result {
+                    match rest.remove_orders_split(&ids, Some(&permits)).await {
                         Ok(r) => info!(
                             removed = r.removed.len(),
                             noop = r.noop.len(),
@@ -3110,6 +3134,37 @@ impl PredictExecutor {
 
 /// 运行中的撤单：每次尝试占一个撤单名额，被限流（429）时先**释放名额**再等窗口重置，
 /// 免得几个被限流的请求占满名额、把别的撤单也堵住。最多重试 2 次。
+/// 启动时要清掉的遗留挂单：我们管理的 token 上、当前账户的所有 OPEN 订单。
+pub fn startup_leftovers(open: &[VenueOrder], tokens: &HashMap<String, MarketId>) -> Vec<String> {
+    open.iter()
+        .filter(|o| tokens.contains_key(&o.token_id))
+        .map(|o| o.id.clone())
+        .collect()
+}
+
+/// 启动清残单之后的复查：我们管理的 token 上还有挂单就拒绝启动。
+/// `invalid`：刚才撤单时返回 401 的张数（只用于报错信息）。
+pub async fn ensure_no_leftovers(
+    rest: &PredictRest,
+    tokens: &HashMap<String, MarketId>,
+    invalid: usize,
+) -> Result<()> {
+    let open = rest
+        .open_orders()
+        .await
+        .map_err(|e| anyhow!("复查 Predict 挂单失败：{e}"))?;
+    let still = startup_leftovers(&open, tokens);
+    if !still.is_empty() {
+        bail!(
+            "还有 {} 张遗留挂单撤不掉（撤单返回 401 的有 {invalid} 张）：{}。\
+             请到 Predict 网页上手动撤掉，或运行 `prematch-mm cancel-all` 确认清空后再启动",
+            still.len(),
+            still.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
 async fn remove_paced(
     rest: &PredictRest,
     permits: &Arc<Semaphore>,
@@ -3153,7 +3208,7 @@ pub async fn cancel_all_open(
         .collect();
     let ids: Vec<String> = found.iter().map(|o| o.id.clone()).collect();
     let r = rest
-        .remove_orders_split(&ids)
+        .remove_orders_split(&ids, None)
         .await
         .map_err(|e| anyhow!("撤单失败：{e}"))?;
     Ok((found, r))
@@ -3606,6 +3661,110 @@ token_b = "222"
                 assert!(matches!(r[0], ExecReport::Rejected { .. }));
             }
         }
+    }
+
+    /// 全撤时有查询在途的单：查询回来看到它还在簿上，要补发撤单，不能就这么留在簿上
+    #[test]
+    fn cancel_all_reaches_orders_with_a_query_in_flight() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        // OPEN 列表里暂时没有它 → 按 hash 去查（在途）
+        let later = t0() + Duration::seconds(10);
+        s.on_open_orders(&[], later);
+        let acts = s.on_tick(later);
+        assert!(
+            matches!(acts.as_slice(), [IoAction::QueryHash { client_id: 1, .. }]),
+            "{acts:?}"
+        );
+        assert!(s.tracked[&1].in_flight);
+        // 这时全撤：不重复发请求，但要记住这张单要撤
+        assert!(s.on_cancel_all(None, later).is_empty());
+        // 查询回来：还在簿上 → 稍后补发撤单
+        let (r, a) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "OPEN"))), later);
+        assert!(r.is_empty() && a.is_empty(), "{r:?} {a:?}");
+        let acts = s.on_tick(later + Duration::seconds(2));
+        assert_eq!(
+            acts,
+            vec![IoAction::RemoveIds {
+                client_ids: vec![1],
+                ids: vec!["id1".into()]
+            }]
+        );
+    }
+
+    /// 下单结果未知：超时的查询什么都没证明，要连续几次明确的 404 才当作没下成
+    #[test]
+    fn unknown_place_needs_consecutive_404s_not_just_query_attempts() {
+        let mut s = st();
+        track(&mut s, 1, "0xaa");
+        s.on_placed(1, Err(RestError::Transport("timeout".into())), t0());
+        for i in 0..2 {
+            let (r, _) = s.on_order_status(
+                1,
+                Err(RestError::Transport("timeout".into())),
+                t0() + Duration::seconds(i),
+            );
+            assert!(r.is_empty());
+        }
+        // 两次超时之后的第一个 404：还不能下结论（可能是主从延迟）
+        let (r, _) = s.on_order_status(1, Ok(None), t0() + Duration::seconds(10));
+        assert!(r.is_empty(), "一次 404 不能当成未下单：{r:?}");
+        assert_eq!(s.tracked[&1].state, TState::Unknown);
+        // 后来查到它其实在簿上
+        let (r, _) = s.on_order_status(
+            1,
+            Ok(Some(vo("9", "0xaa", 0, "OPEN"))),
+            t0() + Duration::seconds(13),
+        );
+        assert!(matches!(&r[0], ExecReport::Accepted { .. }), "{r:?}");
+    }
+
+    /// 已撤的单在观察期内单次查不到不能就此放手：撤单前撮合的部分稍后结算，仍要记成交
+    #[test]
+    fn final_order_survives_a_single_404_and_reports_the_late_fill() {
+        let removed = |id: &str| {
+            Ok(RemoveResult {
+                removed: vec![id.into()],
+                ..Default::default()
+            })
+        };
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        s.on_cancel(1, "m", t0());
+        let (r, _) = s.on_removed(&[1], removed("id1"), t0());
+        assert!(has_cancelled(&r, 1));
+        // 3 秒后的第一次查询：404
+        let t = t0() + Duration::seconds(3);
+        assert!(matches!(
+            s.on_tick(t).as_slice(),
+            [IoAction::QueryHash { client_id: 1, .. }]
+        ));
+        s.on_order_status(1, Ok(None), t);
+        assert!(s.tracked.contains_key(&1), "单次 404 不能就此不看");
+        // 再查：撤单前其实成交了 20 股
+        let t = t + Duration::seconds(5);
+        assert!(matches!(
+            s.on_tick(t).as_slice(),
+            [IoAction::QueryHash { client_id: 1, .. }]
+        ));
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 20 * WEI, "CANCELLED"))), t);
+        assert!(
+            r.iter().any(|x| matches!(
+                x,
+                ExecReport::Fill { client_id: 1, shares, .. } if (*shares - 20.0).abs() < 1e-9
+            )),
+            "{r:?}"
+        );
+        // 连续几次都查不到才清理
+        let mut s = st();
+        placed(&mut s, 2, "0xbb");
+        s.on_cancel(2, "m", t0());
+        s.on_removed(&[2], removed("id2"), t0());
+        for i in 0..NOT_FOUND_CONFIRM as i64 {
+            assert!(s.tracked.contains_key(&2));
+            s.on_order_status(2, Ok(None), t0() + Duration::seconds(3 + 5 * i));
+        }
+        assert!(s.tracked.is_empty());
     }
 
     #[test]
@@ -4122,7 +4281,7 @@ token_b = "222"
         let mut ids: Vec<String> = (0..7).map(|i| format!("ok{i}")).collect();
         ids.insert(3, "bad1".into());
         ids.push("bad2".into());
-        let r = rest.remove_orders_split(&ids).await.unwrap();
+        let r = rest.remove_orders_split(&ids, None).await.unwrap();
         let mut removed = r.removed.clone();
         removed.sort();
         assert_eq!(
@@ -4133,8 +4292,51 @@ token_b = "222"
         invalid.sort();
         assert_eq!(invalid, vec!["bad1".to_string(), "bad2".to_string()]);
         // 全是好 id：一次搞定
-        let r = rest.remove_orders_split(&ids[..2]).await.unwrap();
+        let r = rest.remove_orders_split(&ids[..2], None).await.unwrap();
         assert_eq!(r.removed.len(), 2);
         assert!(r.invalid.is_empty());
+    }
+
+    /// 启动清残单后复查：我们的 token 上还有挂单（例如撤单 401 没撤掉）就拒绝启动
+    #[tokio::test]
+    async fn startup_refuses_to_continue_with_leftover_orders_still_open() {
+        fn handler(_body: &str) -> (u16, String) {
+            let order = |id: &str, token: &str| {
+                serde_json::json!({
+                    "id": id,
+                    "order": {"hash": format!("0x{id}"), "tokenId": token},
+                    "amount": "1000000000000000000",
+                    "amountFilled": "0",
+                    "status": "OPEN"
+                })
+            };
+            (
+                200,
+                serde_json::json!({
+                    "success": true,
+                    "data": [order("77", "111"), order("88", "999")]
+                })
+                .to_string(),
+            )
+        }
+        let base = mock_http(handler).await;
+        let cfg = PredictConfig {
+            base_url: base,
+            use_jwt: false,
+            api_key_env: "PREMATCH_TEST_NO_SUCH_KEY".into(),
+            ..Default::default()
+        };
+        let rest = PredictRest::new(cfg, None).unwrap();
+        // 111 是我们管理的 token：还挂着 → 不能启动，报错里带订单 id
+        let ours: HashMap<String, MarketId> = [("111".to_string(), "m".to_string())].into();
+        let err = ensure_no_leftovers(&rest, &ours, 1).await.unwrap_err();
+        assert!(err.to_string().contains("77"), "{err}");
+        assert!(
+            !err.to_string().contains("88"),
+            "别的 token 上的单不归我们管：{err}"
+        );
+        // 我们的 token 上没有挂单：通过
+        let other: HashMap<String, MarketId> = [("222".to_string(), "m".to_string())].into();
+        ensure_no_leftovers(&rest, &other, 0).await.unwrap();
     }
 }

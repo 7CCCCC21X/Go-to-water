@@ -221,8 +221,14 @@ pub struct RiskView {
     /// 不扣本市场自己的挂单：否则挂上去的单会因为“占了自己的额度”被撤掉，撤完又挂。
     pub collateral_room: f64,
     /// 可以直接卖出（不占 USDT）的持仓股数（`allow_sell_inventory = false` 时为 0）。
+    /// 是总持仓，不扣自己在簿上的卖单：那张单就是这一侧的目标本身，扣掉会让它被判成“超额”，
+    /// 撤完又挂、循环不停。
     pub sellable_a: f64,
     pub sellable_b: f64,
+    /// 同侧撤单后仍可能成交的股数（撤单前已撮合、还没结算的部分，见 [`RiskView::with_pending`]）：
+    /// 按“已经成交”从净仓余量和减仓额度里扣掉。
+    pub pending_bid: f64,
+    pub pending_ask: f64,
 }
 
 impl RiskView {
@@ -236,6 +242,8 @@ impl RiskView {
             collateral_room: f64::INFINITY,
             sellable_a: 0.0,
             sellable_b: 0.0,
+            pending_bid: 0.0,
+            pending_ask: 0.0,
         }
     }
 
@@ -257,6 +265,8 @@ impl RiskView {
             collateral_room,
             sellable_a: 0.0,
             sellable_b: 0.0,
+            pending_bid: 0.0,
+            pending_ask: 0.0,
         }
     }
 
@@ -267,13 +277,55 @@ impl RiskView {
         self
     }
 
-    /// 这一侧挂 `size` 股能否整单用“卖出持仓”实现（不占 USDT）。
-    pub fn sells(&self, side: QuoteSide, size: f64) -> bool {
-        let s = match side {
+    /// 撤单后仍可能成交的量（撤单前已撮合、还没结算的部分）：按“已经成交”从**同侧**额度里扣。
+    /// 买单一侧成交只会让“B 赢”多亏 `bid_cost`（Σ 价格 × 股数），卖单一侧只会让“A 赢”多亏
+    /// `ask_cost`（Σ (1 − 价格) × 股数）。另一侧不因此放宽：这些单也可能根本没成交。
+    /// 不这样扣的话，撤掉一张单立刻再挂一张，两张都成交就会超过单场上限、或者减仓减过头变成反手。
+    pub fn with_pending(
+        mut self,
+        bid_shares: f64,
+        bid_cost: f64,
+        ask_shares: f64,
+        ask_cost: f64,
+    ) -> Self {
+        self.pnl_if_b -= bid_cost.max(0.0);
+        self.pnl_if_a -= ask_cost.max(0.0);
+        self.pending_bid = bid_shares.max(0.0);
+        self.pending_ask = ask_shares.max(0.0);
+        self
+    }
+
+    fn sellable(&self, side: QuoteSide) -> f64 {
+        match side {
             QuoteSide::Bid => self.sellable_b,
             QuoteSide::Ask => self.sellable_a,
-        };
-        size > 0.0 && size <= s + 1e-9
+        }
+    }
+
+    fn pending(&self, side: QuoteSide) -> f64 {
+        match side {
+            QuoteSide::Bid => self.pending_bid,
+            QuoteSide::Ask => self.pending_ask,
+        }
+    }
+
+    /// 这一侧挂 `size` 股能否整单用“卖出持仓”实现（不占 USDT）。
+    pub fn sells(&self, side: QuoteSide, size: f64) -> bool {
+        size > 0.0 && size <= self.sellable(side) + 1e-9
+    }
+
+    /// 净仓上限 `max_net` 之内，这一侧还能再加多少股（同侧可能已成交的量按已成交算）。
+    pub fn net_room(&self, side: QuoteSide, max_net: f64) -> f64 {
+        (max_net - side.sign() * self.net - self.pending(side)).max(0.0)
+    }
+
+    /// 这一侧最多能减多少股而不反手（同侧可能已成交的量按已成交算）；不是减仓方向时为 0。
+    pub fn reducible(&self, side: QuoteSide) -> f64 {
+        if self.is_reducing(side) {
+            (self.net.abs() - self.pending(side)).max(0.0)
+        } else {
+            0.0
+        }
     }
 
     pub fn is_reducing(&self, side: QuoteSide) -> bool {
@@ -283,39 +335,62 @@ impl RiskView {
         }
     }
 
-    /// 按实际挂单价格 `price`（A 计价），该方向最多还能挂多少股。
-    /// Bid 每股使“B 赢”亏损增加 price；Ask（买 B @ 1−price）每股使“A 赢”亏损增加 1−price。
-    pub fn cap(&self, side: QuoteSide, price: f64) -> f64 {
-        let cost = match side {
+    /// 每股让“另一种结果”多亏多少（也是买入时每股占用的 USDT）。
+    fn unit_cost(side: QuoteSide, price: f64) -> f64 {
+        match side {
             QuoteSide::Bid => price,
             QuoteSide::Ask => 1.0 - price,
         }
-        .max(1e-6);
+        .max(1e-6)
+    }
+
+    /// 只看亏损额度（不看 USDT 和可卖持仓）：该方向最多还能挂多少股。
+    fn loss_cap(&self, side: QuoteSide, cost: f64) -> f64 {
         let other_pnl = match side {
             QuoteSide::Bid => self.pnl_if_b,
             QuoteSide::Ask => self.pnl_if_a,
         };
         let by_loss = ((self.event_limit + other_pnl) / cost).max(0.0);
-        let by_collateral = (self.collateral_room / cost).max(0.0);
-        let net_abs = self.net.abs();
-        let risk_cap = if self.is_reducing(side) {
+        if self.is_reducing(side) {
             // 减仓到 0 永远不会增加最坏亏损；超限时只许减到 0，不许反手
+            let reducible = self.reducible(side);
             if self.over_limit {
-                net_abs
+                reducible
             } else {
-                by_loss.max(net_abs)
+                by_loss.max(reducible)
             }
         } else if self.over_limit {
             0.0
         } else {
             by_loss
-        };
+        }
+    }
+
+    /// 按实际挂单价格 `price`（A 计价），该方向最多还能挂多少股。
+    /// Bid 每股使“B 赢”亏损增加 price；Ask（买 B @ 1−price）每股使“A 赢”亏损增加 1−price。
+    /// 买入和卖出持仓两种执行方式里取较大的：定目标数量时用（具体用哪种由数量和可卖持仓决定）。
+    pub fn cap(&self, side: QuoteSide, price: f64) -> f64 {
+        let cost = Self::unit_cost(side, price);
+        let risk_cap = self.loss_cap(side, cost);
+        let by_collateral = (self.collateral_room / cost).max(0.0);
         // 买入要占 USDT；整单卖出手上的持仓不占 USDT（USDT 用光时也能卖仓）
-        let sellable = match side {
-            QuoteSide::Bid => self.sellable_b,
-            QuoteSide::Ask => self.sellable_a,
-        };
-        risk_cap.min(by_collateral).max(risk_cap.min(sellable))
+        risk_cap
+            .min(by_collateral)
+            .max(risk_cap.min(self.sellable(side)))
+    }
+
+    /// 同 [`RiskView::cap`]，但只按这张单**实际的**执行方式算：买入看 USDT，卖出持仓看可卖持仓。
+    /// 核对已经在簿上的单用它。用 `cap` 的话，一张 USDT 已经不够的买单会因为“改成卖出持仓
+    /// 也挂得下”被留在簿上，成交时链上结算失败。
+    pub fn cap_for(&self, exec: Execution, price: f64) -> f64 {
+        let side = exec.side();
+        let cost = Self::unit_cost(side, price);
+        let risk_cap = self.loss_cap(side, cost);
+        if exec.is_buy() {
+            risk_cap.min((self.collateral_room / cost).max(0.0))
+        } else {
+            risk_cap.min(self.sellable(side))
+        }
     }
 }
 
@@ -381,6 +456,55 @@ mod tests {
         let back = Position::rebuilt(r.a, r.b, r.basis_a, r.basis_b, r.realized());
         assert!(close(back.cash, r.cash));
         assert!(close(back.pnl_if_a_wins(), r.pnl_if_a_wins()));
+    }
+
+    /// 核对簿上的单要按它实际的执行方式：买单看 USDT，卖出持仓的单看可卖持仓，不能互相顶替
+    #[test]
+    fn cap_for_checks_the_orders_own_execution() {
+        let mut pos = Position::default();
+        pos.apply(Execution::BuyA, 0.5, 60.0, 0.0);
+        // USDT 只剩 5 美元，手上有 60 股 A 可卖
+        let r = RiskView::new(&pos, 150.0, 1000.0, 0.0, 5.0).with_sellable(60.0, 0.0);
+        // 定目标数量时两种方式取较大的：卖侧可以整单卖出 60 股
+        assert!(close(r.cap(QuoteSide::Ask, 0.55), 60.0));
+        assert!(close(r.cap_for(Execution::SellA, 0.55), 60.0));
+        // 但一张“买 B”的旧单只能按 USDT 算：5 美元 / 0.45
+        assert!(close(r.cap_for(Execution::BuyB, 0.55), 5.0 / (1.0 - 0.55)));
+        // 买侧没有 B 可卖：只能买入，卖出持仓的额度是 0
+        assert!(close(r.cap_for(Execution::BuyA, 0.47), 5.0 / 0.47));
+        assert!(close(r.cap_for(Execution::SellB, 0.47), 0.0));
+    }
+
+    /// 刚撤掉、仍可能成交的单占用同侧的额度：亏损上限、净仓余量、减仓量都按“已成交”算
+    #[test]
+    fn pending_cancelled_orders_use_up_their_own_sides_room() {
+        // 空仓，单场上限 30：买单 @0.47 最多 63.8 股
+        let r = RiskView::new(&Position::default(), 30.0, 1000.0, 0.0, f64::INFINITY);
+        assert!(close(r.cap(QuoteSide::Bid, 0.47), 30.0 / 0.47));
+        // 刚撤掉一张 50 股 @0.47 的买单：同侧只剩 6.5 美元的额度；卖侧不受影响也不放宽
+        let p = r.with_pending(50.0, 23.5, 0.0, 0.0);
+        assert!(close(p.cap(QuoteSide::Bid, 0.47), 6.5 / 0.47));
+        assert!(close(
+            p.cap(QuoteSide::Ask, 0.53),
+            r.cap(QuoteSide::Ask, 0.53)
+        ));
+        assert!(close(p.net_room(QuoteSide::Bid, 300.0), 250.0));
+        assert!(close(p.net_room(QuoteSide::Ask, 300.0), 300.0));
+
+        // 多 50 股且已超限：只许减仓到 0。刚撤掉的 50 股卖单可能已经成交 → 再挂就会反手
+        let mut long = Position::default();
+        long.apply(Execution::BuyA, 0.5, 50.0, 0.0);
+        let r = RiskView::new(&long, 20.0, 1000.0, 0.0, f64::INFINITY);
+        assert!(r.over_limit);
+        assert!(close(r.cap(QuoteSide::Ask, 0.55), 50.0));
+        let p = r.with_pending(0.0, 0.0, 50.0, 22.5);
+        assert!(close(p.reducible(QuoteSide::Ask), 0.0));
+        assert!(close(p.cap(QuoteSide::Ask, 0.55), 0.0));
+        // 只撤掉 20 股的话还能减 30 股
+        let p = r.with_pending(0.0, 0.0, 20.0, 9.0);
+        assert!(close(p.cap(QuoteSide::Ask, 0.55), 30.0));
+        // 不是减仓方向时没有“可减”的量
+        assert!(close(p.reducible(QuoteSide::Bid), 0.0));
     }
 
     #[test]

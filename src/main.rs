@@ -16,7 +16,8 @@
 //! （整段配置内容，云平台用），都没有就读 `./config.toml`。`--live` / `--dry-run` 也可以用
 //! `PREMATCH_LIVE=true` / `PREMATCH_DRY_RUN=true`。日志格式见 `LOG_FORMAT`（text / json）。
 //!
-//! 退出码：0 正常；1 出错；2 退出时仍有未确认撤销的挂单（需要人工检查）。
+//! 退出码：0 正常；1 出错；2 命令行参数错误；10 退出时仍有未确认撤销的挂单（需要人工检查；
+//! `cancel-all` 有暂时撤不掉的单时也是 10）。
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -32,7 +33,7 @@ use prematch_mm::pricing::devig::{DevigMethod, devig};
 use prematch_mm::risk::{Position, RiskView};
 use prematch_mm::state::{self, StateStore};
 use prematch_mm::strategy::quoter::{Decision, QuoteInputs, Quoter, QuoterConfig};
-use prematch_mm::strategy::schedule::{ScheduleConfig, format_duration, parse_duration};
+use prematch_mm::strategy::schedule::{Phase, ScheduleConfig, format_duration, parse_duration};
 use prematch_mm::types::{Level, Top};
 use prematch_mm::venue::VenueCommand;
 use prematch_mm::venue::paper::PaperVenue;
@@ -77,9 +78,9 @@ enum Cmd {
         /// 或者直接给赔率：名字=赔率A,赔率B，可重复，例如 --book pinnacle=1.24,4.40
         #[arg(long = "book")]
         books: Vec<String>,
-        /// 用 --book 时的去水方法
-        #[arg(long, value_enum, default_value = "power")]
-        method: DevigMethod,
+        /// 用 --book 时的去水方法（默认 power；带 --config 时默认用配置里 [consensus] 的）
+        #[arg(long, value_enum)]
+        method: Option<DevigMethod>,
         /// 各家去水概率的离散度：0.01 或 1¢（用 --book 时自动算）
         #[arg(long, default_value = "0.01")]
         dispersion: String,
@@ -97,7 +98,7 @@ enum Cmd {
         /// 时间表：esports / traditional（或配置文件里的名字）
         #[arg(long, default_value = "esports")]
         schedule: String,
-        /// 可选：从配置文件读取 [quoter] 和时间表
+        /// 可选：从配置文件读取 [quoter]、[consensus] 和时间表
         #[arg(long)]
         config: Option<PathBuf>,
     },
@@ -262,7 +263,11 @@ fn cmd_devig(odds: Option<String>, books: Vec<String>, method: DevigMethod) -> R
         println!("\n提示：比例去水在强弱悬殊时高估冷门；二路盘 Shin 与加法完全相同。");
     }
     if !books.is_empty() {
-        books_consensus(&books, method)?;
+        let cfg = ConsensusConfig {
+            method,
+            ..Default::default()
+        };
+        books_consensus(&books, &cfg)?;
     }
     Ok(())
 }
@@ -291,16 +296,21 @@ fn parse_books(books: &[String], now: chrono::DateTime<Utc>) -> Result<Vec<BookQ
     Ok(quotes)
 }
 
-/// 多家赔率 → 去水表 + 公允价（打印），返回公允价。
-fn books_consensus(books: &[String], method: DevigMethod) -> Result<FairValue> {
-    let now = Utc::now();
+/// 多家赔率 → 公允价（不打印）。
+fn books_fair(
+    books: &[String],
+    cfg: &ConsensusConfig,
+    now: chrono::DateTime<Utc>,
+) -> Result<FairValue> {
     let quotes = parse_books(books, now)?;
-    let cfg = ConsensusConfig {
-        method,
-        ..Default::default()
-    };
-    let fv = consensus(&quotes, &cfg, now, None)
-        .context("没有可用的报价（抽水/偏离过滤后为空，或来源之间分歧太大、没有多数）")?;
+    consensus(&quotes, cfg, now, None)
+        .context("没有可用的报价（抽水/偏离过滤后为空，或来源之间分歧太大、没有多数）")
+}
+
+/// 多家赔率 → 去水表 + 公允价（打印），返回公允价。
+fn books_consensus(books: &[String], cfg: &ConsensusConfig) -> Result<FairValue> {
+    let method = cfg.method;
+    let fv = books_fair(books, cfg, Utc::now())?;
     println!(
         "{:<16}{:>10}{:>10}{:>8}  备注",
         "公司", "A 概率", "抽水", "权重"
@@ -388,12 +398,85 @@ fn parse_dispersion(s: &str) -> Result<f64> {
 struct QuoteArgs {
     fair: Option<String>,
     books: Vec<String>,
-    method: DevigMethod,
+    method: Option<DevigMethod>,
     dispersion: String,
     tts: String,
     net: f64,
     best_bid: Option<f64>,
     best_ask: Option<f64>,
+}
+
+/// `quote` 命令用的公允价，以及它是不是“假定有锐庄锚”。
+///
+/// 用 `--book` 时原样用共识的结果：锚里有没有锐庄、用了几家都要带上（报价器据此加宽；
+/// 以前这里写死成“有锐庄”，只给软庄赔率时算出来的价差比引擎窄）。
+/// 直接给 `--fair` 时没有这些信息，按有锐庄锚算，由调用方在输出里说明。
+fn quote_fair(
+    fair: Option<&str>,
+    books: &[String],
+    dispersion: &str,
+    ccfg: &ConsensusConfig,
+    now: chrono::DateTime<Utc>,
+) -> Result<(FairValue, bool)> {
+    match (fair, books.is_empty()) {
+        (Some(f), true) => Ok((
+            FairValue {
+                p: parse_prob(f, "--fair")?,
+                anchored: true,
+                n_used: 1,
+                dispersion: parse_dispersion(dispersion)?,
+                as_of: now,
+                fingerprint: 0,
+                books: vec![],
+            },
+            true,
+        )),
+        (None, false) => {
+            let fv = books_consensus(books, ccfg)?;
+            println!();
+            Ok((fv, false))
+        }
+        (None, true) => {
+            bail!("请给 --fair 0.796（或 79.6%），或者用 --book 名字=赔率A,赔率B 直接给赔率")
+        }
+        (Some(_), false) => bail!("--fair 和 --book 只能给一个"),
+    }
+}
+
+/// `quote` 命令的报价决定：和引擎用同一个报价器，只是没有参考市场、没有风控额度。
+fn quote_decision(
+    fv: FairValue,
+    qcfg: QuoterConfig,
+    phase: Phase,
+    now: chrono::DateTime<Utc>,
+    net: f64,
+    best_bid: Option<f64>,
+    best_ask: Option<f64>,
+) -> Decision {
+    let mut q = Quoter::new(qcfg);
+    let mut pos = Position::default();
+    if net > 0.0 {
+        pos.a = net;
+    } else {
+        pos.b = -net;
+    }
+    let venue = Top {
+        bid: best_bid.map(|price| Level { price, size: 1.0 }),
+        ask: best_ask.map(|price| Level { price, size: 1.0 }),
+    };
+    q.decide(&QuoteInputs {
+        now,
+        phase,
+        blackout: None,
+        fair: Some(fv),
+        anchor_seq: 1,
+        refs: vec![],
+        venue_raw: venue,
+        venue_top: venue,
+        risk: RiskView::unlimited(&pos),
+        toxicity_penalty: 0.0,
+        alarm: None,
+    })
 }
 
 fn cmd_quote(args: QuoteArgs, schedule: String, config: Option<PathBuf>) -> Result<()> {
@@ -422,20 +505,7 @@ fn cmd_quote(args: QuoteArgs, schedule: String, config: Option<PathBuf>) -> Resu
     {
         bail!("--best-bid {b} 不低于 --best-ask {a}：盘口倒挂，请检查");
     }
-    let (fair, dispersion) = match (fair, books.is_empty()) {
-        (Some(f), true) => (parse_prob(&f, "--fair")?, parse_dispersion(&dispersion)?),
-        (None, false) => {
-            let fv = books_consensus(&books, method)?;
-            println!();
-            (fv.p, fv.dispersion)
-        }
-        (None, true) => {
-            bail!("请给 --fair 0.796（或 79.6%），或者用 --book 名字=赔率A,赔率B 直接给赔率")
-        }
-        (Some(_), false) => unreachable!("clap 已保证 --fair 与 --book 不同时出现"),
-    };
-    let now = Utc::now();
-    let (qcfg, sched) = match config {
+    let (qcfg, ccfg, sched) = match config {
         Some(p) => {
             let c = AppConfig::load(&p)?;
             let s = c
@@ -443,10 +513,11 @@ fn cmd_quote(args: QuoteArgs, schedule: String, config: Option<PathBuf>) -> Resu
                 .get(&schedule)
                 .cloned()
                 .with_context(|| format!("配置里没有时间表 {schedule}"))?;
-            (c.quoter, s)
+            (c.quoter, c.consensus, s)
         }
         None => (
             QuoterConfig::default(),
+            ConsensusConfig::default(),
             match schedule.as_str() {
                 "esports" => ScheduleConfig::esports_default(),
                 "traditional" => ScheduleConfig::traditional_default(),
@@ -456,46 +527,23 @@ fn cmd_quote(args: QuoteArgs, schedule: String, config: Option<PathBuf>) -> Resu
             },
         ),
     };
+    let now = Utc::now();
+    let ccfg = ConsensusConfig {
+        method: method.unwrap_or(ccfg.method),
+        ..ccfg
+    };
+    let (fv, assumed_sharp) = quote_fair(fair.as_deref(), &books, &dispersion, &ccfg, now)?;
+    let unanchored_extra = qcfg.unanchored_extra;
     let start = now + parse_duration(&tts).map_err(anyhow::Error::msg)?;
     let phase = sched.phase(start, now);
-    let mut q = Quoter::new(qcfg);
-    let mut pos = Position::default();
-    if net > 0.0 {
-        pos.a = net;
-    } else {
-        pos.b = -net;
-    }
-    let venue = Top {
-        bid: best_bid.map(|price| Level { price, size: 1.0 }),
-        ask: best_ask.map(|price| Level { price, size: 1.0 }),
-    };
-    let inputs = QuoteInputs {
-        now,
-        phase,
-        blackout: None,
-        fair: Some(FairValue {
-            p: fair,
-            anchored: true,
-            n_used: 2,
-            dispersion,
-            as_of: now,
-            fingerprint: 0,
-            books: vec![],
-        }),
-        anchor_seq: 1,
-        refs: vec![],
-        venue_raw: venue,
-        venue_top: venue,
-        risk: RiskView::unlimited(&pos),
-        toxicity_penalty: 0.0,
-        alarm: None,
-    };
+    let anchored = fv.anchored;
+    let decision = quote_decision(fv, qcfg, phase, now, net, best_bid, best_ask);
     println!(
         "阶段：{}（距开赛 {}）",
         phase.label(),
         format_duration(start - now)
     );
-    match q.decide(&inputs) {
+    match decision {
         Decision::CancelAll { reason, .. } => println!("不挂单：{reason}"),
         Decision::Quote(p) => {
             println!(
@@ -504,6 +552,17 @@ fn cmd_quote(args: QuoteArgs, schedule: String, config: Option<PathBuf>) -> Resu
                 p.reservation,
                 p.half_spread * 100.0
             );
+            if assumed_sharp && unanchored_extra > 0.0 {
+                println!(
+                    "  · 直接给 --fair 时按“锚里有锐庄（Pinnacle 等）”算；只有软庄时引擎会把半价差再加宽 {:.1}¢（用 --book 给赔率会自动判断）",
+                    unanchored_extra * 100.0
+                );
+            } else if !anchored && unanchored_extra > 0.0 {
+                println!(
+                    "  · 这些赔率里没有锐庄：半价差已按引擎的规则加宽 {:.1}¢",
+                    unanchored_extra * 100.0
+                );
+            }
             let mut locked = 0.0;
             match p.bid {
                 Some(l) => {
@@ -653,21 +712,22 @@ async fn cmd_discover(
         "开赛 (UTC)", "游戏", "等级", "流动性", "对阵"
     );
     for c in &list {
-        let teams = format!(
+        // 名字来自 Polymarket：只显示成一行（换行、控制字符不进终端）
+        let teams = discover::one_line(&format!(
             "{} vs {}{}",
             c.outcome_a,
             c.outcome_b,
             c.best_of.map_or(String::new(), |b| format!(" (BO{b})"))
-        );
+        ));
         println!(
             "{:<17} {:<6} {:<4} {:>8}  {:<44} {} | {}{}",
             c.start.format("%m-%d %H:%M"),
-            c.game,
+            discover::one_line(&c.game),
             c.meta.tier.map_or("-".into(), |t| t.to_string()),
             c.liquidity.map_or("-".into(), |l| format!("${l:.0}")),
             teams,
-            c.meta.label().unwrap_or_else(|| "-".into()),
-            c.slug,
+            discover::one_line(&c.meta.label().unwrap_or_else(|| "-".into())),
+            discover::one_line(&c.slug),
             if configured.contains(&c.slug) {
                 "  ✓ 已配置"
             } else {
@@ -691,6 +751,18 @@ fn env_set(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.trim().is_empty())
 }
 
+/// 读开关型环境变量（和 `run` 的 `--live` / `--dry-run` 同一套写法）；没设 = false，写错报错。
+fn env_switch(name: &str) -> Result<bool> {
+    switch_value(name, std::env::var(name).ok().as_deref())
+}
+
+fn switch_value(name: &str, value: Option<&str>) -> Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(v) => parse_switch(v).map_err(|e| anyhow::anyhow!("{name} {e}")),
+    }
+}
+
 /// 上线前体检。只读：不签名、不下单；`--fetch` 时会联网读 Predict / Polymarket 的市场信息。
 async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<()> {
     let cfg = load_config(path)?;
@@ -698,18 +770,8 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
     let mut issues: Vec<String> = cfg.lint();
 
     // —— 运行环境 ——
-    let live_env = std::env::var("PREMATCH_LIVE")
-        .ok()
-        .map(|v| parse_switch(&v))
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("PREMATCH_LIVE {e}"))?
-        .unwrap_or(false);
-    let dry_env = std::env::var("PREMATCH_DRY_RUN")
-        .ok()
-        .map(|v| parse_switch(&v))
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("PREMATCH_DRY_RUN {e}"))?
-        .unwrap_or(false);
+    let live_env = env_switch("PREMATCH_LIVE")?;
+    let dry_env = env_switch("PREMATCH_DRY_RUN")?;
     let is_live = cfg.engine.mode == Mode::Live;
     let mode = match (is_live, live_env, dry_env) {
         (false, true, _) => {
@@ -1069,10 +1131,7 @@ async fn check_fetch(cfg: &AppConfig, now: chrono::DateTime<Utc>, issues: &mut V
         }
         if cfg.polymarket.enabled
             && let Some(pm) = &m.polymarket
-            && let Some(slug) = pm
-                .slug
-                .as_deref()
-                .filter(|s| !prematch_mm::config::is_placeholder(s))
+            && let Some(slug) = pm.slug_filled()
         {
             match polymarket::fetch_gamma_market(&cfg.polymarket, slug).await {
                 Err(e) => {
@@ -1101,7 +1160,8 @@ async fn check_fetch(cfg: &AppConfig, now: chrono::DateTime<Utc>, issues: &mut V
                     );
                     match g.token_for(&name_a) {
                         Some(t) => {
-                            if pm.token_a.as_deref().is_some_and(|x| x.trim() != t) {
+                            // 占位符 / 格式不对的 token_a 运行时会被忽略、改用 slug，这里也按没填算
+                            if pm.token().is_some_and(|x| x != t) {
                                 println!("  ✗ polymarket.token_a 与 Gamma 不一致，应为 \"{t}\"");
                                 issues
                                     .push(format!("{}：polymarket.token_a 与 Gamma 不一致", m.id));
@@ -1334,9 +1394,20 @@ const EXIT_ORDERS_LEFT: i32 = 10;
 
 /// 运维命令要操作的状态文件（按模式）。
 fn cli_state_path(cfg: &AppConfig, mode: Option<String>) -> Result<(PathBuf, String)> {
+    state_path_for(cfg, mode, env_switch("PREMATCH_DRY_RUN")?)
+}
+
+/// `dry_env`：环境里是否设了 PREMATCH_DRY_RUN。没写 `--mode` 时和 `run` 看同一个开关：
+/// 运行中的程序如果是 dry-run，用的是 dry-run 的状态文件，请求写到实盘文件旁边它收不到。
+fn state_path_for(
+    cfg: &AppConfig,
+    mode: Option<String>,
+    dry_env: bool,
+) -> Result<(PathBuf, String)> {
     let mode = match mode.as_deref().map(str::trim) {
         Some(m @ ("live" | "paper" | "dry_run")) => m.to_string(),
         Some(other) => bail!("--mode 只能是 live / paper / dry_run，收到 {other:?}"),
+        None if cfg.engine.mode == Mode::Live && dry_env => "dry_run".into(),
         None if cfg.engine.mode == Mode::Live => "live".into(),
         None => "paper".into(),
     };
@@ -1638,10 +1709,10 @@ async fn cmd_run(
         let resolve = async {
             for m in cfg.active_markets() {
                 let Some(p) = &m.polymarket else { continue };
-                let token = match (&p.token_a, &p.slug) {
-                    (Some(t), _) => Some(t.trim().to_string()),
-                    // 占位符 slug（还没填）：check 已经提示过，不去查 Gamma，也不后台重试
-                    (None, Some(slug)) if prematch_mm::config::is_placeholder(slug) => None,
+                // 占位符（还没填）的 token_a / slug 都按没填算：check 已经提示过，
+                // 不拿去订阅、不去查 Gamma，也不后台重试
+                let token = match (p.token(), p.slug_filled()) {
+                    (Some(t), _) => Some(t.to_string()),
                     (None, Some(slug)) => {
                         let name = p
                             .outcome_a_name
@@ -1683,7 +1754,7 @@ async fn cmd_run(
                                 tokio::spawn(polymarket::resolve_later(
                                     cfg.polymarket.clone(),
                                     m.id.clone(),
-                                    slug.clone(),
+                                    slug.to_string(),
                                     name,
                                     ev_tx.clone(),
                                     sub_tx.clone(),
@@ -1694,10 +1765,8 @@ async fn cmd_run(
                     }
                     (None, None) => None,
                 };
-                if let Some(slug) = &p.slug
-                    && !prematch_mm::config::is_placeholder(slug)
-                {
-                    slugs.push((m.id.clone(), slug.clone()));
+                if let Some(slug) = p.slug_filled() {
+                    slugs.push((m.id.clone(), slug.to_string()));
                 }
                 if let Some(token_a) = token {
                     subs.push(polymarket::PolySub {
@@ -2198,6 +2267,85 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), sig)
             .await
             .expect("启动阶段收到的 SIGTERM 应该在主循环里被看到");
+    }
+
+    /// `quote --book` 只给软庄赔率：和引擎一样要加宽（以前写死成“有锐庄锚”，半价差少了 1¢）
+    #[test]
+    fn quote_from_soft_books_only_is_widened_like_the_engine_would() {
+        let now = Utc::now();
+        let ccfg = ConsensusConfig::default();
+        let books = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let from_books = |v: &[&str]| quote_fair(None, &books(v), "0.01", &ccfg, now).unwrap();
+        let (soft, assumed) = from_books(&["ggbet=1.25,3.9", "betway=1.26,3.8"]);
+        assert!(!soft.anchored, "两家都是软庄");
+        assert!(!assumed);
+        assert_eq!(soft.n_used, 2);
+        let (sharp, _) = from_books(&["pinnacle=1.25,3.9", "betway=1.26,3.8"]);
+        assert!(sharp.anchored);
+        // 直接给公允价：没有赔率可看，按有锐庄算，并标记出来让输出里说明
+        let (given, assumed) = quote_fair(Some("78%"), &[], "0.5¢", &ccfg, now).unwrap();
+        assert!(given.anchored && assumed);
+        assert!((given.p - 0.78).abs() < 1e-12 && (given.dispersion - 0.005).abs() < 1e-12);
+        let qcfg = QuoterConfig::default();
+        let extra = qcfg.unanchored_extra;
+        assert!(extra > 0.0);
+        let half = |fv: FairValue| match quote_decision(
+            fv,
+            QuoterConfig::default(),
+            Phase::Normal,
+            now,
+            0.0,
+            None,
+            None,
+        ) {
+            Decision::Quote(p) => p.half_spread,
+            Decision::CancelAll { reason, .. } => panic!("应该能报价：{reason}"),
+        };
+        // 同一个公允价和离散度，只差“有没有锐庄”：没有的要多加 unanchored_extra
+        let as_if_sharp = FairValue {
+            anchored: true,
+            ..soft.clone()
+        };
+        let widened = half(soft) - half(as_if_sharp);
+        assert!(
+            (widened - extra).abs() < 1e-9,
+            "加宽了 {widened}，应为 {extra}"
+        );
+    }
+
+    /// halt / unhalt 没写 --mode 时，要和运行中的程序用同一个状态文件
+    #[test]
+    fn halt_requests_follow_the_dry_run_switch() {
+        if std::env::var("PREMATCH_STATE_FILE").is_ok() {
+            return; // 环境变量会盖过配置里的路径，这个测试比不了
+        }
+        let live =
+            AppConfig::parse("[engine]\nmode = \"live\"\nstate_file = \"/data/state.json\"\n")
+                .unwrap();
+        let path = |cfg: &AppConfig, mode: Option<&str>, dry: bool| {
+            state_path_for(cfg, mode.map(String::from), dry).unwrap().0
+        };
+        assert_eq!(path(&live, None, false), PathBuf::from("/data/state.json"));
+        assert_eq!(
+            path(&live, None, true),
+            PathBuf::from("/data/state.dry_run.json"),
+            "容器里设了 PREMATCH_DRY_RUN：程序在读 dry-run 的文件"
+        );
+        // 明确写了 --mode 就按写的来
+        assert_eq!(
+            path(&live, Some("live"), true),
+            PathBuf::from("/data/state.json")
+        );
+        let paper = AppConfig::parse("[engine]\nstate_file = \"/data/state.json\"\n").unwrap();
+        assert_eq!(
+            path(&paper, None, true),
+            PathBuf::from("/data/state.paper.json")
+        );
+        assert!(state_path_for(&live, Some("prod".into()), false).is_err());
+        // 开关写错要报错，不能悄悄当成没设
+        assert!(switch_value("PREMATCH_DRY_RUN", Some("maybe")).is_err());
+        assert!(!switch_value("PREMATCH_DRY_RUN", None).unwrap());
+        assert!(switch_value("PREMATCH_DRY_RUN", Some(" true ")).unwrap());
     }
 
     #[test]

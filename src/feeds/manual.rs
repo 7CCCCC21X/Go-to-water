@@ -106,10 +106,19 @@ pub type QuotesByMarket = BTreeMap<MarketId, Vec<BookQuote>>;
 /// 读数时间最多可以比现在晚这么多（时钟误差）。
 const FUTURE_TOLERANCE_SECS: i64 = 60;
 
+/// 读数时间比现在晚、但不超过这么多：多半是把时间往后凑了个整，或者两台机器的钟差了几分钟。
+/// 照常加载，读数时间按文件保存时间算（和没写 `at` 一样）。
+///
+/// 以前这种文件整份拒收，而且因为文件没再变就再也不读——过一两分钟它明明已经合法了，
+/// 新赔率却一直不生效。再晚的（时区写错，差几个小时）仍然拒收、也**不会**过后自动接受：
+/// 等到那个时间真的到了再加载，几小时前的读数就会被当成刚读的。
+const FUTURE_ROUNDING_SECS: i64 = 600;
+
 /// 解析手动赔率文件。`names` 是启用中的市场。
 ///
 /// - 不在 `names` 里的市场（已停用、拼错）：跳过并在返回的提示里说明，不影响其他市场；
-/// - 读数时间 `at` 晚于现在：整份文件拒收（保留上一版），多半是把北京时间写成了 `Z`；
+/// - 读数时间 `at` 比现在晚 1–10 分钟：照常加载，按文件保存时间算，并在提示里说明；
+/// - 读数时间 `at` 比现在晚 10 分钟以上：整份文件拒收（保留上一版），多半是把北京时间写成了 `Z`；
 /// - 赔率必须是 2 或 3 个大于 1 的数。
 pub fn parse(
     text: &str,
@@ -120,6 +129,7 @@ pub fn parse(
     let f: ManualFile = toml::from_str(text).context("解析手动赔率文件")?;
     let mut out: BTreeMap<MarketId, Vec<BookQuote>> = BTreeMap::new();
     let mut skipped: Vec<String> = Vec::new();
+    let mut late: Vec<String> = Vec::new();
     for q in f.quote {
         let Some(market_names) = names.get(&q.market) else {
             if !skipped.contains(&q.market) {
@@ -135,28 +145,44 @@ pub fn parse(
                 ctx()
             );
         }
-        if let Some(at) = q.at
-            && at > now + chrono::Duration::seconds(FUTURE_TOLERANCE_SECS)
-        {
-            bail!(
-                "{}：读数时间 at = {} 比现在（{} UTC）晚 {} 分钟。是不是把北京时间写成了 Z？                 请写成带时区的时间，例如 2026-12-07T20:00:00+08:00，或换算成 UTC",
-                ctx(),
-                at.format("%Y-%m-%dT%H:%M:%SZ"),
-                now.format("%H:%M"),
-                (at - now).num_minutes()
-            );
-        }
+        let ahead = q.at.map(|at| at - now);
+        let as_of = match (q.at, ahead) {
+            (Some(at), Some(ahead)) if ahead > chrono::Duration::seconds(FUTURE_ROUNDING_SECS) => {
+                bail!(
+                    "{}：读数时间 at = {} 比现在（{} UTC）晚 {} 分钟。是不是把北京时间写成了 Z？\
+                     请写成带时区的时间，例如 2026-12-07T20:00:00+08:00，或换算成 UTC",
+                    ctx(),
+                    at.format("%Y-%m-%dT%H:%M:%SZ"),
+                    now.format("%H:%M"),
+                    ahead.num_minutes()
+                );
+            }
+            (Some(at), Some(ahead)) if ahead > chrono::Duration::seconds(FUTURE_TOLERANCE_SECS) => {
+                late.push(format!(
+                    "{}：读数时间 at = {} 比现在（{} UTC）晚 {} 分钟，读数不可能来自未来，\
+                     按文件保存时间算",
+                    ctx(),
+                    at.format("%Y-%m-%dT%H:%M:%SZ"),
+                    now.format("%H:%M:%S"),
+                    (ahead.num_seconds() + 59) / 60
+                ));
+                saved_at
+            }
+            (Some(at), _) => at,
+            (None, _) => saved_at,
+        };
         out.entry(q.market).or_default().push(BookQuote {
             bookmaker: q.bookmaker.to_lowercase(),
             odds,
-            as_of: q.at.unwrap_or(saved_at),
+            as_of,
             source: SOURCE.into(),
         });
     }
-    let notes = skipped
+    let mut notes: Vec<String> = skipped
         .into_iter()
         .map(|m| format!("市场 {m} 不在启用的市场里（已停用或拼错），跳过它的赔率"))
         .collect();
+    notes.extend(late);
     Ok((out, notes))
 }
 
@@ -189,7 +215,40 @@ pub struct ManualState {
     hashes: HashMap<MarketId, u64>,
 }
 
+/// 一次加载的结果。
+#[derive(Debug)]
+pub struct Loaded {
+    /// 内容变了、要推给引擎的市场
+    pub changed: Vec<(MarketId, Vec<BookQuote>)>,
+    /// 文件里删掉了的市场
+    pub removed: Vec<MarketId>,
+    /// 要提醒人看的话（跳过的市场、被改过的读数时间）
+    pub notes: Vec<String>,
+}
+
 impl ManualState {
+    /// 处理读到的一份文件内容。`mtime` 是文件的修改时间。
+    ///
+    /// 修改时间也可能比现在晚（保留了原修改时间的上传、本机的钟比服务器快）：
+    /// 没写 `at` 的条目用它当读数时间，所以同样不能来自未来，最晚算到现在。
+    /// 解析失败时不动已有的记录（保留上一版）。
+    pub fn load(
+        &mut self,
+        text: &str,
+        mtime: DateTime<Utc>,
+        now: DateTime<Utc>,
+        names: &HashMap<MarketId, MarketNames>,
+    ) -> Result<Loaded> {
+        let saved_at = mtime.min(now);
+        let (map, notes) = parse(text, saved_at, now, names)?;
+        let (changed, removed) = self.diff(map, saved_at);
+        Ok(Loaded {
+            changed,
+            removed,
+            notes,
+        })
+    }
+
     pub fn diff(
         &mut self,
         loaded: BTreeMap<MarketId, Vec<BookQuote>>,
@@ -289,13 +348,15 @@ pub async fn run(
             continue;
         }
         last = Some(st);
-        let saved_at: DateTime<Utc> = st.0.into();
-        match parse(&text, saved_at, Utc::now(), &names) {
-            Ok((map, notes)) => {
+        match state.load(&text, st.0.into(), Utc::now(), &names) {
+            Ok(Loaded {
+                changed,
+                removed,
+                notes,
+            }) => {
                 for n in notes {
                     warn!(path = %path.display(), "{n}");
                 }
-                let (changed, removed) = state.diff(map, saved_at);
                 info!(path = %path.display(), changed = changed.len(), removed = removed.len(), "手动赔率已重新加载");
                 for (market, quotes) in changed {
                     let ev = Event::Odds {
@@ -387,6 +448,7 @@ odds = { "the one" = 4.00, "Mouz" = 1.22 }
         let e = parse(wrong, now, now, &names()).unwrap_err();
         let msg = format!("{e:#}");
         assert!(msg.contains("北京时间") && msg.contains("+08:00"), "{msg}");
+        assert!(!msg.contains("  "), "提示里不该有一长串空格：{msg}");
         // 带时区写法：北京时间 20:00 = UTC 12:00
         let right = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T20:00:00+08:00\"";
         let (map, _) = parse(right, now, now, &names()).unwrap();
@@ -394,6 +456,75 @@ odds = { "the one" = 4.00, "Mouz" = 1.22 }
         // 60 秒以内的时钟误差可以接受
         let skew = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T12:00:30Z\"";
         assert!(parse(skew, now, now, &names()).is_ok());
+    }
+
+    #[test]
+    fn reading_time_rounded_up_a_little_loads_right_away_as_saved_now() {
+        // 14:28:30 保存，at 往后凑整写成 14:30:00（晚 90 秒）。以前整份拒收，而且文件不再变化
+        // 就再也不读：过了 30 秒它已经合法，新赔率却一直不生效。
+        let now: DateTime<Utc> = "2026-12-05T14:28:30Z".parse().unwrap();
+        let mtime = now - chrono::Duration::seconds(1);
+        let text = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T14:30:00Z\"";
+        let mut st = ManualState::default();
+        let got = st.load(text, mtime, now, &names()).unwrap();
+        assert_eq!(got.changed.len(), 1, "新赔率要立刻生效");
+        let q = &got.changed[0].1[0];
+        assert_eq!(q.odds, vec![1.5, 2.6]);
+        assert_eq!(q.as_of, mtime, "读数不可能来自未来：按保存时间算");
+        assert_eq!(got.notes.len(), 1);
+        assert!(got.notes[0].contains("晚 2 分钟"), "{:?}", got.notes);
+        // 只是重新保存（at 还没到）：和没写 at 的条目一样，不会被刷新成更新的时间
+        let again = now + chrono::Duration::seconds(20);
+        assert!(
+            st.load(text, again, again, &names())
+                .unwrap()
+                .changed
+                .is_empty()
+        );
+        // 10 分钟以内都这样处理；再晚就是时区写错了
+        let edge = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T14:38:30Z\"";
+        assert!(parse(edge, now, now, &names()).is_ok());
+        let far = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T14:38:31Z\"";
+        assert!(parse(far, now, now, &names()).is_err());
+    }
+
+    #[test]
+    fn time_zone_mistake_never_turns_into_a_fresh_reading_later() {
+        // 北京时间 20:00 写成了 Z：整份拒收。8 小时后同一份文件也不能变成“刚读的赔率”：
+        // 那时读数已经是 8 小时前的了。（所以拒收的文件不会定时重读。）
+        let saved: DateTime<Utc> = "2026-12-05T12:00:00Z".parse().unwrap();
+        let text = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T20:00:00Z\"";
+        let mut st = ManualState::default();
+        assert!(st.load(text, saved, saved, &names()).is_err());
+        // 拒收不动已有的记录：上一版还在
+        let ok = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.4, 2.9]";
+        assert_eq!(
+            st.load(ok, saved, saved, &names()).unwrap().changed.len(),
+            1
+        );
+        assert!(st.load(text, saved, saved, &names()).is_err());
+        assert!(
+            st.load(ok, saved, saved, &names())
+                .unwrap()
+                .changed
+                .is_empty()
+        );
+        // 临到那个时间（差 5 分钟）重读：只能按 8 小时前的保存时间算，引擎会按过期处理
+        let later = saved + chrono::Duration::minutes(8 * 60 - 5);
+        let got = st.load(text, saved, later, &names()).unwrap();
+        assert_eq!(got.changed[0].1[0].as_of, saved);
+    }
+
+    #[test]
+    fn file_time_from_the_future_is_not_a_future_reading() {
+        // 上传时保留了本机的修改时间，而本机的钟快了一小时：没写 at 的条目用修改时间当读数时间，
+        // 以前会得到一条“一小时后才读的赔率”，多新鲜一小时。
+        let now: DateTime<Utc> = "2026-12-05T12:00:00Z".parse().unwrap();
+        let mtime = now + chrono::Duration::hours(1);
+        let text = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]";
+        let mut st = ManualState::default();
+        let got = st.load(text, mtime, now, &names()).unwrap();
+        assert_eq!(got.changed[0].1[0].as_of, now);
     }
 
     #[test]

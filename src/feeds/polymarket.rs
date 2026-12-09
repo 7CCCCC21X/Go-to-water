@@ -47,12 +47,55 @@ fn ts_ms(v: Option<&Value>) -> Option<DateTime<Utc>> {
 /// 消息时间戳最多比本地时间超前这么多（时钟误差）。
 const FUTURE_TS_TOLERANCE_SECS: i64 = 60;
 
+/// 同一种提醒隔多久才再打一条（秒）。
+const FUTURE_TS_WARN_EVERY_SECS: i64 = 300;
+
+/// 给刷屏的提醒限流：每隔一段时间放行一条，其余的只计数。
+///
+/// 时间戳的单位真变了的话，每一条 `book` / `price_change` 消息都会触发提醒——一秒几十条，
+/// 日志被刷满，看板上的告警数也跟着猛涨，直到程序重启。
+struct Throttle {
+    /// 上次放行的时间（Unix 秒）；`i64::MIN` = 还没放行过
+    last: std::sync::atomic::AtomicI64,
+    skipped: std::sync::atomic::AtomicU64,
+}
+
+impl Throttle {
+    const fn new() -> Self {
+        Self {
+            last: std::sync::atomic::AtomicI64::new(i64::MIN),
+            skipped: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// 现在该不该打这条提醒；该打时返回上次放行以来被省掉的条数。
+    fn allow(&self, now: DateTime<Utc>, every_secs: i64) -> Option<u64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (prev, ts) = (self.last.load(Relaxed), now.timestamp());
+        let due = prev == i64::MIN || ts.saturating_sub(prev) >= every_secs;
+        if due
+            && self
+                .last
+                .compare_exchange(prev, ts, Relaxed, Relaxed)
+                .is_ok()
+        {
+            return Some(self.skipped.swap(0, Relaxed));
+        }
+        self.skipped.fetch_add(1, Relaxed);
+        None
+    }
+}
+
+static FUTURE_TS_WARN: Throttle = Throttle::new();
+
 /// 消息时间：不晚于本地时间。明显在未来（例如单位变成微秒，会被解析成几万年后）就改用本地时间——
 /// 一个未来时间点进了参考序列，之后所有正常数据都会被当成“乱序”丢掉，连重连都恢复不了。
 fn msg_time(v: Option<&Value>, now: DateTime<Utc>) -> DateTime<Utc> {
     match ts_ms(v) {
         Some(t) if t > now + chrono::Duration::seconds(FUTURE_TS_TOLERANCE_SECS) => {
-            warn!(ts = %t, "Polymarket 消息时间戳在未来（单位变了？），改用本地时间");
+            if let Some(skipped) = FUTURE_TS_WARN.allow(now, FUTURE_TS_WARN_EVERY_SECS) {
+                warn!(ts = %t, skipped, "Polymarket 消息时间戳在未来（单位变了？），改用本地时间（这类提醒每 5 分钟最多一条，skipped = 期间省掉的条数）");
+            }
             now
         }
         Some(t) => t.min(now),
@@ -746,6 +789,27 @@ mod tests {
         );
         apply_message(&delta, &mut b, now).unwrap();
         assert!(b[ASSET].updated_at.unwrap() <= now);
+    }
+
+    #[test]
+    fn repeated_warnings_are_throttled() {
+        // 时间戳单位变了的话每条消息都会触发提醒：5 分钟里只打一条，其余的计数
+        let t = Throttle::new();
+        let t0: DateTime<Utc> = "2026-12-08T12:00:00Z".parse().unwrap();
+        let at = |secs: i64| t0 + chrono::Duration::seconds(secs);
+        assert_eq!(t.allow(at(0), 300), Some(0), "第一条照常打");
+        for i in 1..=1000 {
+            assert_eq!(t.allow(at(i % 300), 300), None, "5 分钟内不再打");
+        }
+        assert_eq!(
+            t.allow(at(300), 300),
+            Some(1000),
+            "到点再打一条，带上省掉了多少"
+        );
+        assert_eq!(t.allow(at(301), 300), None);
+        assert_eq!(t.allow(at(600), 300), Some(1));
+        // 本地时钟往回拨了也不会出错（只是继续等）
+        assert_eq!(t.allow(at(-50), 300), None);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use super::schedule::Phase;
 use crate::pricing::book::{RefSignal, RefSource};
 use crate::pricing::consensus::FairValue;
 use crate::risk::RiskView;
-use crate::types::{Top, ceil_tick, floor_tick};
+use crate::types::{QuoteSide, Top, ceil_tick, floor_tick};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -308,6 +308,10 @@ pub struct Quoter {
     flip_seen: Option<Streak>,
     /// 所有参考市场都和锚差很多的连续观察。
     basis_seen: Option<Streak>,
+    /// 参考市场说过“锚差很多”，之后还没有任何已确认的参考价和锚对得上：这期间不挂单。
+    /// 熔断要连续确认 30 秒；没有这个标记的话，参考市场在确认前消失（断线、盘口变薄），
+    /// 我们就会带着一个可能配反了的锚恢复报价。
+    basis_suspect: Option<String>,
 }
 
 /// 连续看到某个异常的记录。
@@ -395,6 +399,7 @@ impl Quoter {
             halted: None,
             flip_seen: None,
             basis_seen: None,
+            basis_suspect: None,
         }
     }
 
@@ -402,10 +407,17 @@ impl Quoter {
         self.halted.as_deref()
     }
 
-    /// 人工确认后解除熔断。
+    /// 锚存疑（参考市场说过锚差很多、还没被确认没问题）的原因。
+    pub fn suspect(&self) -> Option<&str> {
+        self.basis_suspect.as_deref()
+    }
+
+    /// 人工确认后解除熔断（也清掉“锚存疑”）。
     pub fn reset_halt(&mut self) {
         self.halted = None;
         self.basis_ewma = None;
+        self.basis_suspect = None;
+        self.basis_seen = None;
     }
 
     pub fn halt(&mut self, reason: impl Into<String>) {
@@ -486,6 +498,14 @@ impl Quoter {
             .collect();
         if refs.is_empty() {
             self.basis_seen = None;
+            if let Some(why) = &self.basis_suspect {
+                // 参考市场最后一次说的是“锚差很多”，然后它不可用了。没有参考价确认锚没问题之前
+                // 不能恢复报价：真是方向配反 / 比赛对错的话，参考市场时有时无，每次它一消失
+                // 我们就会按错的价格挂出去
+                return Decision::cancel(format!(
+                    "{why}，之后参考市场不可用：等它恢复并和锚对得上再挂单（确认没问题也可以人工 unhalt）"
+                ));
+            }
             if c.require_poly {
                 return Decision::cancel(
                     "参考市场（Polymarket / Kalshi）都不可用（断线/深度不足/价差过宽）",
@@ -507,6 +527,11 @@ impl Quoter {
                     .min_by(|a, b| a.basis.abs().total_cmp(&b.basis.abs()))
                     .expect("非空");
                 let names = refs.iter().map(|r| r.label).collect::<Vec<_>>().join(" / ");
+                self.basis_suspect = Some(format!(
+                    "{names} 曾显示锚 {:.3} 偏差 {:+.1}¢",
+                    fv.p,
+                    r.basis * 100.0
+                ));
                 if streak.n >= BASIS_CONFIRM_COUNT
                     && held >= Duration::seconds(BASIS_CONFIRM_SECS)
                     && refs.iter().any(|r| !r.provisional)
@@ -542,6 +567,17 @@ impl Quoter {
                 ));
             }
             self.basis_seen = None;
+            if let Some(why) = &self.basis_suspect {
+                // 之前所有参考市场都说锚差很多。要有一个**已确认**的参考价和锚对得上才算解除：
+                // 刚恢复、还没确认的第一眼不算
+                if refs.iter().any(|r| !far(r) && !r.provisional) {
+                    self.basis_suspect = None;
+                } else {
+                    return Decision::cancel(format!(
+                        "{why}，现在的参考价还没确认：确认和锚对得上之后再挂单"
+                    ));
+                }
+            }
             if refs.iter().any(far) {
                 // 只有部分参考市场和锚差很多：那几个可能被操纵、过期或配错，不用它们
                 for r in refs.iter().filter(|r| far(r)) {
@@ -790,20 +826,23 @@ impl Quoter {
         let step = c.size_step.max(0.01);
         let floor_step = |s: f64| ((s / step) + 1e-9).floor() * step;
         let ceil_step = |s: f64| ((s / step) - 1e-9).ceil() * step;
-        // 硬上限：净仓余量 + 风控（按实际挂单价）+ 只减仓
-        let mut bid_max = (c.max_net_shares - net)
-            .max(0.0)
-            .min(x.risk.cap(crate::types::QuoteSide::Bid, bid));
-        let mut ask_max = (c.max_net_shares + net)
-            .max(0.0)
-            .min(x.risk.cap(crate::types::QuoteSide::Ask, ask));
+        // 硬上限：净仓余量 + 风控（按实际挂单价）+ 只减仓。同侧刚撤掉、仍可能成交的量按已成交算
+        // （见 RiskView::with_pending），否则撤一张挂一张、两张都成交就会超出净仓上限或减过头
+        let mut bid_max = x
+            .risk
+            .net_room(QuoteSide::Bid, c.max_net_shares)
+            .min(x.risk.cap(QuoteSide::Bid, bid));
+        let mut ask_max = x
+            .risk
+            .net_room(QuoteSide::Ask, c.max_net_shares)
+            .min(x.risk.cap(QuoteSide::Ask, ask));
         if x.phase == Phase::ReduceOnly {
             if net > 1e-9 {
                 bid_max = 0.0;
-                ask_max = ask_max.min(net);
+                ask_max = ask_max.min(x.risk.reducible(QuoteSide::Ask));
             } else if net < -1e-9 {
                 ask_max = 0.0;
-                bid_max = bid_max.min(-net);
+                bid_max = bid_max.min(x.risk.reducible(QuoteSide::Bid));
             } else {
                 return Decision::cancel("只减仓阶段，且没有持仓");
             }
@@ -853,10 +892,10 @@ impl Quoter {
         let mut ask_budget = f64::INFINITY;
         let room = x.risk.collateral_room;
         let bid_buy = bid_level
-            .filter(|l| !x.risk.sells(crate::types::QuoteSide::Bid, l.size))
+            .filter(|l| !x.risk.sells(QuoteSide::Bid, l.size))
             .map(|l| l.size * bid);
         let ask_buy = ask_level
-            .filter(|l| !x.risk.sells(crate::types::QuoteSide::Ask, l.size))
+            .filter(|l| !x.risk.sells(QuoteSide::Ask, l.size))
             .map(|l| l.size * (1.0 - ask));
         if let (Some(bc), Some(ac)) = (bid_buy, ask_buy)
             && room.is_finite()
@@ -978,6 +1017,32 @@ mod tests {
     fn with_net(mut x: QuoteInputs, net: f64) -> QuoteInputs {
         x.risk = RiskView::unlimited(&pos_net(net));
         x
+    }
+
+    /// 只减仓阶段：刚撤掉的减仓单可能已经成交，同侧不能马上再挂满（两张都成交就反手了）
+    #[test]
+    fn reduce_only_counts_orders_that_may_still_fill() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = with_net(inputs(0.5), 50.0);
+        x.phase = Phase::ReduceOnly;
+        let Decision::Quote(p) = q.decide(&x) else {
+            panic!("应当挂减仓单")
+        };
+        assert_eq!(p.ask.map(|l| l.size), Some(50.0));
+        assert!(p.bid.is_none());
+        // 刚撤掉 50 股卖单：减仓额度用完
+        x.risk = x.risk.with_pending(0.0, 0.0, 50.0, 25.0);
+        let Decision::Quote(p) = q.decide(&x) else {
+            panic!("仍然是报价决策")
+        };
+        assert!(p.ask.is_none(), "{:?}", p.ask);
+        assert_eq!(p.ask_max_size, 0.0);
+        // 只撤掉 30 股：还能减 20 股
+        x.risk = RiskView::unlimited(&pos_net(50.0)).with_pending(0.0, 0.0, 30.0, 15.0);
+        let Decision::Quote(p) = q.decide(&x) else {
+            panic!("仍然是报价决策")
+        };
+        assert_eq!(p.ask.map(|l| l.size), Some(20.0));
     }
 
     /// 一个参考市场输入（确认价默认等于最新价）。
@@ -1205,6 +1270,69 @@ mod tests {
         ));
         q.reset_halt();
         assert!(matches!(q.decide(&y), Decision::Quote(_)));
+    }
+
+    /// 参考市场说“锚差很多”之后、熔断确认之前就消失了（断线 / 盘口变薄）：
+    /// 不能带着一个可能配反的锚恢复报价，要等已确认的参考价和锚对得上
+    #[test]
+    fn far_reference_that_disappears_keeps_quotes_off_until_one_agrees() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let at = |x: &QuoteInputs, secs: i64| {
+            let mut y = x.clone();
+            y.now = now() + Duration::seconds(secs);
+            y.fair = Some(fv(0.70, 10 - secs));
+            y
+        };
+        let mut far = inputs(0.70);
+        set_poly(&mut far, Some(poly(0.30)), Some(0.30));
+        assert!(matches!(
+            q.decide(&at(&far, 0)),
+            Decision::CancelAll { halt: false, .. }
+        ));
+        // 8 秒后参考市场不可用了：没有任何参考价时本来会加宽照挂，现在不行
+        let none = inputs(0.70);
+        for secs in [8, 60, 600] {
+            match q.decide(&at(&none, secs)) {
+                Decision::CancelAll {
+                    halt: false,
+                    reason,
+                    ..
+                } => assert!(reason.contains("不可用"), "{reason}"),
+                d => panic!("{secs}s：{d:?}"),
+            }
+        }
+        // 参考市场回来了，和锚对得上，但还没确认（刚恢复的第一眼）：继续等
+        let mut fresh = inputs(0.70);
+        fresh.refs.push(RefInput {
+            source: RefSource::Polymarket,
+            latest: poly(0.70),
+            confirmed: None,
+            at_anchor: None,
+            first_seen: Some(0.70),
+        });
+        match q.decide(&at(&fresh, 610)) {
+            Decision::CancelAll {
+                halt: false,
+                reason,
+                ..
+            } => assert!(reason.contains("还没确认"), "{reason}"),
+            d => panic!("{d:?}"),
+        }
+        // 确认之后恢复报价
+        let mut ok = inputs(0.70);
+        set_poly(&mut ok, Some(poly(0.70)), Some(0.70));
+        assert!(matches!(q.decide(&at(&ok, 625)), Decision::Quote(_)));
+        assert!(q.suspect().is_none());
+        // 之后参考市场再消失：照常加宽报价（没有“存疑”就不拦）
+        assert!(matches!(q.decide(&at(&none, 630)), Decision::Quote(_)));
+        // 人工 unhalt 也能清掉“存疑”
+        assert!(matches!(
+            q.decide(&at(&far, 640)),
+            Decision::CancelAll { .. }
+        ));
+        assert!(q.suspect().is_some());
+        q.reset_halt();
+        assert!(matches!(q.decide(&at(&none, 645)), Decision::Quote(_)));
     }
 
     #[test]

@@ -251,8 +251,15 @@ impl RefState {
         {
             self.confirm.push(now, s.micro);
         }
-        if let Some(v) = self.confirm.value(now) {
-            self.series.push(now, v);
+        // 没有确认价的时段在历史里记成中断：锚定时刻落在里面时，基准用恢复后的第一个确认价，
+        // 不能沿用中断前的旧价（参考市场断线期间跟着赔率一起动了的话，恢复后会被算成一大笔
+        // “漂移 / 偏差”，白白撤单甚至熔断）
+        match self.confirm.value(now) {
+            Some(v) => self.series.push(now, v),
+            // 从观察真正中断的时刻起算（断线是事后才发现的）
+            None => self
+                .series
+                .gap(self.confirm.unobserved_since().unwrap_or(now)),
         }
     }
 
@@ -329,19 +336,31 @@ impl MarketState {
             .sum()
     }
 
-    /// 允许卖出（不占 USDT）的持仓：总持仓减去在途卖单已锁定的部分。
+    /// 可以卖出（不占 USDT）的持仓：每个 token 的总持仓。不扣自己在簿上的卖单：每侧最多一张单，
+    /// 卖 A 只会出现在卖侧、卖 B 只会出现在买侧，簿上那张卖单就是这一侧的目标本身（要么原样
+    /// 保留、要么撤掉重挂）。扣掉它的话目标数量会缩成“剩下的持仓”，刚挂上的卖单随即被判成
+    /// 超额撤掉，撤完又挂，循环不停。
     fn sellable(&self) -> (f64, f64) {
-        let locked = |e: Execution| {
-            self.orders
-                .iter()
-                .filter(|o| o.exec == e)
-                .map(|o| o.remaining())
-                .sum::<f64>()
-        };
-        (
-            (self.position.a - locked(Execution::SellA)).max(0.0),
-            (self.position.b - locked(Execution::SellB)).max(0.0),
-        )
+        (self.position.a.max(0.0), self.position.b.max(0.0))
+    }
+
+    /// 撤单后仍可能成交的量（影子单），按侧汇总：(买侧股数, 买侧成本, 卖侧股数, 卖侧成本)。
+    /// 成本 = 成交后“另一种结果”多亏的钱，和 [`committed_worst_case`] 的口径一致。
+    fn pending(&self, now: DateTime<Utc>) -> (f64, f64, f64, f64) {
+        let mut p = (0.0, 0.0, 0.0, 0.0);
+        for s in self.shadows.iter().filter(|s| s.until > now) {
+            match s.side {
+                QuoteSide::Bid => {
+                    p.0 += s.remaining;
+                    p.1 += s.price * s.remaining;
+                }
+                QuoteSide::Ask => {
+                    p.2 += s.remaining;
+                    p.3 += (1.0 - s.price) * s.remaining;
+                }
+            }
+        }
+        p
     }
 
     /// 自家盘口里属于自己的量（在簿或撤单中的单 + 影子单）。待确认的新单不扣：
@@ -653,9 +672,14 @@ impl Engine {
         for m in cfg.active_markets() {
             let mut position = Position::default();
             if let Some(p) = &m.initial_position {
-                position.a = p.a;
-                position.b = p.b;
-                position.cash = -p.cost;
+                // 成本记进持仓成本（按股数摊到 A / B），已实现盈亏从 0 起算；
+                // 只写现金流的话，还没平的仓会被显示成“已实现亏损 = 全部成本”
+                let held = p.a + p.b;
+                position = if held > 1e-12 {
+                    Position::rebuilt(p.a, p.b, p.cost * p.a / held, p.cost * p.b / held, 0.0)
+                } else {
+                    Position::rebuilt(0.0, 0.0, 0.0, 0.0, -p.cost)
+                };
             }
             markets.insert(
                 m.id.clone(),
@@ -814,7 +838,10 @@ impl Engine {
                     m.refs
                         .iter()
                         .filter_map(|(src, st)| {
-                            Some((src.key().to_string(), st.series.reference_at(t)?))
+                            Some((
+                                src.key().to_string(),
+                                st.series.reference_at(t, self.engine_cfg.poly_max_age)?,
+                            ))
                         })
                         .collect()
                 })
@@ -865,7 +892,7 @@ impl Engine {
             let Some(m) = self.markets.get_mut(&id) else {
                 continue;
             };
-            let was = m.quoter.halted().map(String::from);
+            let was = m.quoter.halted().or(m.quoter.suspect()).map(String::from);
             if was.is_none() && m.unknown_floor == 0.0 {
                 continue;
             }
@@ -1579,7 +1606,9 @@ impl Engine {
                     source: *src,
                     latest: sig,
                     confirmed: st.confirm.value(now),
-                    at_anchor: m.anchor_ref_time.and_then(|t| st.series.reference_at(t)),
+                    at_anchor: m
+                        .anchor_ref_time
+                        .and_then(|t| st.series.reference_at(t, poly_max_age)),
                     first_seen: st.confirm.first_seen(),
                 })
             })
@@ -1626,6 +1655,9 @@ impl Engine {
             };
             let others = total_committed - own_committed;
             let (sell_a, sell_b) = if allow_sell { m.sellable() } else { (0.0, 0.0) };
+            // 本市场刚撤掉、仍可能成交的单：其他市场通过 committed 已经看到它们，这里让本市场
+            // 自己的下一张单也让出这部分额度
+            let (pend_bid, pend_bid_cost, pend_ask, pend_ask_cost) = m.pending(now);
             let risk = RiskView::new(
                 &m.position,
                 self.risk_cfg.max_event_loss,
@@ -1633,7 +1665,8 @@ impl Engine {
                 others,
                 collateral_room,
             )
-            .with_sellable(sell_a, sell_b);
+            .with_sellable(sell_a, sell_b)
+            .with_pending(pend_bid, pend_bid_cost, pend_ask, pend_ask_cost);
             let inputs = QuoteInputs {
                 now,
                 phase,
@@ -2310,6 +2343,9 @@ settlement_verified = true
         "2030-01-01T12:00:00Z".parse().unwrap()
     }
 
+    /// 默认的 engine.poly_max_age
+    const STALE: Duration = Duration::seconds(30);
+
     struct Harness {
         engine: Engine,
         venue: PaperVenue,
@@ -2616,6 +2652,119 @@ token_b = "222"
                 .any(|c| matches!(c, VenueCommand::Place { exec, .. } if exec.is_buy())),
             "没有 USDT 不能挂买单"
         );
+    }
+
+    /// 卖出持仓的单挂上去之后，不会因为“锁住了自己要卖的持仓”被判成超额而撤掉重挂
+    #[test]
+    fn inventory_sell_order_is_not_squeezed_by_its_own_lock() {
+        let cfg = CFG_LIVE
+            .replace("[engine]\n", "[engine]\nallow_sell_inventory = true\n")
+            .replace(
+                "settlement_verified = true\n",
+                "settlement_verified = true\ninitial_position = { a = 60.0, b = 0.0, cost = 28.0 }\n",
+            );
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(&cfg, t0);
+        l.e.handle(Event::Collateral { usdt: 0.0 }, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let placed = l.accept_all(t0);
+        // 60 股里卖 50 股（一张单的标准数量），剩 10 股不够再挂一张
+        assert!(
+            matches!(
+                placed.as_slice(),
+                [VenueCommand::Place { exec: Execution::SellA, size, .. }] if *size == 50.0
+            ),
+            "{placed:?}"
+        );
+        for i in 1..=5 {
+            l.e.handle(Event::Tick, t0 + Duration::seconds(i));
+            let cmds = l.cmds();
+            assert!(cmds.is_empty(), "第 {i} 次评估不应撤单重挂：{cmds:?}");
+        }
+        assert_eq!(l.m().orders.len(), 1);
+    }
+
+    /// 刚撤掉的单在结算宽限期内仍可能成交：本市场自己的下一张单也要让出这部分额度，
+    /// 新旧两张都成交也不超过单场上限
+    #[test]
+    fn replacement_orders_leave_room_for_cancelled_ones_that_may_still_fill() {
+        let cfg = format!("{CFG_LIVE}\n[risk]\nmax_event_loss = 30.0\n");
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(&cfg, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let first = l.accept_all(t0);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert!(l.m().committed() <= 30.0 + 1e-9);
+        // 赔率变了 → 两边改价：旧单撤掉（进入结算宽限），马上挂新单
+        let t1 = t0 + Duration::seconds(5);
+        l.e.handle(odds(t1, 1.80, 2.10), t1);
+        let cancels: Vec<u64> = l
+            .cmds()
+            .iter()
+            .filter_map(|c| match c {
+                VenueCommand::Cancel { client_id, .. } => Some(*client_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cancels.len(), 2, "两边都应改价");
+        for client_id in cancels {
+            l.exec(
+                ExecReport::Cancelled {
+                    market: "m".into(),
+                    client_id,
+                },
+                t1,
+            );
+        }
+        l.e.handle(Event::Tick, t1);
+        let second = l.accept_all(t1);
+        // 新单只用剩下的额度（旧单 50 股可能已成交）：挂得出来，但明显小于标准的 50 股
+        let sizes: Vec<f64> = second
+            .iter()
+            .filter_map(|c| match c {
+                VenueCommand::Place { size, .. } => Some(*size),
+                _ => None,
+            })
+            .collect();
+        assert!(!sizes.is_empty(), "剩余额度内仍应报价");
+        assert!(sizes.iter().all(|s| *s < 20.0), "{sizes:?}");
+        assert!(
+            l.m().committed() <= 30.0 + 1e-9,
+            "旧单 + 新单的最坏亏损 {} 超过单场上限",
+            l.m().committed()
+        );
+        // 宽限期过后旧单的占用释放，恢复标准数量，全程不超限
+        for i in 0..6 {
+            let t = t1 + Duration::seconds(21 + i);
+            l.e.handle(Event::Tick, t);
+            for c in l.accept_all(t) {
+                if let VenueCommand::Cancel { client_id, .. } = c {
+                    l.exec(
+                        ExecReport::Cancelled {
+                            market: "m".into(),
+                            client_id,
+                        },
+                        t,
+                    );
+                }
+            }
+            assert!(l.m().committed() <= 30.0 + 1e-9, "{}", l.m().committed());
+        }
+    }
+
+    /// initial_position 的成本记成持仓成本：已实现盈亏从 0 起算，两种结果下的盈亏不变
+    #[test]
+    fn initial_position_cost_is_basis_not_a_realized_loss() {
+        let cfg = CFG.replace(
+            "settlement_verified = true\n",
+            "settlement_verified = true\ninitial_position = { a = 30.0, b = 20.0, cost = 24.0 }\n",
+        );
+        let h = Harness::new(&cfg, start() - Duration::hours(5));
+        let p = &h.engine.markets["m"].position;
+        assert!(p.realized().abs() < 1e-9, "{}", p.realized());
+        assert!((p.pnl_if_a_wins() - 6.0).abs() < 1e-9);
+        assert!((p.pnl_if_b_wins() + 4.0).abs() < 1e-9);
+        assert!((p.basis_a + p.basis_b - 24.0).abs() < 1e-9);
     }
 
     /// 实盘撤单后的结算宽限：撤单前可能已撮合的部分，短时间内仍计入风险
@@ -4096,7 +4245,7 @@ token_b = "222"
         // ……漂移基准用的是确认价（时间中位数），不是被推上去的 0.53
         let p0 = h.market().refs[&RefSource::Polymarket]
             .series
-            .reference_at(anchor_t)
+            .reference_at(anchor_t, STALE)
             .unwrap();
         assert!((p0 - 0.50).abs() < 1e-9, "{p0}");
         // 诱导单撤掉、价格回到 0.50：没有“漂移”，报价照常（不会因为假基准被往下带）
@@ -4118,7 +4267,7 @@ token_b = "222"
         let t = h0.market().anchor_ref_time.unwrap();
         let p0 = h0.market().refs[&RefSource::Polymarket]
             .series
-            .reference_at(t)
+            .reference_at(t, STALE)
             .unwrap();
         assert!((p0 - 0.53).abs() < 1e-9, "{p0}");
     }
@@ -4169,7 +4318,7 @@ token_b = "222"
         let mut h = Harness::new(CFG, t0);
         with_store(&mut h.engine, &path, "paper", t0);
         let poly = &h.market().refs[&RefSource::Polymarket];
-        assert_eq!(poly.series.reference_at(anchor_t), Some(0.47));
+        assert_eq!(poly.series.reference_at(anchor_t, STALE), Some(0.47));
         // 新版：每个参考市场各存一个，Kalshi 的也能恢复
         let path2 = tmp_state("refs-new");
         let mut new = SavedState::default();
@@ -4192,7 +4341,7 @@ token_b = "222"
         let mut h2 = Harness::new(CFG, t0);
         with_store(&mut h2.engine, &path2, "paper", t0);
         let k = &h2.market().refs[&RefSource::Kalshi];
-        assert_eq!(k.series.reference_at(anchor_t), Some(0.49));
+        assert_eq!(k.series.reference_at(anchor_t, STALE), Some(0.49));
         // 再写回去，两个值都在
         h2.engine.persist_final(t0);
         let (_, back) = StateStore::open(path2, "paper").unwrap();
@@ -4244,7 +4393,7 @@ token_b = "222"
         let anchor_t = h.market().anchor_ref_time.unwrap();
         let p0 = h.market().refs[&RefSource::Polymarket]
             .series
-            .reference_at(anchor_t)
+            .reference_at(anchor_t, STALE)
             .unwrap();
         assert!((p0 - 0.54).abs() < 1e-9, "基准应是已确认的 0.54，实际 {p0}");
         let why = format!("{:?}", h.market().last_decision);
@@ -4283,7 +4432,7 @@ token_b = "222"
         let st = &h.market().refs[&RefSource::Polymarket];
         assert_eq!(st.confirm.value(t2), None, "第一帧不能直接算已确认");
         let anchor_t = h.market().anchor_ref_time.unwrap();
-        let p0 = st.series.reference_at(anchor_t).unwrap();
+        let p0 = st.series.reference_at(anchor_t, STALE).unwrap();
         assert!(
             (p0 - 0.50).abs() < 1e-9,
             "基准仍是断线前确认过的 0.50，实际 {p0}"
@@ -4294,6 +4443,100 @@ token_b = "222"
         let t3 = t2 + Duration::seconds(5);
         h.send(reference(t3, 0.49, 0.51, 1000.0), t3);
         assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+    }
+
+    /// 参考市场断线很久、期间赔率变了（新锚）：恢复后的基准是恢复后确认的价格，
+    /// 不能拿断线前的旧价去和新锚比（会算出一大笔并不存在的偏差，白白撤单甚至熔断）
+    #[test]
+    fn anchor_set_during_a_long_reference_outage_is_based_on_the_price_after_it_returns() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        idle(
+            &mut h,
+            t0 + Duration::seconds(5),
+            t0 + Duration::seconds(15),
+            5,
+        );
+        h.send(
+            odds(t0 + Duration::seconds(15), 1.95, 1.95),
+            t0 + Duration::seconds(15),
+        );
+        assert!(h.quotes().0.is_some());
+        // 断线；10 分钟后赔率大幅变化，锚从 0.50 到 0.62
+        let t1 = t0 + Duration::seconds(20);
+        h.send(
+            Event::ReferenceDown {
+                market: "m".into(),
+                source: RefSource::Polymarket,
+            },
+            t1,
+        );
+        let t2 = t1 + Duration::minutes(10);
+        h.send(odds(t2, 1.55, 2.53), t2);
+        let fair = h.market().fair.as_ref().unwrap().p;
+        assert!((fair - 0.62).abs() < 0.01, "{fair}");
+        // 再过 10 分钟恢复：参考市场早就跟着走到新价位了（和新锚一致，离旧价 12¢ 以上）
+        let mid = (fair * 100.0).round() / 100.0;
+        let t3 = t2 + Duration::minutes(10);
+        let mut t = t3;
+        while t <= t3 + Duration::seconds(60) {
+            h.send(reference(t, mid - 0.01, mid + 0.01, 1000.0), t);
+            h.send(Event::Tick, t);
+            t += Duration::seconds(5);
+        }
+        let m = h.market();
+        let p0 = m.refs[&RefSource::Polymarket]
+            .series
+            .reference_at(m.anchor_ref_time.unwrap(), STALE)
+            .unwrap();
+        assert!(
+            (p0 - mid).abs() < 1e-9,
+            "基准应是恢复后确认的 {mid}，不是断线前的 0.50：{p0}"
+        );
+        assert!(m.quoter.halted().is_none(), "{:?}", m.quoter.halted());
+        assert!(h.quotes().0.is_some(), "{:?}", m.last_decision);
+    }
+
+    /// 断线是事后才发现的（超过 poly_max_age 没有数据也没有心跳）。发现之前如果按心跳
+    /// 补记过一次观察，中断时刻会早于那条记录：不能因此一直停在“观察中”
+    #[test]
+    fn stale_connection_after_a_heartbeat_revival_still_stops_the_observation() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        let observing = |h: &Harness| {
+            h.market().refs[&RefSource::Polymarket]
+                .confirm
+                .is_observing()
+        };
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        // 40 秒没有任何数据：判定断线
+        let mut t = t0 + Duration::seconds(5);
+        while t <= t0 + Duration::seconds(40) {
+            h.send(Event::Tick, t);
+            t += Duration::seconds(5);
+        }
+        assert!(!observing(&h));
+        // 来了一次心跳（连接其实还在）；下一秒的定时评估按心跳恢复观察
+        let beat = t0 + Duration::seconds(45);
+        h.send(
+            Event::ReferenceAlive {
+                market: "m".into(),
+                source: RefSource::Polymarket,
+            },
+            beat,
+        );
+        h.send(Event::Tick, beat + Duration::seconds(1));
+        assert!(observing(&h));
+        // 从此彻底没有数据：最后一次确认活着是那次心跳，早于上面补记的观察
+        let mut t = beat + Duration::seconds(10);
+        while t <= beat + Duration::minutes(10) {
+            h.send(Event::Tick, t);
+            t += Duration::seconds(10);
+        }
+        assert!(!observing(&h), "断线之后不能还算“观察中”");
+        let st = &h.market().refs[&RefSource::Polymarket];
+        assert_eq!(st.confirm.value(t), None, "断线 10 分钟后不应该还有确认价");
     }
 
     #[test]

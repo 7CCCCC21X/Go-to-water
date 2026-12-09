@@ -24,11 +24,11 @@ use crate::config::{KalshiConfig, MarketKalshi};
 use crate::engine::Event;
 use crate::pricing::book::{L2Book, RefSource};
 use crate::pricing::consensus::DrawRule;
-use crate::types::MarketId;
+use crate::types::{MarketId, Top};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::{debug, info, warn};
 
@@ -234,6 +234,24 @@ pub fn parse_orderbooks(v: &Value) -> Result<HashMap<String, Value>> {
         .collect())
 }
 
+/// 一次批量返回里这个订阅的盘口（以 A 计价）。
+///
+/// 订阅的任何一个 ticker 不在返回里就是 `Err(缺的 ticker)`：以前缺 A 队的悄悄跳过（引擎
+/// 继续用上一次的价格，直到它过期），缺 B 队的当成“这个事件没有 B 市场”只用 A 队的一半
+/// 合成盘口——少了 B 那边的挂单，冲击价会变、价差会变宽，引擎却把它当成一条正常的新价格。
+pub fn sub_book(
+    s: &KalshiSub,
+    books: &HashMap<String, Value>,
+    now: chrono::DateTime<Utc>,
+) -> Result<L2Book, String> {
+    let a = books.get(&s.a_ticker).ok_or_else(|| s.a_ticker.clone())?;
+    let b = match &s.b_ticker {
+        Some(t) => Some(books.get(t).ok_or_else(|| t.clone())?),
+        None => None,
+    };
+    Ok(book_for(a, b, now))
+}
+
 /// HTTP 错误（区分限流，方便退避）。
 #[derive(Debug)]
 pub enum KalshiError {
@@ -408,15 +426,120 @@ pub async fn fetch_books(
     Ok(out)
 }
 
+/// 复查一个 ticker 的状态最多等这么久：复查夹在两次拉盘口之间，不能把盘口拖到过期。
+const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// 轮询的时间参数（测试里用很小的值）。
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    /// 正常的轮询间隔
+    base: std::time::Duration,
+    /// 被限流时间隔最多拉到这么长
+    max_wait: std::time::Duration,
+    /// 多久复查一轮交易状态
+    recheck_every: std::time::Duration,
+    /// 复查一个 ticker 最多等多久
+    status_timeout: std::time::Duration,
+}
+
+/// 一轮交易状态复查的进度。
+///
+/// 每个轮询周期只查一个 ticker（单次请求、不重试、有超时），一个订阅的 ticker 都查完才下结论。
+/// 以前是到点后在轮询循环里把所有 ticker 挨个查完才继续拉盘口：十场比赛 20 个 ticker，
+/// 碰上限流每个要退避 3.5 秒，一分多钟没有新盘口，所有 Kalshi 参考每十分钟集体过期一次。
+#[derive(Debug, Default)]
+struct StatusRound {
+    queue: VecDeque<(MarketId, String)>,
+    /// 这一轮里有 ticker 没查清（请求失败）的比赛：其余 ticker 是 active 也不能报“正在交易”
+    unclear: HashSet<MarketId>,
+    /// 这一轮里已经查出不在交易的比赛：剩下的 ticker 不用再查
+    closed: HashSet<MarketId>,
+}
+
+impl StatusRound {
+    fn start(subs: &[KalshiSub]) -> Self {
+        Self {
+            queue: subs
+                .iter()
+                .flat_map(|s| {
+                    std::iter::once(&s.a_ticker)
+                        .chain(s.b_ticker.as_ref())
+                        .map(|t| (s.market.clone(), t.clone()))
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 下一个要查的（比赛, ticker）；这一轮查完了返回 None。
+    fn next(&mut self) -> Option<(MarketId, String)> {
+        while let Some((market, ticker)) = self.queue.pop_front() {
+            if !self.closed.contains(&market) {
+                return Some((market, ticker));
+            }
+        }
+        None
+    }
+
+    /// 记下一个 ticker 的状态（`None` = 没查到）。这场比赛有结论时返回（是否可用, 原因）：
+    /// 任何一个市场不是 active 就是不可用；全部查到 active 才是可用；有没查清的就保持原状。
+    fn record(
+        &mut self,
+        market: &MarketId,
+        ticker: &str,
+        status: Option<&str>,
+    ) -> Option<(bool, String)> {
+        match status {
+            Some("active") => {
+                let more = self.queue.iter().any(|(m, _)| m == market);
+                (!more && !self.unclear.contains(market))
+                    .then(|| (true, "Kalshi 显示正在交易".to_string()))
+            }
+            Some(other) => {
+                self.closed.insert(market.clone());
+                Some((
+                    false,
+                    format!("Kalshi 市场 {ticker} 状态是 {other}，不在交易"),
+                ))
+            }
+            None => {
+                self.unclear.insert(market.clone());
+                None
+            }
+        }
+    }
+}
+
+/// 查一个 ticker 的交易状态：单次请求、不重试（被限流就等下一轮）、有超时。
+async fn ticker_status(
+    http: &reqwest::Client,
+    cfg: &KalshiConfig,
+    ticker: &str,
+    timeout: std::time::Duration,
+) -> Result<String, KalshiError> {
+    let path = format!("/markets/{}", enc(ticker));
+    match tokio::time::timeout(timeout, get_once(http, cfg, &path)).await {
+        Ok(Ok(v)) => Ok(v
+            .get("market")
+            .map(|m| text(m, "status"))
+            .unwrap_or_default()),
+        Ok(Err(e)) => Err(e),
+        Err(_) => Err(KalshiError::Other(format!(
+            "{} 毫秒内没有响应",
+            timeout.as_millis()
+        ))),
+    }
+}
+
 /// 轮询订单簿，发给引擎（以 A 计价），并定期复查市场是否还在交易。
 /// `new_subs`：启动时没核对成功、之后补上的订阅（和启动时的订阅一样轮询、一样复查）。
 /// `max_backoff`：被限流时轮询间隔最多拉到这么长——必须明显短于引擎判断“数据过期”的时间
 /// （`engine.poly_max_age`），否则 Kalshi 会在“可用 / 过期”之间来回跳。
 pub async fn run(
     cfg: KalshiConfig,
-    mut subs: Vec<KalshiSub>,
+    subs: Vec<KalshiSub>,
     ev_tx: UnboundedSender<Event>,
-    mut new_subs: UnboundedReceiver<KalshiSub>,
+    new_subs: UnboundedReceiver<KalshiSub>,
     max_backoff: std::time::Duration,
 ) {
     let http = match client() {
@@ -431,16 +554,34 @@ pub async fn run(
         .to_std()
         .unwrap_or(std::time::Duration::from_secs(3))
         .max(std::time::Duration::from_millis(500));
-    let max_wait = max_backoff.max(base);
-    let recheck_every = cfg
-        .recheck_every
-        .to_std()
-        .unwrap_or(std::time::Duration::from_secs(600))
-        .max(std::time::Duration::from_secs(10));
-    let mut next_recheck = tokio::time::Instant::now() + recheck_every;
-    let mut wait = base;
+    let timing = Timing {
+        base,
+        max_wait: max_backoff.max(base),
+        recheck_every: cfg
+            .recheck_every
+            .to_std()
+            .unwrap_or(std::time::Duration::from_secs(600))
+            .max(std::time::Duration::from_secs(10)),
+        status_timeout: STATUS_TIMEOUT,
+    };
+    poll_loop(&http, &cfg, subs, ev_tx, new_subs, timing).await
+}
+
+async fn poll_loop(
+    http: &reqwest::Client,
+    cfg: &KalshiConfig,
+    mut subs: Vec<KalshiSub>,
+    ev_tx: UnboundedSender<Event>,
+    mut new_subs: UnboundedReceiver<KalshiSub>,
+    timing: Timing,
+) {
+    let mut next_recheck = tokio::time::Instant::now() + timing.recheck_every;
+    let mut round: Option<StatusRound> = None;
+    let mut wait = timing.base;
     let mut failures = 0u32;
     let mut down = false;
+    // 批量返回里连续缺了多少次（只用来控制提醒的频率）
+    let mut missing: HashMap<MarketId, u32> = HashMap::new();
     loop {
         while let Ok(s) = new_subs.try_recv() {
             info!(market = %s.market, ticker = %s.a_ticker, "补上 Kalshi 订阅");
@@ -455,43 +596,88 @@ pub async fn run(
                 None => return,
             }
         }
-        if tokio::time::Instant::now() >= next_recheck {
-            next_recheck = tokio::time::Instant::now() + recheck_every;
-            if !recheck(&http, &cfg, &subs, &ev_tx).await {
-                return;
-            }
+        if round.is_none() && tokio::time::Instant::now() >= next_recheck {
+            next_recheck = tokio::time::Instant::now() + timing.recheck_every;
+            round = Some(StatusRound::start(&subs));
         }
         let tickers: Vec<String> = subs
             .iter()
             .flat_map(|s| std::iter::once(s.a_ticker.clone()).chain(s.b_ticker.clone()))
             .collect();
-        match fetch_books(&http, &cfg, &tickers).await {
+        // 复查状态花掉的时间从下面的等待里扣掉，拉盘口的节奏不变
+        let mut spent = std::time::Duration::ZERO;
+        match fetch_books(http, cfg, &tickers).await {
             Ok(books) => {
                 failures = 0;
                 down = false;
-                wait = base;
+                wait = timing.base;
                 let now = Utc::now();
                 for s in &subs {
-                    let Some(a) = books.get(&s.a_ticker) else {
-                        continue;
+                    let (signal, top) = match sub_book(s, &books, now) {
+                        Ok(book) => {
+                            missing.remove(&s.market);
+                            (book.signal(cfg.depth_band, cfg.impact_notional), book.top())
+                        }
+                        // 这一次没有它的盘口：告诉引擎现在没有 Kalshi 价格（和空盘口一样处理），
+                        // 不能悄悄沿用上一次的，更不能只拿一半来合
+                        Err(ticker) => {
+                            let n = missing.entry(s.market.clone()).or_insert(0);
+                            *n += 1;
+                            if *n == 1 || n.is_multiple_of(100) {
+                                warn!(market = %s.market, ticker = %ticker, times = *n, "Kalshi 的批量返回里没有这个市场的盘口，这场暂时没有 Kalshi 参考价");
+                            }
+                            (None, Top::default())
+                        }
                     };
-                    let b = s.b_ticker.as_ref().and_then(|t| books.get(t));
-                    let book = book_for(a, b, now);
                     let ev = Event::Reference {
                         market: s.market.clone(),
                         source: RefSource::Kalshi,
-                        signal: book.signal(cfg.depth_band, cfg.impact_notional),
-                        top: book.top(),
+                        signal,
+                        top,
                     };
                     if ev_tx.send(ev).is_err() {
                         return;
+                    }
+                }
+                // 盘口拉成功了才顺带复查一个 ticker：被限流、出错的时候不再多发请求
+                if let Some(r) = round.as_mut() {
+                    if let Some((market, ticker)) = r.next() {
+                        let t0 = tokio::time::Instant::now();
+                        let status = match ticker_status(http, cfg, &ticker, timing.status_timeout)
+                            .await
+                        {
+                            Ok(st) => Some(st),
+                            Err(e) => {
+                                debug!(market = %market, ticker = %ticker, "复查 Kalshi 市场失败：{e}");
+                                if matches!(e, KalshiError::RateLimited) {
+                                    wait = (wait * 2).min(timing.max_wait);
+                                }
+                                None
+                            }
+                        };
+                        spent = t0.elapsed();
+                        if let Some((usable, reason)) =
+                            r.record(&market, &ticker, status.as_deref())
+                        {
+                            let ev = Event::ReferenceStatus {
+                                market,
+                                source: RefSource::Kalshi,
+                                usable,
+                                reason,
+                            };
+                            if ev_tx.send(ev).is_err() {
+                                return;
+                            }
+                        }
+                    } else {
+                        round = None;
                     }
                 }
             }
             Err(e) => {
                 failures += 1;
                 if matches!(e, KalshiError::RateLimited) {
-                    wait = (wait * 2).min(max_wait);
+                    wait = (wait * 2).min(timing.max_wait);
                 }
                 if failures == 1 || failures.is_multiple_of(20) {
                     warn!(failures, "拉取 Kalshi 订单簿失败：{e}");
@@ -508,58 +694,8 @@ pub async fn run(
                 }
             }
         }
-        tokio::time::sleep(wait).await;
+        tokio::time::sleep(wait.saturating_sub(spent)).await;
     }
-}
-
-/// 一个订阅现在的交易状态：两队的市场都是 active 才算可用。查不到（网络错误）返回 None，保持原状。
-async fn sub_status(
-    http: &reqwest::Client,
-    cfg: &KalshiConfig,
-    s: &KalshiSub,
-) -> Option<(bool, String)> {
-    for t in std::iter::once(&s.a_ticker).chain(s.b_ticker.as_ref()) {
-        match get(http, cfg, &format!("/markets/{}", enc(t))).await {
-            Ok(v) => {
-                let status = v
-                    .get("market")
-                    .map(|m| text(m, "status"))
-                    .unwrap_or_default();
-                if status != "active" {
-                    return Some((false, format!("Kalshi 市场 {t} 状态是 {status}，不在交易")));
-                }
-            }
-            Err(e) => {
-                debug!(market = %s.market, ticker = %t, "复查 Kalshi 市场失败：{e}");
-                return None;
-            }
-        }
-    }
-    Some((true, "Kalshi 显示正在交易".to_string()))
-}
-
-/// 复查所有订阅的交易状态并通知引擎。返回 false 表示引擎已经退出。
-async fn recheck(
-    http: &reqwest::Client,
-    cfg: &KalshiConfig,
-    subs: &[KalshiSub],
-    ev_tx: &UnboundedSender<Event>,
-) -> bool {
-    for s in subs {
-        let Some((usable, reason)) = sub_status(http, cfg, s).await else {
-            continue;
-        };
-        let ev = Event::ReferenceStatus {
-            market: s.market.clone(),
-            source: RefSource::Kalshi,
-            usable,
-            reason,
-        };
-        if ev_tx.send(ev).is_err() {
-            return false;
-        }
-    }
-    true
 }
 
 /// 启动时核对失败（网络等）：后台重试，成功后补上订阅。
@@ -739,6 +875,284 @@ mod tests {
         // 空簿 / 未知 ticker：没有信号
         let empty = book_for(&json!({"yes_dollars": [], "no_dollars": []}), None, now);
         assert!(empty.signal(0.03, 50.0).is_none());
+    }
+
+    fn sub(market: &str, a: &str, b: Option<&str>) -> KalshiSub {
+        KalshiSub {
+            market: market.into(),
+            a_ticker: a.into(),
+            b_ticker: b.map(String::from),
+        }
+    }
+
+    #[test]
+    fn ticker_missing_from_the_batch_is_no_price_not_half_a_book() {
+        let now = Utc::now();
+        let a = json!({"yes_dollars": [["0.6800", "88.00"]], "no_dollars": [["0.2900", "200.00"]]});
+        let b = json!({"yes_dollars": [["0.2700", "150.00"]], "no_dollars": [["0.6900", "40.00"]]});
+        let both = HashMap::from([("A".to_string(), a.clone()), ("B".to_string(), b.clone())]);
+        let s = sub("m1", "A", Some("B"));
+        let full = sub_book(&s, &both, now).unwrap();
+        assert_eq!(full.top().bid.unwrap().price, 0.69, "合并了 B 的 NO 买单");
+        // B 队的市场不在返回里：以前当成“没有 B 市场”只用 A 的一半（买一变成 0.68），当成正常价格
+        let only_a = HashMap::from([("A".to_string(), a.clone())]);
+        assert_eq!(sub_book(&s, &only_a, now).unwrap_err(), "B");
+        // A 队的不在：同样没有价格
+        let only_b = HashMap::from([("B".to_string(), b)]);
+        assert_eq!(sub_book(&s, &only_b, now).unwrap_err(), "A");
+        // 本来就只有 A 市场的订阅（有平局的事件）：A 在就行
+        let single = sub("m2", "A", None);
+        assert_eq!(
+            sub_book(&single, &only_a, now)
+                .unwrap()
+                .top()
+                .bid
+                .unwrap()
+                .price,
+            0.68
+        );
+    }
+
+    #[test]
+    fn status_round_checks_one_ticker_at_a_time_and_concludes_per_match() {
+        let subs = vec![
+            sub("m1", "A1", Some("B1")),
+            sub("m2", "A2", Some("B2")),
+            sub("m3", "A3", None),
+            sub("m4", "A4", Some("B4")),
+        ];
+        let mut r = StatusRound::start(&subs);
+        let step = |r: &mut StatusRound, status: Option<&str>| {
+            let (m, t) = r.next().expect("这一轮还没查完");
+            let out = r.record(&m, &t, status);
+            (m, t, out)
+        };
+        // m1：两个市场都 active，查完第二个才报“正在交易”
+        let (_, t, out) = step(&mut r, Some("active"));
+        assert_eq!(t, "A1");
+        assert!(out.is_none(), "只查了一个，还不能下结论");
+        let (m, t, out) = step(&mut r, Some("active"));
+        assert_eq!((m.as_str(), t.as_str()), ("m1", "B1"));
+        assert!(out.unwrap().0);
+        // m2：A 已经结算 → 马上报不可用，B 不用再查
+        let (m, _, out) = step(&mut r, Some("finalized"));
+        let (usable, reason) = out.unwrap();
+        assert_eq!(m, "m2");
+        assert!(
+            !usable && reason.contains("A2") && reason.contains("finalized"),
+            "{reason}"
+        );
+        // m3：只有一个市场
+        let (m, t, out) = step(&mut r, Some("active"));
+        assert_eq!(
+            (m.as_str(), t.as_str()),
+            ("m3", "A3"),
+            "跳过了 m2 剩下的 B2"
+        );
+        assert!(out.unwrap().0);
+        // m4：A 没查到（超时 / 限流），B 是 active → 没有结论，保持原状
+        let (_, _, out) = step(&mut r, None);
+        assert!(out.is_none());
+        let (m, t, out) = step(&mut r, Some("active"));
+        assert_eq!((m.as_str(), t.as_str()), ("m4", "B4"));
+        assert!(out.is_none(), "有一个没查清，不能报“正在交易”");
+        assert!(r.next().is_none(), "这一轮查完了");
+        // 没查清的那个之后查到“不在交易”仍然算数
+        let mut r = StatusRound::start(&subs[3..]);
+        step(&mut r, None);
+        let (_, _, out) = step(&mut r, Some("closed"));
+        assert!(!out.unwrap().0);
+    }
+
+    /// 本地假 Kalshi：按请求路径返回（延迟毫秒, 状态码, JSON）。
+    async fn mock_kalshi(handler: fn(&str) -> (u64, u16, String)) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let (delay, status, text) = handler(&path);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// 订单簿接口：请求里的每个 ticker 都给一本正常的盘口，除了名字里带 MISSING 的。
+    fn books_response(path: &str) -> String {
+        let obs: Vec<Value> = path
+            .split(['?', '&'])
+            .filter_map(|kv| kv.strip_prefix("tickers="))
+            .filter(|t| !t.contains("MISSING"))
+            .map(|t| {
+                let fp = if t.starts_with('A') {
+                    json!({"yes_dollars": [["0.6800", "500.00"]], "no_dollars": [["0.3000", "500.00"]]})
+                } else {
+                    json!({"yes_dollars": [["0.3000", "500.00"]], "no_dollars": [["0.6800", "500.00"]]})
+                };
+                json!({"ticker": t, "orderbook_fp": fp})
+            })
+            .collect();
+        json!({"orderbooks": obs}).to_string()
+    }
+
+    struct Seen {
+        /// 每场比赛收到盘口的时刻、有没有价格
+        frames: HashMap<MarketId, Vec<(std::time::Instant, bool)>>,
+        status: Vec<(MarketId, bool, String)>,
+    }
+
+    /// 用假 Kalshi 跑一段时间的轮询，收集发给引擎的事件。
+    async fn poll_for(
+        handler: fn(&str) -> (u64, u16, String),
+        subs: Vec<KalshiSub>,
+        timing: Timing,
+        run_ms: u64,
+    ) -> Seen {
+        let base_url = mock_kalshi(handler).await;
+        let cfg = KalshiConfig {
+            base_url,
+            ..Default::default()
+        };
+        let http = client().unwrap();
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_sub_tx, sub_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            poll_loop(&http, &cfg, subs, ev_tx, sub_rx, timing).await;
+        });
+        let mut seen = Seen {
+            frames: HashMap::new(),
+            status: Vec::new(),
+        };
+        let end = tokio::time::Instant::now() + std::time::Duration::from_millis(run_ms);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(end, ev_rx.recv()).await {
+            match ev {
+                Event::Reference { market, signal, .. } => seen
+                    .frames
+                    .entry(market)
+                    .or_default()
+                    .push((std::time::Instant::now(), signal.is_some())),
+                Event::ReferenceStatus {
+                    market,
+                    usable,
+                    reason,
+                    ..
+                } => seen.status.push((market, usable, reason)),
+                _ => {}
+            }
+        }
+        task.abort();
+        seen
+    }
+
+    fn ms(n: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(n)
+    }
+
+    #[tokio::test]
+    async fn slow_status_rechecks_do_not_stall_book_polling() {
+        // 状态接口很慢（每个 ticker 400 毫秒，超过复查的超时）；盘口接口正常。
+        // 以前到点后在循环里把 10 个 ticker 挨个查完才继续拉盘口：这里会停 4 秒（实盘是一分多钟，
+        // 超过引擎的过期时间）。现在每个周期最多等一个 ticker 的超时。
+        fn handler(path: &str) -> (u64, u16, String) {
+            if path.starts_with("/markets/orderbooks") {
+                (0, 200, books_response(path))
+            } else {
+                (
+                    400,
+                    200,
+                    json!({"market": {"status": "active"}}).to_string(),
+                )
+            }
+        }
+        let subs: Vec<KalshiSub> = (0..5)
+            .map(|i| sub(&format!("m{i}"), &format!("A{i}"), Some(&format!("B{i}"))))
+            .collect();
+        let timing = Timing {
+            base: ms(20),
+            max_wait: ms(40),
+            recheck_every: ms(100),
+            status_timeout: ms(50),
+        };
+        let seen = poll_for(handler, subs, timing, 1500).await;
+        let frames = &seen.frames["m0"];
+        assert!(frames.iter().all(|(_, priced)| *priced));
+        // 只数复查开始以后（第一次盘口之后 300 毫秒起）的那 1.2 秒：正常每 50 毫秒左右一次，
+        // 有二十来次；挨个查完整轮的话每 500 毫秒才一次，不设超时的话每 400 毫秒一次，只有两三次。
+        // 按次数判断，机器忙的时候偶尔卡一下不会误报
+        let t0 = frames[0].0;
+        let during = frames.iter().filter(|(t, _)| *t - t0 >= ms(300)).count();
+        assert!(during >= 8, "复查状态期间的 1.2 秒里只拉了 {during} 次盘口");
+        // 状态一个都没查到（全部超时）：不下结论
+        assert!(seen.status.is_empty(), "{:?}", seen.status);
+    }
+
+    #[tokio::test]
+    async fn status_recheck_reports_closed_markets_and_missing_books_carry_no_price() {
+        fn handler(path: &str) -> (u64, u16, String) {
+            if path.starts_with("/markets/orderbooks") {
+                (0, 200, books_response(path))
+            } else if path.ends_with("/B1") {
+                (
+                    0,
+                    200,
+                    json!({"market": {"status": "finalized"}}).to_string(),
+                )
+            } else if path.ends_with("/A2") {
+                (0, 429, "{}".into())
+            } else {
+                (0, 200, json!({"market": {"status": "active"}}).to_string())
+            }
+        }
+        let subs = vec![
+            sub("m0", "A0", Some("B0")),
+            sub("m1", "A1", Some("B1")),
+            sub("m2", "A2", Some("B2")),
+            // B 队的盘口不在批量返回里
+            sub("m3", "A3", Some("B3-MISSING")),
+        ];
+        let timing = Timing {
+            base: ms(10),
+            max_wait: ms(20),
+            recheck_every: ms(50),
+            status_timeout: ms(500),
+        };
+        let seen = poll_for(handler, subs, timing, 1200).await;
+        // m0 正在交易；m1 的 B 市场已结算 → 不可用；m2 有一个被限流没查到 → 不下结论
+        let last = |m: &str| seen.status.iter().rev().find(|(x, _, _)| x == m).cloned();
+        assert_eq!(last("m0").map(|x| x.1), Some(true));
+        let (_, usable, reason) = last("m1").expect("m1 应该有结论");
+        assert!(!usable && reason.contains("B1"), "{reason}");
+        assert!(last("m2").is_none(), "{:?}", seen.status);
+        // 盘口：m0 有价格；m3 每次都明确报“没有价格”，而不是用 A 队的一半合成
+        assert!(seen.frames["m0"].iter().all(|(_, priced)| *priced));
+        let m3 = &seen.frames["m3"];
+        assert!(
+            m3.len() >= 5 && m3.iter().all(|(_, priced)| !*priced),
+            "{}",
+            m3.len()
+        );
     }
 
     #[test]
