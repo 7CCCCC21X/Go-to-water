@@ -115,6 +115,15 @@ impl StateStore {
                         path.display()
                     )
                 })?;
+                // 程序写的状态文件一定带版本号和模式。`{}`、字段拼错的文件会被读成版本 0、模式为空，
+                // 以前照样接受：熔断记录、已实现亏损全部清零，等于悄悄“洗白”
+                if s.version == 0 || s.mode.is_empty() {
+                    bail!(
+                        "状态文件 {} 里没有版本号或运行模式（不是本程序写的，或者被改坏了）。\
+                         请检查；确实要从头开始的话，先把它改名备份（删掉会丢失熔断记录和已实现盈亏）",
+                        path.display()
+                    );
+                }
                 if s.version > STATE_VERSION {
                     bail!(
                         "状态文件 {} 的版本 {} 比程序支持的 {} 新，请升级程序",
@@ -223,10 +232,10 @@ fn claim(path: &Path) -> bool {
     }
 }
 
-/// 读出已认领的请求文件并删掉。删不掉就不处理（返回 None），免得下一轮重复执行。
-fn take_claimed(path: &Path) -> Option<String> {
-    let claimed = claimed_path(path);
-    let text = match std::fs::read_to_string(&claimed) {
+/// 读出已认领的请求文件（`path` 是认领后的名字）并删掉。删不掉就不处理（返回 None），
+/// 免得下一轮重复执行。
+fn take_file(claimed: &Path) -> Option<String> {
+    let text = match std::fs::read_to_string(claimed) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(String::new()),
         Err(e) => {
@@ -234,28 +243,86 @@ fn take_claimed(path: &Path) -> Option<String> {
             return None;
         }
     };
-    if let Err(e) = std::fs::remove_file(&claimed) {
+    if let Err(e) = std::fs::remove_file(claimed) {
         warn!(path = %claimed.display(), "删除请求文件失败，本次不处理：{e}");
         return None;
     }
     Some(text)
 }
 
-/// 读出请求文件的有效行并删掉文件。
+/// 读出请求的有效行，并删掉处理过的请求文件。请求可能来自：
 ///
-/// 先改名认领、再读、再删。`prematch-mm halt` 写请求是“读出旧内容 → 追加 → 整个替换”，
-/// 如果这里是“读 → 删”，它在两步之间替换进来的新请求会被一起删掉：命令行显示已写入，
-/// 程序却从没处理。认领之后它再写的是一个新文件，留给下一轮。
-/// 上次认领后没来得及处理（进程崩溃）留下的文件，这次一起处理。
+/// - 命令行（`prematch-mm halt` / `unhalt`）：每次写一个新文件 `state.halt.<编号>`，从不改别人的
+///   文件。以前是“读出旧内容 → 追加 → 整个替换”同一个文件：程序在它读和写之间处理掉旧请求的话，
+///   旧请求会被写回来再执行一次（例如一个早就处理过的解除，把之后新发生的熔断也解除了）；
+///   几个命令同时写还会互相覆盖临时文件，请求丢失；
+/// - 直接上传的 `state.halt`（例如 Railway 的卷上传）。
+///
+/// 每个文件先改名认领、再读、再删；上次认领后没来得及处理（进程崩溃）留下的 `.taking` 一起处理。
+/// 按文件名顺序处理（编号以时间开头）。写到一半的临时文件（`.tmp`）跳过。
 fn take_lines(path: &Path) -> Vec<String> {
-    let Some(mut text) = take_claimed(path) else {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
         return Vec::new();
     };
-    if claim(path) {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let prefix = format!("{name}.");
+    let mut leftovers: Vec<PathBuf> = Vec::new();
+    let mut requests: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let file = e.file_name().to_string_lossy().into_owned();
+            if !file.starts_with(&prefix) || file.ends_with(".tmp") {
+                continue;
+            }
+            if file.ends_with(".taking") {
+                leftovers.push(e.path());
+            } else {
+                requests.push(e.path());
+            }
+        }
+    }
+    leftovers.sort();
+    requests.sort();
+    let mut text = String::new();
+    for f in leftovers {
+        text.push_str(&take_file(&f).unwrap_or_default());
         text.push('\n');
-        text.push_str(&take_claimed(path).unwrap_or_default());
+    }
+    // 直接上传的那个文件
+    if claim(path) {
+        text.push_str(&take_file(&claimed_path(path)).unwrap_or_default());
+        text.push('\n');
+    }
+    for f in requests {
+        if claim(&f) {
+            text.push_str(&take_file(&claimed_path(&f)).unwrap_or_default());
+            text.push('\n');
+        }
     }
     parse_unhalt(&text)
+}
+
+/// 新请求文件的名字：`state.halt.<纳秒时间>-<进程号>-<序号>`，按名字排序就是写入顺序。
+fn new_request_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{}", unique_suffix()));
+    path.with_file_name(name)
+}
+
+fn unique_suffix() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!(
+        "{:020}-{}-{n:06}",
+        Utc::now().timestamp_nanos_opt().unwrap_or_default().max(0),
+        std::process::id()
+    )
 }
 
 /// 请求文件：每行一条（市场 id 或 `all`，暂停请求后面可以跟原因）；`#` 之后是注释。
@@ -270,14 +337,10 @@ pub fn parse_unhalt(text: &str) -> Vec<String> {
     out
 }
 
-/// 追加人工暂停的请求（`prematch-mm halt`）。
+/// 写一个人工暂停的请求（`prematch-mm halt`）：一个新的请求文件，见 [`take_lines`]。
 pub fn request_halt(state_path: &Path, ids: &[String], reason: &str) -> Result<PathBuf> {
-    let path = halt_path(state_path);
-    let mut all = match std::fs::read_to_string(&path) {
-        Ok(t) => parse_unhalt(&t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e).with_context(|| format!("读取 {} 失败", path.display())),
-    };
+    let path = new_request_path(&halt_path(state_path));
+    let mut all: Vec<String> = Vec::new();
     // 原因写在同一行里：换行和 # 会破坏文件格式，换成空格并合并多余空白
     let reason: String = reason
         .chars()
@@ -298,14 +361,11 @@ pub fn request_halt(state_path: &Path, ids: &[String], reason: &str) -> Result<P
     Ok(path)
 }
 
-/// 追加解除熔断的请求（`prematch-mm unhalt`）。运行中的程序几秒内处理；没在运行就下次启动时处理。
+/// 写一个解除熔断的请求（`prematch-mm unhalt`）：一个新的请求文件，见 [`take_lines`]。
+/// 运行中的程序几秒内处理；没在运行就下次启动时处理。
 pub fn request_unhalt(state_path: &Path, ids: &[String]) -> Result<PathBuf> {
-    let path = unhalt_path(state_path);
-    let mut all = match std::fs::read_to_string(&path) {
-        Ok(t) => parse_unhalt(&t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(e).with_context(|| format!("读取 {} 失败", path.display())),
-    };
+    let path = new_request_path(&unhalt_path(state_path));
+    let mut all: Vec<String> = Vec::new();
     for id in ids {
         if !all.contains(id) {
             all.push(id.clone());
@@ -327,14 +387,21 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         std::fs::create_dir_all(dir).with_context(|| format!("创建目录 {} 失败", dir.display()))?;
     }
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension()
-            .map(|e| e.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
+    // 临时文件名每次都不一样：几个进程（例如同时运行的命令行）写同一个文件时不会互相覆盖
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(format!(".{}.tmp", unique_suffix()));
+    let tmp = path.with_file_name(tmp_name);
     {
-        let mut f = std::fs::File::create(&tmp)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        // 状态和请求只给本账户读写（里面有持仓和盈亏）
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts
+            .open(&tmp)
             .with_context(|| format!("创建临时文件 {} 失败", tmp.display()))?;
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -408,37 +475,85 @@ mod tests {
 
     /// 程序读请求文件和命令行追加请求交错时，后写入的请求不能被悄悄删掉
     #[test]
-    fn a_request_written_while_the_engine_is_taking_is_not_lost() {
+    fn requests_are_never_rewritten_so_a_handled_one_cannot_come_back() {
         let dir = tmpdir("race");
         let path = dir.join("state.json");
         let (store, _) = StateStore::open(path.clone(), "live").unwrap();
-        let halt = halt_path(&path);
-        request_halt(&path, &["m1".into()], "先来的").unwrap();
-        // 程序认领了文件、还没读完的时候，命令行又写了一条
-        assert!(claim(&halt));
-        request_halt(&path, &["m2".into()], "后来的").unwrap();
-        assert_eq!(
-            parse_unhalt(&take_claimed(&halt).unwrap()),
-            vec!["m1 先来的"]
-        );
-        // 后来的那条还在，下一轮处理
+        // 命令行写了解除 m1，程序处理掉了
+        request_unhalt(&path, &["m1".into()]).unwrap();
+        assert_eq!(store.take_unhalt_requests(), vec!["m1".to_string()]);
+        // 之后 m1 又熔断了；再有人解除 m2：只能是 m2，处理过的 m1 不能被带回来
+        // （以前命令行是“读旧内容 → 追加 → 写回”，程序在它读和写之间处理的话，m1 会被写回来）
+        request_unhalt(&path, &["m2".into()]).unwrap();
+        assert_eq!(store.take_unhalt_requests(), vec!["m2".to_string()]);
+        assert!(store.take_unhalt_requests().is_empty());
+        // 按写入顺序处理；直接上传的 state.halt 也照常处理
+        request_halt(&path, &["m3".into()], "先来的").unwrap();
+        std::fs::write(halt_path(&path), "m4 上传的\n").unwrap();
+        request_halt(&path, &["m5".into()], "后来的").unwrap();
+        let got = store.take_halt_requests();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got[0], ("m4".to_string(), "上传的".to_string()));
+        assert_eq!(got[1], ("m3".to_string(), "先来的".to_string()));
+        assert_eq!(got[2], ("m5".to_string(), "后来的".to_string()));
+        // 认领之后进程崩溃：留下的文件下次一起处理；写到一半的临时文件不碰
+        let f = request_halt(&path, &["m6".into()], "崩溃前").unwrap();
+        assert!(claim(&f));
+        let tmp = dir.join("state.halt.99999-1-000001.tmp");
+        std::fs::write(&tmp, "m7 写到一半\n").unwrap();
         assert_eq!(
             store.take_halt_requests(),
-            vec![("m2".to_string(), "后来的".to_string())]
+            vec![("m6".to_string(), "崩溃前".to_string())]
         );
-        assert!(store.take_halt_requests().is_empty());
-        // 认领之后进程崩溃：留下的文件下次启动时和新请求一起处理
-        request_halt(&path, &["m3".into()], "崩溃前").unwrap();
-        assert!(claim(&halt));
-        request_halt(&path, &["m4".into()], "重启后").unwrap();
-        assert_eq!(
-            store.take_halt_requests(),
-            vec![
-                ("m3".to_string(), "崩溃前".to_string()),
-                ("m4".to_string(), "重启后".to_string())
-            ]
-        );
-        assert!(!claimed_path(&halt).exists() && !halt.exists());
+        assert!(tmp.exists());
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("state.halt") && !n.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn many_commands_at_once_lose_no_request() {
+        let dir = tmpdir("many");
+        let path = dir.join("state.json");
+        let (store, _) = StateStore::open(path.clone(), "live").unwrap();
+        let handles: Vec<_> = (0..50)
+            .map(|i| {
+                let p = path.clone();
+                std::thread::spawn(move || request_halt(&p, &[format!("m{i}")], "并发").map(|_| ()))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let mut got: Vec<String> = store
+            .take_halt_requests()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        got.sort();
+        got.dedup();
+        assert_eq!(got.len(), 50, "丢了请求：{got:?}");
+    }
+
+    #[test]
+    fn state_file_without_version_or_mode_is_refused() {
+        let dir = tmpdir("empty");
+        let path = dir.join("state.json");
+        for body in [
+            "{}",
+            r#"{"markets": {}}"#,
+            r#"{"version": 1, "markets": {}}"#,
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let e = StateStore::open(path.clone(), "live").err().expect(body);
+            assert!(format!("{e:#}").contains("版本号或运行模式"), "{e:#}");
+        }
+        std::fs::write(&path, r#"{"version": 1, "mode": "live", "markets": {}}"#).unwrap();
+        assert!(StateStore::open(path, "live").is_ok());
     }
 
     #[test]

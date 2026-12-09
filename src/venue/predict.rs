@@ -714,6 +714,118 @@ pub struct VenueOrder {
     pub status: String,
 }
 
+/// 自己的挂单拉取失败超过这么久：看不到成交、看不到被交易所取消的单，所有市场暂停报价。
+const OPEN_ORDERS_STALE_SECS: i64 = 30;
+
+/// 拉取自己挂单的健康状况。失败超过 [`OPEN_ORDERS_STALE_SECS`] 通知引擎暂停报价，恢复后再报。
+/// 以前失败只记 debug 日志：看不到成交了，程序却照常挂单，日志和看板上什么都没有。
+struct OpenOrdersHealth {
+    last_ok: DateTime<Utc>,
+    failures: u32,
+    degraded: bool,
+}
+
+impl OpenOrdersHealth {
+    fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            last_ok: now,
+            failures: 0,
+            degraded: false,
+        }
+    }
+
+    fn ok(&mut self, now: DateTime<Utc>, ev_tx: &mpsc::UnboundedSender<Event>) {
+        self.last_ok = now;
+        self.failures = 0;
+        if self.degraded {
+            self.degraded = false;
+            info!("拉取自己的挂单恢复正常");
+            let _ = ev_tx.send(Event::VenueHealth {
+                healthy: true,
+                reason: String::new(),
+            });
+        }
+    }
+
+    fn failed(
+        &mut self,
+        now: DateTime<Utc>,
+        err: &dyn std::fmt::Display,
+        ev_tx: &mpsc::UnboundedSender<Event>,
+    ) {
+        self.failures += 1;
+        let down = (now - self.last_ok).num_seconds();
+        if self.failures == 3 || self.failures.is_multiple_of(30) {
+            warn!(failures = self.failures, "拉取自己的挂单连续失败：{err}");
+        } else {
+            debug!("拉取自己的挂单失败：{err}");
+        }
+        if !self.degraded && down >= OPEN_ORDERS_STALE_SECS {
+            self.degraded = true;
+            let _ = ev_tx.send(Event::VenueHealth {
+                healthy: false,
+                reason: format!(
+                    "已经 {down} 秒拉不到自己的挂单（看不到成交和被交易所取消的单）：{err}"
+                ),
+            });
+        }
+    }
+}
+
+/// 后台轮询的失败记录：连续失败时提醒（第 3 次起 warn，之后每分钟最多一条），恢复时说一声。
+/// 以前这些失败只记 debug 日志，默认级别下看不到。
+#[derive(Default)]
+struct PollHealth {
+    failures: u32,
+    warned_at: Option<DateTime<Utc>>,
+}
+
+impl PollHealth {
+    fn ok(&mut self, what: &str) {
+        if self.warned_at.is_some() {
+            info!("{what}恢复正常");
+        }
+        self.failures = 0;
+        self.warned_at = None;
+    }
+
+    fn failed(&mut self, what: &str, err: &dyn std::fmt::Display) {
+        self.failures += 1;
+        let now = Utc::now();
+        if self.failures >= 3
+            && self
+                .warned_at
+                .is_none_or(|t| now - t >= Duration::minutes(1))
+        {
+            self.warned_at = Some(now);
+            warn!(failures = self.failures, "{what}连续失败：{err}");
+        } else {
+            debug!("{what}失败：{err}");
+        }
+    }
+}
+
+/// 起一个后台任务；它 panic 了就熔断所有市场（看不到余额 / 成交 / 市场状态时不能继续报价）。
+/// 以前任务悄悄死掉，程序照常挂单。正常结束（例如比赛已开始、不再拉盘口）不算。
+fn spawn_watched<F>(name: &'static str, ev_tx: mpsc::UnboundedSender<Event>, fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(e) = tokio::spawn(fut).await
+            && e.is_panic()
+        {
+            let reason = format!("后台任务「{name}」异常退出（panic），请检查日志并重启程序");
+            error!("{reason}");
+            let _ = ev_tx.send(Event::Halt {
+                market: None,
+                reason,
+                unknown_exposure: false,
+            });
+        }
+    });
+}
+
 /// `GET /v1/orders/{hash}` 的 200 响应：必须带一个能解析的 `data` 订单。
 pub fn parse_order_response(v: &Value) -> Result<VenueOrder, RestError> {
     v.get("data")
@@ -722,7 +834,14 @@ pub fn parse_order_response(v: &Value) -> Result<VenueOrder, RestError> {
 }
 
 /// 登录后这么久之内的 401 不触发重新登录（见 `request`）。
-const JWT_FRESH_SECS: i64 = 60;
+const JWT_FRESH_SECS: i64 = 10;
+
+/// 登录失败后这么久之内，为同一个失效 JWT 排队的请求直接一起失败，不再一个接一个地重新登录。
+const AUTH_FAIL_SHARE_SECS: u64 = 5;
+
+/// 最近一次登录失败：当时失效的 JWT（签发时间）、什么时候、错误信息。
+#[derive(Default)]
+struct AuthFailure(Option<(Option<DateTime<Utc>>, std::time::Instant, String)>);
 
 /// 启动时撤掉遗留挂单后，等这么久再读链上持仓（撤单前已撮合的部分要结算）。
 const STARTUP_SETTLE_SECS: u64 = 15;
@@ -789,7 +908,7 @@ pub struct PredictRest {
     api_key: Option<String>,
     wallet: Option<Arc<Wallet>>,
     jwt: tokio::sync::RwLock<Option<(String, DateTime<Utc>)>>,
-    auth_lock: tokio::sync::Mutex<()>,
+    auth_lock: tokio::sync::Mutex<AuthFailure>,
     rate: Mutex<HashMap<RateFamily, RateState>>,
 }
 
@@ -802,13 +921,13 @@ impl PredictRest {
         Ok(Self {
             rpc_url,
             http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(HTTP_TIMEOUT_SECS))
                 .build()?,
             cfg,
             api_key,
             wallet,
             jwt: tokio::sync::RwLock::new(None),
-            auth_lock: tokio::sync::Mutex::new(()),
+            auth_lock: tokio::sync::Mutex::new(AuthFailure::default()),
             rate: Mutex::new(HashMap::new()),
         })
     }
@@ -867,7 +986,7 @@ impl PredictRest {
         r.reset_at
             .map(|t| (t - Utc::now()).to_std().unwrap_or_default())
             .unwrap_or(std::time::Duration::from_secs(1))
-            .min(std::time::Duration::from_secs(60))
+            .min(std::time::Duration::from_millis(MAX_RATE_WAIT_MS - 200))
             + std::time::Duration::from_millis(200)
     }
 
@@ -998,13 +1117,30 @@ impl PredictRest {
     /// 单飞重新登录：并发的 401 只触发一次登录。`failed_with` 是返回 401 的那次请求用的 JWT
     /// （发请求时记下的，而不是收到 401 之后再读）：如果现在的 JWT 已经不是它，说明别的请求已经刷新过了。
     async fn reauth(&self, failed_with: Option<DateTime<Utc>>) -> Result<()> {
-        let _g = self.auth_lock.lock().await;
+        let mut last = self.auth_lock.lock().await;
         let current = self.jwt.read().await.as_ref().map(|(_, t)| *t);
         if current.is_some() && current != failed_with {
             return Ok(());
         }
+        // 排在前面的请求刚为同一个失效的 JWT 登录过、失败了：一起失败。以前每个排队的请求都
+        // 再登录一次、每次都要等超时，全程占着下单 / 撤单 / 读取的并发名额，所有请求都被卡住
+        if let Some((with, at, err)) = &last.0
+            && *with == failed_with
+            && at.elapsed() < std::time::Duration::from_secs(AUTH_FAIL_SHARE_SECS)
+        {
+            bail!("刚才重新登录失败：{err}");
+        }
         warn!("Predict 返回 401，重新登录");
-        self.authenticate().await
+        match self.authenticate().await {
+            Ok(()) => {
+                last.0 = None;
+                Ok(())
+            }
+            Err(e) => {
+                last.0 = Some((failed_with, std::time::Instant::now(), format!("{e:#}")));
+                Err(e)
+            }
+        }
     }
 
     /// 定时续期：和 401 重新登录共用同一把锁，不会同时登录两次。
@@ -1092,6 +1228,8 @@ impl PredictRest {
     ) -> Result<RemoveResult, RestError> {
         let mut total = RemoveResult::default();
         let mut stack: Vec<Vec<String>> = ids.chunks(REMOVE_BATCH).map(|c| c.to_vec()).collect();
+        let jwt_at_start = self.jwt.read().await.as_ref().map(|(_, t)| *t);
+        let mut auth_checked = false;
         while let Some(batch) = stack.pop() {
             let result = match permits {
                 Some(p) => remove_paced(self, p, false, &batch).await,
@@ -1100,6 +1238,21 @@ impl PredictRest {
             match result {
                 Ok(r) => total.merge(r),
                 Err(e) if e.status() == Some(401) && e.code() != "reauth_failed" => {
+                    // 整批 401 也可能是登录失效（刚登录不久就被别处的登录顶掉时，请求里不会自动
+                    // 重新登录）：先确认登录有效（别人已经重新登录过就不用再登），再拆批找坏 id。
+                    // 否则每一张好单都会被当成“不属于这个账户”
+                    if !auth_checked && self.cfg.use_jwt && self.wallet.is_some() {
+                        auth_checked = true;
+                        self.reauth(jwt_at_start)
+                            .await
+                            .map_err(|e| RestError::Status {
+                                status: 401,
+                                code: "reauth_failed".into(),
+                                message: format!("{e:#}"),
+                            })?;
+                        stack.push(batch);
+                        continue;
+                    }
                     if batch.len() == 1 {
                         warn!(id = %batch[0], "撤单 401：这个订单 id 不属于当前账户或已失效");
                         total.invalid.extend(batch);
@@ -1528,6 +1681,9 @@ pub struct Tracked {
     pub checks: u32,
     /// 应在簿上的单连续“查不到”（404）的次数
     pub not_found: u32,
+    /// 第几次发请求（每次 `begin` 加一）。回执带着发请求时的号，对不上的是过时的回执，丢掉：
+    /// 在途超时后又发了新请求，旧请求的回执晚到时不能改掉新状态
+    pub op: u64,
     /// 连续查询失败次数（退避用）
     pub errors: u32,
     /// 已告诉引擎这张单结束了（Cancelled / Rejected / 成交完）
@@ -1547,6 +1703,7 @@ impl Tracked {
         self.in_flight = true;
         self.in_flight_since = Some(now);
         self.next_check = None;
+        self.op += 1;
     }
 
     /// 交易所单位 → 股（wei）。
@@ -1624,8 +1781,19 @@ const NOT_FOUND_CONFIRM: u32 = 3;
 const ORPHAN_RESEND_SECS: i64 = 10;
 /// 已撮合、等结算的单多久查一次。
 const SETTLING_POLL_SECS: i64 = 2;
-/// 在途请求超过这么久没回来：当作丢了，重新查。
-const IN_FLIGHT_TIMEOUT_SECS: i64 = 60;
+/// 在途请求超过这么久没回来：当作丢了，重新查。必须比最慢的正常请求还长：撤单遇到限流
+/// 要等限流重置（每次最多约 60 秒、重试两次），每次请求还可能先重新登录（两个请求）。
+/// 以前是 60 秒，正常等限流的撤单还没回来就又发一次，回执交叉、状态被旧回执改乱。
+/// 就算真的超时了，旧请求晚到的回执也会被丢掉（见 `Tracked::op`）。
+const IN_FLIGHT_TIMEOUT_SECS: i64 = 300;
+/// HTTP 请求超时（秒）。
+const HTTP_TIMEOUT_SECS: u64 = 10;
+/// 撤单被限流（429）时最多重试几次（见 `remove_paced`）。
+const REMOVE_429_RETRIES: u32 = 2;
+/// 等限流重置最多等多久（毫秒，见 `PredictRest::reset_wait`）。
+const MAX_RATE_WAIT_MS: u64 = 60_200;
+/// 下单请求发出去这么久还没有结果（任务异常退出）：当作结果未知，按 hash 去查。
+const PLACING_TIMEOUT_SECS: i64 = 120;
 
 fn fill_report(t: &Tracked, delta_wei: u128, total_raw: u128, now: DateTime<Utc>) -> ExecReport {
     ExecReport::Fill {
@@ -1690,6 +1858,7 @@ impl ExecState {
                 in_flight_since: None,
                 checks: 0,
                 not_found: 0,
+                op: 0,
                 errors: 0,
                 engine_closed: false,
                 faulted: false,
@@ -2375,10 +2544,40 @@ impl ExecState {
     }
 
     /// 定时：到期的查询 / 重撤、在途请求的兜底、观察期结束的清理。
+    /// 这张单当前的请求号（见 `Tracked::op`）。
+    pub fn op_of(&self, client_id: u64) -> Option<u64> {
+        self.tracked.get(&client_id).map(|t| t.op)
+    }
+
+    /// 回执是不是这张单最近一次请求的（不是超时后被新请求取代的旧请求）。
+    pub fn is_current(&self, client_id: u64, op: u64) -> bool {
+        self.op_of(client_id) == Some(op)
+    }
+
+    /// 一批撤单回执里，还是各自最近一次请求的那些单。
+    pub fn current_ids(&self, client_ids: &[u64], ops: &[u64]) -> Vec<u64> {
+        client_ids
+            .iter()
+            .zip(ops)
+            .filter(|(c, op)| self.is_current(**c, **op))
+            .map(|(c, _)| *c)
+            .collect()
+    }
+
     pub fn on_tick(&mut self, now: DateTime<Utc>) -> Vec<IoAction> {
         let mut out = Vec::new();
         let mut drop_ids = Vec::new();
         for t in self.tracked.values_mut() {
+            // 下单请求一直没有结果（发请求的任务异常退出）：当作结果未知，按 hash 去查，
+            // 不能永远停在“下单中”（这一侧一直不能挂单）
+            if t.state == TState::Placing
+                && !t.in_flight
+                && now - t.created_at > Duration::seconds(PLACING_TIMEOUT_SECS)
+            {
+                warn!(market = %t.market, client_id = t.client_id, "下单请求超过 {PLACING_TIMEOUT_SECS} 秒没有结果，按 hash 查询");
+                t.state = TState::Unknown;
+                t.schedule(now, NextAction::Query);
+            }
             if t.in_flight
                 && t.in_flight_since
                     .is_some_and(|s| now - s > Duration::seconds(IN_FLIGHT_TIMEOUT_SECS))
@@ -2461,11 +2660,14 @@ enum Internal {
     },
     Removed {
         client_ids: Vec<u64>,
+        /// 每张单发请求时的请求号（见 `Tracked::op`）
+        ops: Vec<u64>,
         result: Result<RemoveResult, RestError>,
     },
     OpenOrders(Result<Vec<VenueOrder>, RestError>),
     OrderStatus {
         client_id: u64,
+        op: u64,
         result: Result<Option<VenueOrder>, RestError>,
     },
     Balances {
@@ -2693,6 +2895,11 @@ impl PredictExecutor {
             // 再读一次，确认真的清干净了。撤单返回 401 的 id（记在 invalid 里）并没有被撤掉；
             // 带着它们启动的话，这些单不在本地账本里：成交了没人记账，也不计入风控
             ensure_no_leftovers(&self.rest, &self.state.tokens, r.invalid.len()).await?;
+        } else {
+            // 没有遗留挂单也要等：停机前已撮合、还在结算的单不在 OPEN 列表里，立刻读余额的话
+            // 持仓偏小（成交还没到账），之后到账时会被余额核对当成“对不上”而熔断
+            info!("等 {STARTUP_SETTLE_SECS} 秒让停机前已撮合的成交结算完再读持仓");
+            tokio::time::sleep(std::time::Duration::from_secs(STARTUP_SETTLE_SECS)).await;
         }
         // 持仓：链上余额为准，成本用 Predict 的平均买入价
         for id in &ids {
@@ -2711,20 +2918,27 @@ impl PredictExecutor {
                 });
                 continue;
             }
-            let pos = self
-                .rest
-                .positions(&m.market_id)
-                .await
-                .map_err(|e| anyhow!("{id}: 读取持仓失败：{e}"))?;
-            let cost_of = |token: &str, amount: u128| -> Option<f64> {
-                if amount == 0 {
-                    return Some(0.0);
+            // 平均价只有在 Predict 记的持仓数量和链上一致时才是这批持仓的成本：它的持仓索引
+            // 落后（刚成交、刚卖出）时，拿旧均价乘新数量会把成本算错。对不上就等几秒再读
+            let mut costs = (None, None);
+            for attempt in 0..POSITION_READ_ATTEMPTS {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 }
-                pos.get(token)
-                    .and_then(|(_, avg)| *avg)
-                    .map(|avg| avg * amount as f64 / WEI as f64)
-            };
-            match (cost_of(&m.token_a, a), cost_of(&m.token_b, b)) {
+                let pos = self
+                    .rest
+                    .positions(&m.market_id)
+                    .await
+                    .map_err(|e| anyhow!("{id}: 读取持仓失败：{e}"))?;
+                costs = (
+                    position_cost(&pos, &m.token_a, a),
+                    position_cost(&pos, &m.token_b, b),
+                );
+                if costs.0.is_some() && costs.1.is_some() {
+                    break;
+                }
+            }
+            match costs {
                 (Some(ca), Some(cb)) => {
                     let _ = ev_tx.send(Event::PositionSync {
                         market: id.clone(),
@@ -2739,7 +2953,8 @@ impl PredictExecutor {
                         market: Some(id.clone()),
                         unknown_exposure: true,
                         reason: format!(
-                            "链上有持仓（A {:.2} / B {:.2}）但拿不到平均成本，无法计算风险，请人工处理",
+                            "链上有持仓（A {:.2} / B {:.2}），但 Predict 记的持仓数量和链上对不上或没有平均成本，\
+                             无法计算风险。过一会儿重启程序再试；一直这样请人工处理",
                             a as f64 / WEI as f64,
                             b as f64 / WEI as f64
                         ),
@@ -2849,12 +3064,19 @@ impl PredictExecutor {
         cancel_permits: &Arc<Semaphore>,
         read_permits: &Arc<Semaphore>,
     ) {
+        let ops_of = |ids: &[u64]| -> Vec<u64> {
+            ids.iter()
+                .map(|c| self.state.op_of(*c).unwrap_or(0))
+                .collect()
+        };
         if self.dry_run {
             match a {
                 IoAction::RemoveIds { client_ids, ids } => {
                     info!(?ids, "[dry-run] 撤单");
+                    let ops = ops_of(&client_ids);
                     let _ = itx.send(Internal::Removed {
                         client_ids,
+                        ops,
                         result: Ok(RemoveResult {
                             removed: ids,
                             ..Default::default()
@@ -2863,8 +3085,10 @@ impl PredictExecutor {
                 }
                 IoAction::RemoveHashes { client_ids, hashes } => {
                     info!(?hashes, "[dry-run] 撤单");
+                    let ops = ops_of(&client_ids);
                     let _ = itx.send(Internal::Removed {
                         client_ids,
+                        ops,
                         result: Ok(RemoveResult {
                             removed: hashes,
                             ..Default::default()
@@ -2875,6 +3099,7 @@ impl PredictExecutor {
                 IoAction::QueryHash { client_id, .. } => {
                     let _ = itx.send(Internal::OrderStatus {
                         client_id,
+                        op: self.state.op_of(client_id).unwrap_or(0),
                         result: Ok(None),
                     });
                 }
@@ -2887,16 +3112,26 @@ impl PredictExecutor {
         match a {
             IoAction::RemoveIds { client_ids, ids } => {
                 let permits = cancel_permits.clone();
+                let ops = ops_of(&client_ids);
                 tokio::spawn(async move {
                     let result = remove_paced(&rest, &permits, false, &ids).await;
-                    let _ = itx.send(Internal::Removed { client_ids, result });
+                    let _ = itx.send(Internal::Removed {
+                        client_ids,
+                        ops,
+                        result,
+                    });
                 });
             }
             IoAction::RemoveHashes { client_ids, hashes } => {
                 let permits = cancel_permits.clone();
+                let ops = ops_of(&client_ids);
                 tokio::spawn(async move {
                     let result = remove_paced(&rest, &permits, true, &hashes).await;
-                    let _ = itx.send(Internal::Removed { client_ids, result });
+                    let _ = itx.send(Internal::Removed {
+                        client_ids,
+                        ops,
+                        result,
+                    });
                 });
             }
             IoAction::RemoveOrphans { ids } => {
@@ -2917,10 +3152,15 @@ impl PredictExecutor {
             }
             IoAction::QueryHash { client_id, hash } => {
                 let permits = read_permits.clone();
+                let op = self.state.op_of(client_id).unwrap_or(0);
                 tokio::spawn(async move {
                     let _p = permits.acquire_owned().await;
                     let result = rest.order_by_hash(&hash).await;
-                    let _ = itx.send(Internal::OrderStatus { client_id, result });
+                    let _ = itx.send(Internal::OrderStatus {
+                        client_id,
+                        op,
+                        result,
+                    });
                 });
             }
         }
@@ -2956,7 +3196,7 @@ impl PredictExecutor {
                 let rest = self.rest.clone();
                 let ev_tx = ev_tx.clone();
                 let offset = period / n * i as u32;
-                tokio::spawn(async move {
+                spawn_watched("拉取 Predict 盘口", ev_tx.clone(), async move {
                     let mut tick =
                         tokio::time::interval_at(tokio::time::Instant::now() + offset, period);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3003,12 +3243,15 @@ impl PredictExecutor {
             let ev_tx = ev_tx.clone();
             let post_only = self.opts.post_only;
             let mut tick = every(self.cfg.market_poll_every);
-            tokio::spawn(async move {
+            spawn_watched("读取市场状态", ev_tx.clone(), async move {
+                let mut health: HashMap<MarketId, PollHealth> = HashMap::new();
                 loop {
                     tick.tick().await;
                     for m in markets.iter().filter(|m| active(m)) {
+                        let h = health.entry(m.id.clone()).or_default();
                         match rest.market(&m.market_id).await {
                             Ok(v) => {
+                                h.ok(&format!("{} 读取市场状态", m.id));
                                 let (tradable, reason) = tradable(&v, post_only);
                                 if ev_tx
                                     .send(Event::VenueStatus {
@@ -3021,7 +3264,7 @@ impl PredictExecutor {
                                     return;
                                 }
                             }
-                            Err(e) => debug!(market = %m.id, "读取市场状态失败：{e}"),
+                            Err(e) => h.failed(&format!("{} 读取市场状态", m.id), &e),
                         }
                     }
                 }
@@ -3035,7 +3278,7 @@ impl PredictExecutor {
             let rest = self.rest.clone();
             let itx = itx.clone();
             let mut tick = every(self.cfg.orders_poll_every);
-            tokio::spawn(async move {
+            spawn_watched("拉取自己的挂单", ev_tx.clone(), async move {
                 loop {
                     tick.tick().await;
                     if itx
@@ -3057,15 +3300,20 @@ impl PredictExecutor {
             let maker = self.maker;
             let usdt = self.usdt.clone();
             let mut tick = every(self.cfg.balance_poll_every);
-            tokio::spawn(async move {
+            let watch_tx = ev_tx.clone();
+            spawn_watched("链上余额核对", watch_tx, async move {
+                let mut health: HashMap<MarketId, PollHealth> = HashMap::new();
+                let mut usdt_health = PollHealth::default();
                 loop {
                     tick.tick().await;
                     for m in markets
                         .iter()
                         .filter(|m| Utc::now() < m.start + Duration::hours(3))
                     {
+                        let h = health.entry(m.id.clone()).or_default();
                         match Self::read_balances(&rest, &contracts, &maker, m).await {
                             Ok((block, a, b)) => {
+                                h.ok(&format!("{} 读取链上持仓", m.id));
                                 if itx
                                     .send(Internal::Balances {
                                         market: m.id.clone(),
@@ -3078,16 +3326,19 @@ impl PredictExecutor {
                                     return;
                                 }
                             }
-                            Err(e) => debug!(market = %m.id, "读取链上余额失败：{e:#}"),
+                            Err(e) => {
+                                h.failed(&format!("{} 读取链上持仓", m.id), &format!("{e:#}"))
+                            }
                         }
                     }
                     match rest.erc20_balance(&usdt, &maker).await {
                         Ok(v) => {
+                            usdt_health.ok("读取 USDT 余额");
                             let _ = ev_tx.send(Event::Collateral {
                                 usdt: v as f64 / WEI as f64,
                             });
                         }
-                        Err(e) => debug!("读取 USDT 余额失败：{e:#}"),
+                        Err(e) => usdt_health.failed("读取 USDT 余额", &format!("{e:#}")),
                     }
                 }
             });
@@ -3137,6 +3388,7 @@ impl PredictExecutor {
         let cancel_permits = Arc::new(Semaphore::new(self.cfg.cancel_concurrency.max(1)));
         let read_permits = Arc::new(Semaphore::new(4));
         self.spawn_pollers(&ev_tx, &itx);
+        let mut open_orders_health = OpenOrdersHealth::new(Utc::now());
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let send = |r: ExecReport| {
@@ -3156,13 +3408,30 @@ impl PredictExecutor {
                     let now = Utc::now();
                     match msg {
                         Internal::Placed { client_id, result } => self.state.on_placed(client_id, result, now),
-                        Internal::Removed { client_ids, result } => self.state.on_removed(&client_ids, result, now),
-                        Internal::OpenOrders(Ok(list)) => self.state.on_open_orders(&list, now),
+                        Internal::Removed { client_ids, ops, result } => {
+                            // 过时的回执（请求超时后又发过新请求）：这些单不用它更新
+                            let current = self.state.current_ids(&client_ids, &ops);
+                            if current.len() < client_ids.len() {
+                                debug!(stale = client_ids.len() - current.len(), "丢弃过时的撤单回执");
+                            }
+                            self.state.on_removed(&current, result, now)
+                        }
+                        Internal::OpenOrders(Ok(list)) => {
+                            open_orders_health.ok(now, &ev_tx);
+                            self.state.on_open_orders(&list, now)
+                        }
                         Internal::OpenOrders(Err(e)) => {
-                            debug!("拉取自己的挂单失败：{e}");
+                            open_orders_health.failed(now, &e, &ev_tx);
                             (vec![], vec![])
                         }
-                        Internal::OrderStatus { client_id, result } => self.state.on_order_status(client_id, result, now),
+                        Internal::OrderStatus { client_id, op, result } => {
+                            if self.state.is_current(client_id, op) {
+                                self.state.on_order_status(client_id, result, now)
+                            } else {
+                                debug!(client_id, "丢弃过时的查单回执");
+                                (vec![], vec![])
+                            }
+                        }
                         Internal::Balances { market, block, a, b } => {
                             if let Some(reason) = self.state.on_balances(&market, block, a, b) {
                                 error!(market = %market, "{reason}");
@@ -3186,6 +3455,26 @@ impl PredictExecutor {
 
 /// 运行中的撤单：每次尝试占一个撤单名额，被限流（429）时先**释放名额**再等窗口重置，
 /// 免得几个被限流的请求占满名额、把别的撤单也堵住。最多重试 2 次。
+/// 启动时读 Predict 持仓最多试几次（持仓数量和链上对不上时等 5 秒再读）。
+const POSITION_READ_ATTEMPTS: u32 = 3;
+
+/// 链上持有 `amount`（wei）的这个 token 的成本：Predict 记的持仓数量要和链上一致（索引没落后），
+/// 才用它的平均买入价。对不上、没有平均价时返回 None。
+pub fn position_cost(
+    pos: &HashMap<String, (u128, Option<f64>)>,
+    token: &str,
+    amount: u128,
+) -> Option<f64> {
+    if amount == 0 {
+        return Some(0.0);
+    }
+    let (pos_amount, avg) = pos.get(token)?;
+    if !near(*pos_amount, amount) {
+        return None;
+    }
+    avg.map(|avg| avg * amount as f64 / WEI as f64)
+}
+
 /// 启动时要清掉的遗留挂单：我们管理的 token 上、当前账户的所有 OPEN 订单。
 pub fn startup_leftovers(open: &[VenueOrder], tokens: &HashMap<String, MarketId>) -> Vec<String> {
     open.iter()
@@ -3230,7 +3519,7 @@ async fn remove_paced(
             rest.remove_once(by_hash, items).await
         };
         match result {
-            Err(e) if e.status() == Some(429) && attempt < 2 => {
+            Err(e) if e.status() == Some(429) && attempt < REMOVE_429_RETRIES => {
                 attempt += 1;
                 let wait = rest.reset_wait();
                 warn!(
@@ -4423,8 +4712,8 @@ token_b = "222"
         assert_eq!(a.len(), 1);
         let (_, a) = s.on_cancel(1, "m", t0());
         assert!(a.is_empty());
-        // 请求丢了（60 秒没回来）：兜底改为查单
-        let acts = s.on_tick(t0() + Duration::seconds(61));
+        // 请求丢了（超时没回来）：兜底改为查单
+        let acts = s.on_tick(t0() + Duration::seconds(IN_FLIGHT_TIMEOUT_SECS + 1));
         assert!(matches!(acts[..], [IoAction::QueryHash { .. }]), "{acts:?}");
     }
 
@@ -4436,6 +4725,244 @@ token_b = "222"
             r[0],
             ExecReport::CancelRejected { gone: true, .. }
         ));
+    }
+
+    /// 本地假服务器：处理函数拿到请求头（含请求行）和请求体。
+    async fn mock_http_full(handler: fn(&str, &str) -> (u16, String)) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head_end, len) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..i]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (i + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    let (status, text) = handler(&head, &body);
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                        text.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn jwt_rest(base: String) -> PredictRest {
+        let cfg = PredictConfig {
+            base_url: base,
+            use_jwt: true,
+            api_key_env: "PREMATCH_TEST_NO_SUCH_KEY".into(),
+            ..Default::default()
+        };
+        PredictRest::new(cfg, Some(Arc::new(Wallet::from_hex(TEST_KEY).unwrap()))).unwrap()
+    }
+
+    /// 登录失败时，排队等同一把锁的请求一起失败，不再一个接一个地重新登录（每次都要等超时）
+    #[tokio::test]
+    async fn a_failed_login_is_shared_by_the_requests_queued_behind_it() {
+        static LOGINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn handler(head: &str, _body: &str) -> (u16, String) {
+            if head.contains("/v1/auth") {
+                LOGINS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                return (500, r#"{"success":false,"message":"down"}"#.into());
+            }
+            (401, r#"{"success":false,"message":"Unauthorized"}"#.into())
+        }
+        let rest = Arc::new(jwt_rest(mock_http_full(handler).await));
+        *rest.jwt.write().await = Some(("expired".into(), Utc::now() - Duration::hours(25)));
+        let tasks: Vec<_> = (0..5)
+            .map(|_| {
+                let r = rest.clone();
+                tokio::spawn(async move { r.open_orders().await })
+            })
+            .collect();
+        for t in tasks {
+            assert!(t.await.unwrap().is_err());
+        }
+        assert_eq!(
+            LOGINS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "每个排队的请求都重新登录了一次"
+        );
+    }
+
+    /// 刚登录不久会话就被顶掉：整批撤单 401 不能直接拆批、把每一张好单都当成“不属于这个账户”。
+    /// 先重新登录确认，再撤
+    #[tokio::test]
+    async fn batch_cancel_with_an_invalidated_fresh_session_relogs_instead_of_marking_all_invalid()
+    {
+        fn handler(head: &str, body: &str) -> (u16, String) {
+            if head.starts_with("get /v1/auth/message") {
+                return (200, r#"{"success":true,"data":{"message":"hello"}}"#.into());
+            }
+            if head.starts_with("post /v1/auth") {
+                return (
+                    200,
+                    r#"{"success":true,"data":{"token":"new-token"}}"#.into(),
+                );
+            }
+            if !head.contains("bearer new-token") {
+                return (401, r#"{"success":false,"message":"Unauthorized"}"#.into());
+            }
+            let v: Value = serde_json::from_str(body).unwrap();
+            let ids = v["data"]["ids"].clone();
+            (
+                200,
+                json!({"success": true, "removed": ids, "noop": []}).to_string(),
+            )
+        }
+        let rest = jwt_rest(mock_http_full(handler).await);
+        // 2 秒前刚登录过（请求里不会因为 401 自动重新登录），但这个会话已经失效
+        *rest.jwt.write().await = Some(("old-token".into(), Utc::now() - Duration::seconds(2)));
+        let ids: Vec<String> = (0..4).map(|i| format!("ok{i}")).collect();
+        let r = rest.remove_orders_split(&ids, None).await.unwrap();
+        assert!(r.invalid.is_empty(), "好单被当成了无效：{:?}", r.invalid);
+        assert_eq!(r.removed.len(), 4, "{r:?}");
+    }
+
+    /// 拉不到自己的挂单超过 30 秒：通知引擎暂停报价（只通知一次），恢复后再通知
+    #[test]
+    fn open_order_poll_failures_pause_quoting_after_thirty_seconds() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let t = t0();
+        let mut h = OpenOrdersHealth::new(t);
+        let err = RestError::Transport("timeout".into());
+        h.failed(t + Duration::seconds(10), &err, &tx);
+        assert!(rx.try_recv().is_err(), "10 秒还不用暂停");
+        h.failed(t + Duration::seconds(31), &err, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::VenueHealth { healthy: false, .. })
+        ));
+        h.failed(t + Duration::seconds(40), &err, &tx);
+        assert!(rx.try_recv().is_err(), "只通知一次");
+        h.ok(t + Duration::seconds(45), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::VenueHealth { healthy: true, .. })
+        ));
+        h.ok(t + Duration::seconds(47), &tx);
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// 后台任务 panic：熔断所有市场；正常结束（例如比赛开始后不再拉盘口）不算
+    #[tokio::test]
+    async fn a_background_task_that_panics_halts_everything() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        spawn_watched("正常结束", tx.clone(), async {});
+        spawn_watched("出错", tx.clone(), async {
+            panic!("测试用的 panic");
+        });
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("应该收到熔断")
+            .unwrap();
+        match ev {
+            Event::Halt {
+                market: None,
+                reason,
+                ..
+            } => assert!(reason.contains("出错"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+                .await
+                .is_err(),
+            "正常结束的任务不该触发熔断"
+        );
+    }
+
+    /// 在途请求超时后又发了新请求：旧请求的回执晚到时要认得出来、丢掉
+    #[test]
+    fn a_late_reply_to_a_superseded_request_is_recognised() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        let t = t0() + Duration::seconds(10);
+        s.on_open_orders(&[], t);
+        assert!(queries(&s.on_tick(t), 1));
+        let first = s.op_of(1).unwrap();
+        // 一直没回来：超时后重新查
+        let later = t + Duration::seconds(IN_FLIGHT_TIMEOUT_SECS + 1);
+        assert!(queries(&s.on_tick(later), 1));
+        let second = s.op_of(1).unwrap();
+        assert!(second > first);
+        assert!(!s.is_current(1, first), "旧请求的回执要丢掉");
+        assert!(s.is_current(1, second));
+        assert_eq!(s.current_ids(&[1, 1], &[first, second]), vec![1]);
+    }
+
+    /// 超时要比最慢的正常请求长：撤单等限流重置（重试两次），每次请求还可能先重新登录
+    #[test]
+    fn in_flight_timeout_outlasts_the_slowest_legitimate_request() {
+        let per_try_ms = 4 * HTTP_TIMEOUT_SECS * 1000; // 请求 + 重新登录（两个请求）+ 重发
+        let slowest_ms = (REMOVE_429_RETRIES as u64 + 1) * per_try_ms
+            + REMOVE_429_RETRIES as u64 * MAX_RATE_WAIT_MS;
+        assert!(
+            (IN_FLIGHT_TIMEOUT_SECS as u64) * 1000 > slowest_ms + 30_000,
+            "最慢的正常撤单要 {slowest_ms} 毫秒"
+        );
+    }
+
+    /// 下单的任务异常退出、结果一直没回来：不能永远停在“下单中”，按 hash 去查
+    #[test]
+    fn a_placement_that_never_returns_is_resolved_by_query() {
+        let mut s = st();
+        track(&mut s, 1, "0xaa");
+        assert!(s.on_tick(t0() + Duration::seconds(60)).is_empty());
+        let acts = s.on_tick(t0() + Duration::seconds(PLACING_TIMEOUT_SECS + 1));
+        assert!(queries(&acts, 1), "{acts:?}");
+        assert_eq!(s.tracked[&1].state, TState::Unknown);
+    }
+
+    /// 启动时的成本：Predict 记的持仓数量和链上对不上（索引落后）时不能拿它的均价算
+    #[test]
+    fn startup_cost_needs_the_position_amount_to_match_the_chain() {
+        let pos: HashMap<String, (u128, Option<f64>)> = HashMap::from([
+            ("111".to_string(), (100 * WEI, Some(0.10))),
+            ("222".to_string(), (40 * WEI, None)),
+        ]);
+        let close = |x: Option<f64>, y: f64| x.is_some_and(|x| (x - y).abs() < 1e-9);
+        assert!(close(position_cost(&pos, "111", 100 * WEI), 10.0));
+        assert_eq!(
+            position_cost(&pos, "111", 150 * WEI),
+            None,
+            "链上 150 股，Predict 还记着 100 股"
+        );
+        assert_eq!(position_cost(&pos, "222", 40 * WEI), None, "没有均价");
+        assert_eq!(position_cost(&pos, "333", 5 * WEI), None);
+        assert_eq!(position_cost(&pos, "333", 0), Some(0.0));
     }
 
     /// 极简 HTTP 服务器：每个连接只处理一个请求，按 `handler(请求体)` 回 (状态码, JSON)。

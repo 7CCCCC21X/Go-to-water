@@ -1522,7 +1522,7 @@ fn print_halted(path: &std::path::Path, saved: &state::SavedState) {
                 .map(|t| format!("（{}）", t.format("%Y-%m-%d %H:%M:%S UTC")))
                 .unwrap_or_default(),
             if m.unknown_exposure {
-                "  [持仓未核实：按单场亏损上限占用额度]"
+                "  [持仓未核实：按单场亏损上限占用额度；要先重启程序（持仓从链上重新同步）才能解除]"
             } else {
                 ""
             },
@@ -2223,6 +2223,12 @@ async fn cmd_run(
         while engine.open_order_count() > 0 {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
+                // 执行任务在排空期间退出了：撤单已经发不出去，不用再等
+                r = &mut exec_done => {
+                    error!("实盘执行任务在停机排空期间退出（{r:?}）：剩下的单撤不掉了");
+                    exec_alive = false;
+                    break;
+                }
                 ev = ev_rx.recv() => match ev {
                     Some(ev) => engine.handle(ev, Utc::now()),
                     None => break,
@@ -2230,7 +2236,7 @@ async fn cmd_run(
                 _ = drain_tick.tick() => engine.handle(Event::Tick, Utc::now()),
             }
         }
-    } else {
+    } else if !is_live {
         // 模拟盘有撤单延迟时，等模拟的撤单生效（否则会误报“仍有未撤订单”）
         let step = std::time::Duration::from_millis(cfg.engine.paper_latency_ms + 50);
         for _ in 0..20 {

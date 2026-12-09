@@ -94,6 +94,12 @@ pub enum Event {
         tradable: bool,
         reason: String,
     },
+    /// 执行通道整体是否健康：看不到自己的挂单和成交（拉取挂单一直失败）、后台任务异常退出时
+    /// 不能继续报价（成交了也不知道）。恢复后再报。
+    VenueHealth {
+        healthy: bool,
+        reason: String,
+    },
     /// 钱包里的 USDT 余额（实盘）。
     Collateral {
         usdt: f64,
@@ -495,6 +501,8 @@ pub struct Engine {
     shutting_down: bool,
     /// 实盘：自家盘口里包含自己的挂单（需要扣掉）。模拟盘的订单不在真实盘口里。
     own_orders_on_book: bool,
+    /// 执行通道异常（见 [`Event::VenueHealth`]）：有值时所有市场只撤不挂
+    venue_degraded: Option<String>,
     usdt_balance: Option<f64>,
     /// 最近成交（新的在前），给看板用。
     recent_fills: VecDeque<FillView>,
@@ -618,8 +626,12 @@ impl Totals {
 }
 
 /// 重启后的持仓对账：链上持仓（`a`、`b`）与重启前的记录一致 → 沿用记录（现金流里含
-/// 已实现盈亏和手续费）；不一致 → 以链上为准，已实现盈亏带过来。停机期间持仓减少（遗留卖单
-/// 成交，价格不明）按 0 价卖出保守记亏。没有记录 → 按链上成本重建（已实现盈亏未知，记 0）。
+/// 已实现盈亏和手续费）。没有记录 → 按链上成本重建（已实现盈亏未知，记 0）。
+///
+/// 不一致（停机期间遗留挂单成交、手动交易、合并 / 赎回）→ 以链上为准、成本用交易所的平均价，
+/// 已实现盈亏沿用记录，并返回一个熔断原因：停机期间发生了什么程序不知道，交给人核对。
+/// 以前持仓减少时按 0 价卖出记亏：正常的盈利平仓、合并也会被记成大笔亏损，超过单场上限后
+/// 这个市场再也挂不了单（解除熔断也没用）；持仓增加时又什么都不记，期间卖亏的钱就“洗白”了。
 pub fn reconcile_position(
     market: &str,
     restored: Option<Position>,
@@ -627,7 +639,7 @@ pub fn reconcile_position(
     b: f64,
     cost_a: f64,
     cost_b: f64,
-) -> Position {
+) -> (Position, Option<String>) {
     let close =
         |x: f64, y: f64| (x - y).abs() <= POSITION_MATCH_TOL * x.abs().max(y.abs()).max(1.0);
     match restored {
@@ -639,19 +651,10 @@ pub fn reconcile_position(
                 realized = prev.realized(),
                 "链上持仓与重启前的记录一致，沿用记录（含已实现盈亏）"
             );
-            Position { a, b, ..prev }
+            (Position { a, b, ..prev }, None)
         }
         Some(prev) => {
-            let mut realized = prev.realized();
-            let lost = |held: f64, now_held: f64, basis: f64| {
-                if held > 1e-9 && now_held < held - 1e-9 {
-                    basis * ((held - now_held) / held).min(1.0)
-                } else {
-                    0.0
-                }
-            };
-            let assumed_loss = lost(prev.a, a, prev.basis_a) + lost(prev.b, b, prev.basis_b);
-            realized -= assumed_loss;
+            let realized = prev.realized();
             warn!(
                 market,
                 prev_a = prev.a,
@@ -659,14 +662,18 @@ pub fn reconcile_position(
                 a,
                 b,
                 realized,
-                assumed_loss,
-                "链上持仓与重启前的记录不一致（停机期间可能有遗留挂单成交）：以链上为准，已实现盈亏沿用记录，减少的持仓按 0 价卖出保守记亏"
+                "链上持仓与重启前的记录不一致：以链上为准，成本用交易所的平均价，已实现盈亏沿用记录，熔断等人核对"
             );
             let mut p = Position::rebuilt(a, b, cost_a, cost_b, realized);
             p.fees = prev.fees;
             p.volume = prev.volume;
             p.fills = prev.fills;
-            p
+            let reason = format!(
+                "停机期间持仓变了（A {:.2} → {:.2}，B {:.2} → {:.2}）：已按链上持仓和交易所的平均成本重建，\
+                 停机期间的盈亏程序不知道（已实现盈亏沿用重启前的 {:+.2}）。请到 Predict 上核对成交记录，确认没问题后解除",
+                prev.a, a, prev.b, b, realized
+            );
+            (p, Some(reason))
         }
         None => {
             if a > 0.0 || b > 0.0 {
@@ -678,7 +685,7 @@ pub fn reconcile_position(
                     "从链上恢复持仓（没有重启前的记录，已实现盈亏按 0 计）"
                 );
             }
-            Position::rebuilt(a, b, cost_a, cost_b, 0.0)
+            (Position::rebuilt(a, b, cost_a, cost_b, 0.0), None)
         }
     }
 }
@@ -758,6 +765,7 @@ impl Engine {
             next_client_id: (now.timestamp_millis().max(0) as u64) * 1000,
             shutting_down: false,
             own_orders_on_book: cfg.engine.mode == Mode::Live,
+            venue_degraded: None,
             usdt_balance: None,
             recent_fills: VecDeque::new(),
             selection: cfg.selection.clone(),
@@ -831,11 +839,12 @@ impl Engine {
         }
         info!(path = %store.path().display(), markets = saved.markets.len(), "已读取状态文件");
         self.saved = saved;
-        for (id, reason) in store.take_halt_requests() {
-            self.manual_halt(&id, &reason, now);
-        }
+        // 先解除、再暂停：同一批里既有解除又有暂停时，暂停要赢（安全的那一边）
         for id in store.take_unhalt_requests() {
             self.unhalt(&id, now);
+        }
+        for (id, reason) in store.take_halt_requests() {
+            self.manual_halt(&id, &reason, now);
         }
         let snapshot = self.state_snapshot(now);
         store
@@ -924,7 +933,15 @@ impl Engine {
                 continue;
             }
             if m.unknown_floor > 0.0 {
-                warn!(market = %id, "解除的市场之前持仓未核实：建议重启一次，让持仓从链上重新同步");
+                // 真实持仓不确定（成交没法归因、成交单位对不上、链上余额对不上、拿不到成本）：
+                // 在线解除就是按一个可能不对的持仓恢复满额报价，卡住的订单和余额核对也不会恢复。
+                // 必须重启：启动时从链上重新读持仓和成本，读对了敞口就不再“未知”，再来解除
+                warn!(
+                    market = %id,
+                    was = was.as_deref().unwrap_or("-"),
+                    "持仓未核实，不能在线解除：请重启程序（持仓会从链上重新同步），核对没问题后再解除"
+                );
+                continue;
             }
             m.quoter.reset_halt();
             m.unknown_floor = 0.0;
@@ -1202,6 +1219,17 @@ impl Engine {
                 self.usdt_balance = Some(usdt);
                 self.evaluate_all(now);
             }
+            Event::VenueHealth { healthy, reason } => {
+                let next = (!healthy).then_some(reason);
+                if next != self.venue_degraded {
+                    match &next {
+                        Some(why) => error!("执行通道异常，所有市场暂停报价：{why}"),
+                        None => info!("执行通道恢复正常，恢复报价"),
+                    }
+                    self.venue_degraded = next;
+                    self.evaluate_all(now);
+                }
+            }
             Event::PositionSync {
                 market,
                 a,
@@ -1212,9 +1240,13 @@ impl Engine {
                 let Some(m) = self.markets.get_mut(&market) else {
                     return;
                 };
-                m.position =
+                let (position, mismatch) =
                     reconcile_position(&market, m.restored_position.take(), a, b, cost_a, cost_b);
-                // 链上持仓是真实值：敞口不再“未知”（熔断本身保留，等人工解除）
+                m.position = position;
+                if let Some(reason) = mismatch {
+                    m.quoter.halt(reason);
+                }
+                // 链上持仓（数量和成本都对得上）是真实值：敞口不再“未知”。熔断本身保留，等人工解除
                 m.unknown_floor = 0.0;
                 self.persist(now);
                 self.evaluate_all(now);
@@ -1282,11 +1314,12 @@ impl Engine {
                             .as_ref()
                             .map(|s| (s.take_halt_requests(), s.take_unhalt_requests()))
                             .unwrap_or_default();
-                        for (id, reason) in halts {
-                            self.manual_halt(&id, &reason, now);
-                        }
+                        // 先解除、再暂停：同一轮里两种请求都有时，暂停要赢（安全的那一边）
                         for id in unhalts {
                             self.unhalt(&id, now);
+                        }
+                        for (id, reason) in halts {
+                            self.manual_halt(&id, &reason, now);
                         }
                     }
                     if self
@@ -1368,7 +1401,14 @@ impl Engine {
                     .iter()
                     .find(|o| o.client_id == client_id)
                     .map(|o| o.side);
-                m.remove_order(client_id, now, Duration::zero(), false);
+                // `venue_*`：交易所接单后又取消了。它在簿上待过，取消前可能已经撮合了一部分，
+                // 成交稍后才结算、才报上来：和撤单一样留影子、记进“最近关闭”，晚到的成交才能
+                // 记到它头上（以前当成从没进簿的拒单丢掉，晚到的成交无法归因，整个市场熔断）
+                if reason.starts_with("venue_") {
+                    m.remove_order(client_id, now, grace, true);
+                } else {
+                    m.remove_order(client_id, now, Duration::zero(), false);
+                }
                 let class = classify_reject(&reason);
                 match class {
                     RejectClass::Fatal => {
@@ -1674,6 +1714,8 @@ impl Engine {
             Decision::cancel(why.clone())
         } else if !m.cfg.settlement_verified {
             Decision::halt("结算规则未核对（settlement_verified = false），不挂单")
+        } else if let Some(why) = &self.venue_degraded {
+            Decision::cancel(format!("执行通道异常：{why}"))
         } else if self.own_orders_on_book && self.usdt_balance.is_none() {
             // 实盘：还没读到链上 USDT 余额（启动对账没完成）时不挂单，不能按“余额无限”报价
             Decision::cancel("还没读到链上 USDT 余额，暂不挂单")
@@ -2981,6 +3023,216 @@ token_b = "222"
         );
     }
 
+    /// 持仓未核实的市场不能在线解除：重启（持仓从链上重新同步）之后才能解除
+    #[test]
+    fn unknown_exposure_needs_a_chain_resync_before_unhalt() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(
+            Event::Halt {
+                market: Some("m".into()),
+                reason: "无法归因的成交".into(),
+                unknown_exposure: true,
+            },
+            t0,
+        );
+        let limit = l.e.risk_cfg.max_event_loss;
+        assert_eq!(l.m().committed(), limit);
+        // 在线解除：拒绝，额度继续占着
+        l.e.unhalt("m", t0 + Duration::seconds(1));
+        assert!(l.m().quoter.halted().is_some(), "持仓未核实就恢复了报价");
+        assert_eq!(l.m().committed(), limit);
+        // 重启后从链上读到持仓（数量和成本都对得上）：敞口不再未知，熔断还在，这时可以解除
+        l.e.handle(
+            Event::PositionSync {
+                market: "m".into(),
+                a: 0.0,
+                b: 0.0,
+                cost_a: 0.0,
+                cost_b: 0.0,
+            },
+            t0 + Duration::seconds(2),
+        );
+        assert!(l.m().quoter.halted().is_some());
+        assert_eq!(l.m().committed(), 0.0);
+        l.e.unhalt("m", t0 + Duration::seconds(3));
+        assert!(l.m().quoter.halted().is_none());
+    }
+
+    /// 重启时链上持仓和记录对不上：不记假亏损（以前按 0 价卖出记亏，超过上限后这个市场再也
+    /// 挂不了单，解除熔断也没用），按链上重建、熔断等人核对；核对后解除就能照常报价
+    #[test]
+    fn changed_position_after_restart_halts_for_review_without_fake_losses() {
+        let cfg = format!("{CFG_LIVE}\n[risk]\nmax_event_loss = 30.0\n");
+        let path = tmp_state("changed");
+        let t0 = start() - Duration::hours(5);
+        let mut prev = Position::default();
+        prev.apply(Execution::BuyA, 0.5, 100.0, 0.0);
+        let mut saved = SavedState::default();
+        saved.markets.insert(
+            "m".into(),
+            SavedMarket {
+                position: prev,
+                ..Default::default()
+            },
+        );
+        let (mut store, _) = StateStore::open(path.clone(), "live").unwrap();
+        store.save(&saved, t0).unwrap();
+        let mut l = Live::new(&cfg, t0);
+        with_store(&mut l.e, &path, "live", t0);
+        // 停机期间 100 股都卖掉了（其实是赚钱卖的，程序不知道）
+        l.e.handle(
+            Event::PositionSync {
+                market: "m".into(),
+                a: 0.0,
+                b: 0.0,
+                cost_a: 0.0,
+                cost_b: 0.0,
+            },
+            t0,
+        );
+        let why = l.m().quoter.halted().unwrap_or_default().to_string();
+        assert!(why.contains("停机期间持仓变了"), "{why}");
+        assert!(l.m().position.realized().abs() < 1e-9, "记了一笔假亏损");
+        // 核对后解除：照常报价
+        l.e.unhalt("m", t0 + Duration::seconds(1));
+        l.cmds();
+        l.e.handle(
+            odds(t0 + Duration::seconds(2), 1.95, 1.95),
+            t0 + Duration::seconds(2),
+        );
+        let placed = l.cmds();
+        assert!(
+            placed
+                .iter()
+                .any(|c| matches!(c, VenueCommand::Place { .. })),
+            "解除后挂不了单：{:?}",
+            l.m().last_decision
+        );
+    }
+
+    /// 交易所接单后又取消（venue_*）：它在簿上待过，取消前撮合的成交晚到时要记到它头上，
+    /// 不能当成“无法归因的成交”熔断整个市场
+    #[test]
+    fn late_fill_of_an_order_the_exchange_cancelled_is_still_attributed() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let (cid, price) = l
+            .accept_all(t0)
+            .iter()
+            .find_map(|c| match c {
+                VenueCommand::Place {
+                    client_id,
+                    price,
+                    exec: Execution::BuyA,
+                    ..
+                } => Some((*client_id, *price)),
+                _ => None,
+            })
+            .unwrap();
+        let t1 = t0 + Duration::seconds(5);
+        l.exec(
+            ExecReport::Rejected {
+                market: "m".into(),
+                client_id: cid,
+                reason: "venue_cancelled: 交易所接单后又取消".into(),
+            },
+            t1,
+        );
+        l.exec(
+            ExecReport::Fill {
+                market: "m".into(),
+                client_id: cid,
+                fill_id: "late".into(),
+                price,
+                shares: 10.0,
+                fee: 0.0,
+                ts: t1,
+            },
+            t1 + Duration::seconds(5),
+        );
+        assert!(
+            l.m().quoter.halted().is_none(),
+            "{:?}",
+            l.m().quoter.halted()
+        );
+        assert!((l.m().position.a - 10.0).abs() < 1e-9);
+    }
+
+    /// 执行通道看不到自己的挂单（拉取一直失败）：所有市场暂停报价，恢复后再报
+    #[test]
+    fn venue_health_pauses_and_resumes_quoting() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let placed = l.accept_all(t0);
+        assert_eq!(placed.len(), 2);
+        let t1 = t0 + Duration::seconds(1);
+        l.e.handle(
+            Event::VenueHealth {
+                healthy: false,
+                reason: "拉不到自己的挂单".into(),
+            },
+            t1,
+        );
+        let mut cancelled = 0;
+        for c in l.cmds() {
+            if let VenueCommand::Cancel { client_id, .. } = c {
+                cancelled += 1;
+                l.exec(
+                    ExecReport::Cancelled {
+                        market: "m".into(),
+                        client_id,
+                    },
+                    t1,
+                );
+            }
+        }
+        assert_eq!(cancelled, 2);
+        l.e.handle(Event::Tick, t1 + Duration::seconds(1));
+        assert!(l.cmds().is_empty(), "暂停期间又挂了单");
+        l.e.handle(
+            Event::VenueHealth {
+                healthy: true,
+                reason: String::new(),
+            },
+            t1 + Duration::seconds(30),
+        );
+        let resumed = l.cmds();
+        assert!(
+            resumed
+                .iter()
+                .any(|c| matches!(c, VenueCommand::Place { .. })),
+            "{resumed:?}"
+        );
+    }
+
+    /// 同一轮里既有解除又有暂停：暂停要赢
+    #[test]
+    fn halt_and_unhalt_in_the_same_round_end_halted() {
+        let path = tmp_state("order");
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        with_store(&mut h.engine, &path, "paper", t0);
+        crate::state::request_halt(&path, &["m".into()], "紧急").unwrap();
+        crate::state::request_unhalt(&path, &["m".into()]).unwrap();
+        h.send(Event::Tick, t0 + Duration::seconds(10));
+        assert!(
+            h.market().quoter.halted().is_some(),
+            "暂停被同一轮的解除抵消了"
+        );
+        // 重启时读到的也一样
+        let path2 = tmp_state("order2");
+        let (store, _) = StateStore::open(path2.clone(), "paper").unwrap();
+        drop(store);
+        crate::state::request_unhalt(&path2, &["m".into()]).unwrap();
+        crate::state::request_halt(&path2, &["m".into()], "紧急").unwrap();
+        let mut h2 = Harness::new(CFG, t0);
+        with_store(&mut h2.engine, &path2, "paper", t0);
+        assert!(h2.market().quoter.halted().is_some());
+    }
+
     /// initial_position 的成本记成持仓成本：已实现盈亏从 0 起算，两种结果下的盈亏不变
     #[test]
     fn initial_position_cost_is_basis_not_a_realized_loss() {
@@ -4063,22 +4315,27 @@ token_b = "222"
         prev.apply(Execution::BuyA, 0.50, 100.0, 0.0);
         prev.apply(Execution::SellA, 0.40, 50.0, 0.5); // 已实现 -5.5
         assert!((prev.realized() + 5.5).abs() < 1e-9);
-        // 一致：原样沿用
-        let same = reconcile_position("m", Some(prev.clone()), 50.0, 0.0, 99.0, 0.0);
+        // 一致：原样沿用，不熔断
+        let (same, why) = reconcile_position("m", Some(prev.clone()), 50.0, 0.0, 99.0, 0.0);
         assert_eq!(same, prev);
-        // 停机期间又少了 20 股（遗留卖单成交、价格不明）：按 0 价卖出，多记 20×0.5 = 10 的亏损
-        let less = reconcile_position("m", Some(prev.clone()), 30.0, 0.0, 15.0, 0.0);
+        assert!(why.is_none());
+        // 停机期间少了 20 股（可能是盈利卖出、合并）：不再按 0 价卖出记一笔假亏损（那会超过上限、
+        // 这个市场永远挂不了单），按链上重建、已实现沿用，熔断等人核对
+        let (less, why) = reconcile_position("m", Some(prev.clone()), 30.0, 0.0, 15.0, 0.0);
         assert!((less.a - 30.0).abs() < 1e-9);
-        assert!((less.realized() + 15.5).abs() < 1e-9, "{}", less.realized());
+        assert!((less.realized() + 5.5).abs() < 1e-9, "{}", less.realized());
         assert!((less.basis_a - 15.0).abs() < 1e-9);
-        // 停机期间多了（遗留买单成交）：成本用交易所的平均价，已实现不变
-        let more = reconcile_position("m", Some(prev.clone()), 80.0, 0.0, 41.0, 0.0);
+        assert!(why.is_some_and(|w| w.contains("50.00 → 30.00")));
+        // 停机期间多了（可能先卖亏再买回更多）：同样熔断等人核对，不能悄悄当成没事
+        let (more, why) = reconcile_position("m", Some(prev.clone()), 80.0, 0.0, 41.0, 0.0);
         assert!((more.realized() + 5.5).abs() < 1e-9);
         assert!((more.pnl_if_b_wins() - (-5.5 - 41.0)).abs() < 1e-9);
+        assert!(why.is_some());
         // 没有记录：只按链上成本
-        let fresh = reconcile_position("m", None, 10.0, 0.0, 4.0, 0.0);
+        let (fresh, why) = reconcile_position("m", None, 10.0, 0.0, 4.0, 0.0);
         assert!((fresh.cash + 4.0).abs() < 1e-9);
         assert_eq!(fresh.realized(), 0.0);
+        assert!(why.is_none());
     }
 
     #[test]
