@@ -2057,6 +2057,9 @@ async fn cmd_run(
     }
 
     let mut engine = Engine::new(&cfg, cmd_tx, refresh, Utc::now())?;
+    if is_live && dry_run {
+        engine.set_dry_run();
+    }
     if let Some((store, saved)) = store {
         engine.attach_store(store, saved, Utc::now())?;
     }

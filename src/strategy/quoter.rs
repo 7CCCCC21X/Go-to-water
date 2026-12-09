@@ -782,8 +782,10 @@ impl Quoter {
         } else {
             base.max(1e-9)
         };
-        let bid_increases = net > -reducing_size + 1e-9;
-        let ask_increases = net < reducing_size - 1e-9;
+        // 净仓按“刚撤掉、仍可能成交的同侧单已经成交”算（见 RiskView::reducible）：刚撤掉一张
+        // 50 股的减仓卖单，它可能已经卖出去了，新的卖单就可能是在开反向仓，不能再享受减仓门槛
+        let bid_increases = x.risk.reducible(QuoteSide::Bid) < reducing_size - 1e-9;
+        let ask_increases = x.risk.reducible(QuoteSide::Ask) < reducing_size - 1e-9;
         let bid_edge = if bid_increases {
             c.min_edge
         } else {
@@ -1022,6 +1024,32 @@ mod tests {
     fn with_net(mut x: QuoteInputs, net: f64) -> QuoteInputs {
         x.risk = RiskView::unlimited(&pos_net(net));
         x
+    }
+
+    /// 刚撤掉的减仓卖单可能已经成交：新的卖单可能是在开反向仓，不能再按减仓门槛报价
+    #[test]
+    fn pending_reducing_orders_do_not_keep_the_reduce_edge() {
+        let cfg = QuoterConfig {
+            min_edge: 0.05,
+            reduce_min_edge: 0.0,
+            max_skew: 0.04,
+            max_net_shares: 100.0,
+            ..QuoterConfig::default()
+        };
+        let x = with_net(inputs(0.5), 50.0);
+        let ask = |x: &QuoteInputs| match Quoter::new(cfg.clone()).decide(x) {
+            Decision::Quote(p) => (p.ask.map(|l| l.price), p.ask_keep_min),
+            d => panic!("{d:?}"),
+        };
+        let (reducing, keep_reducing) = ask(&x);
+        let reducing = reducing.expect("减仓卖单");
+        assert!(reducing < 0.55 - 1e-9, "{reducing}");
+        // 刚撤掉 50 股的卖单（可能已经卖掉）：净仓按 0 算，卖单是开新仓，至少离公允 5¢
+        let mut y = x.clone();
+        y.risk = y.risk.with_pending(0.0, 0.0, 50.0, 25.0);
+        let (opening, keep_opening) = ask(&y);
+        assert!(opening.expect("卖单") >= 0.55 - 1e-9, "{opening:?}");
+        assert!(keep_opening > keep_reducing, "保留旧单的下限也要按开仓算");
     }
 
     /// 只减仓阶段：刚撤掉的减仓单可能已经成交，同侧不能马上再挂满（两张都成交就反手了）

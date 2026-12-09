@@ -323,6 +323,15 @@ impl MarketState {
         )
     }
 
+    /// 未终结买单（不含撤单后暂留的）占用的 USDT。
+    fn active_buy_collateral(&self) -> f64 {
+        self.orders
+            .iter()
+            .map(|o| o.exec.collateral_per_share(o.price) * o.remaining())
+            .sum::<f64>()
+            + 0.0
+    }
+
     /// 未终结买单（含撤单后暂留的）占用的 USDT。
     fn buy_collateral(&self) -> f64 {
         self.orders
@@ -336,12 +345,25 @@ impl MarketState {
             .sum()
     }
 
-    /// 可以卖出（不占 USDT）的持仓：每个 token 的总持仓。不扣自己在簿上的卖单：每侧最多一张单，
-    /// 卖 A 只会出现在卖侧、卖 B 只会出现在买侧，簿上那张卖单就是这一侧的目标本身（要么原样
-    /// 保留、要么撤掉重挂）。扣掉它的话目标数量会缩成“剩下的持仓”，刚挂上的卖单随即被判成
-    /// 超额撤掉，撤完又挂，循环不停。
-    fn sellable(&self) -> (f64, f64) {
-        (self.position.a.max(0.0), self.position.b.max(0.0))
+    /// 可以卖出（不占 USDT）的持仓：每个 token 的总持仓，减去刚撤掉、仍可能成交的卖单（影子单）
+    /// 的股数——那些股可能已经卖出去了，再挂一张卖同一批股的单，两张都成交就是卖了两次。
+    ///
+    /// 不扣自己在簿上的卖单：每侧最多一张单，卖 A 只会出现在卖侧、卖 B 只会出现在买侧，簿上
+    /// 那张卖单就是这一侧的目标本身（要么原样保留、要么撤掉重挂）。扣掉它的话目标数量会缩成
+    /// “剩下的持仓”，刚挂上的卖单随即被判成超额撤掉，撤完又挂，循环不停。
+    fn sellable(&self, now: DateTime<Utc>) -> (f64, f64) {
+        let pending = |e: Execution| -> f64 {
+            self.shadows
+                .iter()
+                .filter(|s| s.until > now && s.exec == e)
+                .map(|s| s.remaining)
+                .sum::<f64>()
+                + 0.0
+        };
+        (
+            (self.position.a - pending(Execution::SellA)).max(0.0),
+            (self.position.b - pending(Execution::SellB)).max(0.0),
+        )
     }
 
     /// 撤单后仍可能成交的量（影子单），按侧汇总：(买侧股数, 买侧成本, 卖侧股数, 卖侧成本)。
@@ -1218,13 +1240,15 @@ impl Engine {
             Event::Exec(r) => {
                 let market = r.market().to_string();
                 let is_fill = matches!(r, ExecReport::Fill { .. });
-                let may_halt = matches!(r, ExecReport::Fault { .. } | ExecReport::Rejected { .. });
+                let is_fault = matches!(r, ExecReport::Fault { .. });
+                let may_halt = is_fault || matches!(r, ExecReport::Rejected { .. });
                 self.on_exec(r, now);
                 if is_fill || may_halt {
                     self.persist(now);
                 }
-                if is_fill {
-                    // 成交改变了全局额度：所有市场都要重新评估、必要时撤掉超限挂单
+                if is_fill || is_fault {
+                    // 成交、执行异常（敞口按上限占住）改变了全局额度：所有市场都要重新评估、
+                    // 必要时撤掉超限挂单
                     self.evaluate_all(now);
                 } else {
                     self.evaluate(&market, now);
@@ -1311,6 +1335,7 @@ impl Engine {
 
     fn on_exec(&mut self, r: ExecReport, now: DateTime<Utc>) {
         let backoff_max = self.engine_cfg.reject_backoff_max;
+        let max_event_loss = self.risk_cfg.max_event_loss;
         // 实盘撤单后的结算宽限：撤单前已撮合的部分可能稍后才结算
         let grace = if self.own_orders_on_book {
             self.engine_cfg.settle_grace
@@ -1416,8 +1441,12 @@ impl Engine {
                 }
             }
             ExecReport::Fault { reason, .. } => {
+                // 执行通道出了问题（成交单位对不上、已撮合的单迟迟不结算、查不到了）：这个市场的
+                // 真实持仓不确定。和无法归因的成交一样，按单场亏损上限占住全局额度，否则撤单后
+                // 它的承诺额度回到 0，别的市场会把总额度用满
                 error!(market = %m.id, "执行通道异常，熔断该市场：{reason}");
                 m.quoter.halt(reason);
+                m.unknown_floor = max_event_loss;
             }
             ExecReport::Fill {
                 client_id,
@@ -1568,12 +1597,17 @@ impl Engine {
         let total_committed = totals.total_committed;
         let own_committed = totals.committed.get(id).copied().unwrap_or(0.0);
         let total_buy_collateral = totals.total_buy;
-        let own_buy_collateral = totals.buy.get(id).copied().unwrap_or(0.0);
-        // 本市场能用的 USDT = 可用余额 − 其他市场买单占用。不扣本市场自己的挂单（和风控
-        // `others` 的口径一致），否则刚挂上的单会因为“占了自己的额度”被撤掉，撤完又挂，循环不停
+        // 本市场能用的 USDT = 可用余额 − 其他市场买单占用 − 本市场刚撤掉、仍可能成交的买单。
+        // 不扣本市场自己还挂着的单（和风控 `others` 的口径一致），否则刚挂上的单会因为“占了自己
+        // 的额度”被撤掉，撤完又挂，循环不停；刚撤掉的却要扣：它可能已经成交，钱可能已经花了，
+        // 不扣的话撤一张挂一张，两张都成交就超出余额（以前只有别的市场为它让出额度）
+        let own_active_buy = self
+            .markets
+            .get(id)
+            .map_or(0.0, MarketState::active_buy_collateral);
         let collateral_room = match self.usdt_balance {
             Some(usdt) => (usdt * (1.0 - self.risk_cfg.collateral_reserve)
-                - (total_buy_collateral - own_buy_collateral))
+                - (total_buy_collateral - own_active_buy))
                 .max(0.0),
             None => f64::INFINITY,
         };
@@ -1659,7 +1693,11 @@ impl Engine {
                 None => Top::default(),
             };
             let others = total_committed - own_committed;
-            let (sell_a, sell_b) = if allow_sell { m.sellable() } else { (0.0, 0.0) };
+            let (sell_a, sell_b) = if allow_sell {
+                m.sellable(now)
+            } else {
+                (0.0, 0.0)
+            };
             // 本市场刚撤掉、仍可能成交的单：其他市场通过 committed 已经看到它们，这里让本市场
             // 自己的下一张单也让出这部分额度
             let (pend_bid, pend_bid_cost, pend_ask, pend_ask_cost) = m.pending(now);
@@ -1737,7 +1775,7 @@ impl Engine {
                     ) else {
                         continue;
                     };
-                    let (sell_a, sell_b) = m.sellable();
+                    let (sell_a, sell_b) = m.sellable(now);
                     let exec = Execution::choose_sellable(
                         side,
                         sell_a,
@@ -1825,6 +1863,13 @@ impl Engine {
                 })
             })
             .collect()
+    }
+
+    /// 实盘 dry-run：订单只签名、打印，不发给交易所。它们不会出现在交易所的盘口里，也不占链上
+    /// USDT，所以按模拟盘的方式对待：不从自家盘口里扣自己的单，不等链上 USDT 余额就报价。
+    /// 以前 dry-run 一直在等一个永远不会来的余额，一张单都不签。
+    pub fn set_dry_run(&mut self) {
+        self.own_orders_on_book = false;
     }
 
     /// 人工确认后解除某个市场的熔断。
@@ -2755,6 +2800,185 @@ token_b = "222"
             }
             assert!(l.m().committed() <= 30.0 + 1e-9, "{}", l.m().committed());
         }
+    }
+
+    /// 撤单确认后马上改价重挂：撤掉的买单在结算宽限期内仍可能成交、钱可能已经花了，
+    /// 本市场的新单也要让出这部分 USDT（以前只有别的市场让，本市场照挂满：合计接近余额的两倍）
+    #[test]
+    fn cancelled_buys_that_may_still_fill_hold_their_own_markets_usdt() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(Event::Collateral { usdt: 50.0 }, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let first = l.accept_all(t0);
+        assert_eq!(first.len(), 2, "{first:?}");
+        let room = 50.0 * 0.98;
+        assert!(l.m().buy_collateral() <= room + 1e-9);
+        let t1 = t0 + Duration::seconds(5);
+        l.e.handle(odds(t1, 1.80, 2.10), t1);
+        for c in l.cmds() {
+            if let VenueCommand::Cancel { client_id, .. } = c {
+                l.exec(
+                    ExecReport::Cancelled {
+                        market: "m".into(),
+                        client_id,
+                    },
+                    t1,
+                );
+            }
+        }
+        l.e.handle(Event::Tick, t1);
+        l.accept_all(t1);
+        assert!(
+            l.m().buy_collateral() <= room + 1e-9,
+            "撤掉的旧单 + 新单占用 {} USDT，超过可用的 {room}",
+            l.m().buy_collateral()
+        );
+        // 宽限期过后旧单的占用释放，恢复报价，全程不超出余额
+        for i in 0..6 {
+            let t = t1 + Duration::seconds(21 + i);
+            l.e.handle(Event::Tick, t);
+            for c in l.accept_all(t) {
+                if let VenueCommand::Cancel { client_id, .. } = c {
+                    l.exec(
+                        ExecReport::Cancelled {
+                            market: "m".into(),
+                            client_id,
+                        },
+                        t,
+                    );
+                }
+            }
+            assert!(
+                l.m().buy_collateral() <= room + 1e-9,
+                "{}",
+                l.m().buy_collateral()
+            );
+        }
+        assert!(
+            l.m().orders.iter().any(|o| o.side == QuoteSide::Bid),
+            "宽限期过后应恢复报价"
+        );
+    }
+
+    /// 刚撤掉、仍可能成交的卖单占着那些股：同一批股不能马上再挂一张卖单（两张都成交就卖了两次）
+    #[test]
+    fn shares_in_a_cancelled_sell_are_not_offered_again_during_the_grace() {
+        let cfg = CFG_LIVE
+            .replace("[engine]\n", "[engine]\nallow_sell_inventory = true\n")
+            .replace(
+                "settlement_verified = true\n",
+                "settlement_verified = true\ninitial_position = { a = 50.0, b = 0.0, cost = 25.0 }\n",
+            );
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(&cfg, t0);
+        l.e.handle(Event::Collateral { usdt: 0.0 }, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        let first = l.accept_all(t0);
+        assert!(
+            matches!(
+                first.as_slice(),
+                [VenueCommand::Place {
+                    exec: Execution::SellA,
+                    ..
+                }]
+            ),
+            "{first:?}"
+        );
+        // 改价：卖单撤掉（50 股可能已经卖出去了），宽限期内不再挂卖这批股的单
+        let t1 = t0 + Duration::seconds(5);
+        l.e.handle(odds(t1, 1.80, 2.10), t1);
+        for c in l.cmds() {
+            if let VenueCommand::Cancel { client_id, .. } = c {
+                l.exec(
+                    ExecReport::Cancelled {
+                        market: "m".into(),
+                        client_id,
+                    },
+                    t1,
+                );
+            }
+        }
+        l.e.handle(Event::Tick, t1);
+        let again = l.accept_all(t1);
+        assert!(
+            !again.iter().any(|c| matches!(
+                c,
+                VenueCommand::Place {
+                    exec: Execution::SellA,
+                    ..
+                }
+            )),
+            "宽限期内又挂了一张卖同一批股的单：{again:?}"
+        );
+        // 宽限期过后照常卖
+        let t2 = t1 + Duration::seconds(21);
+        l.e.handle(Event::Tick, t2);
+        let later = l.accept_all(t2);
+        assert!(
+            later.iter().any(|c| matches!(
+                c,
+                VenueCommand::Place {
+                    exec: Execution::SellA,
+                    ..
+                }
+            )),
+            "{later:?}"
+        );
+    }
+
+    /// 执行通道异常（Fault）：真实持仓不确定，按单场上限占住全局额度，其他市场马上收缩
+    #[test]
+    fn execution_fault_reserves_the_event_limit_and_shrinks_other_markets() {
+        let cfg = format!(
+            "{CFG_LIVE}\n[[markets]]\nid = \"m2\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T12:00:00Z\"\noutcome_a = \"C\"\noutcome_b = \"D\"\nsettlement_verified = true\n[markets.predict]\nmarket_id = \"124\"\ntoken_a = \"333\"\ntoken_b = \"444\"\n\n[risk]\nmax_event_loss = 100.0\nmax_total_loss = 110.0\n"
+        );
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(&cfg, t0);
+        l.e.handle(odds_for("m2", t0, 1.95, 1.95), t0);
+        l.cmds();
+        assert!(l.e.markets["m2"].committed() > 20.0);
+        l.exec(
+            ExecReport::Fault {
+                market: "m".into(),
+                reason: "已撮合的单迟迟不结算".into(),
+            },
+            t0 + Duration::seconds(1),
+        );
+        assert!(l.m().quoter.halted().is_some());
+        assert_eq!(l.m().committed(), 100.0, "敞口未知：按单场上限占住");
+        // 其他市场立刻重新评估：总额度只剩 10
+        let shrink = l.cmds();
+        assert!(
+            shrink
+                .iter()
+                .any(|c| matches!(c, VenueCommand::Cancel { .. })),
+            "其他市场没有收缩：{shrink:?}"
+        );
+        // 重启后也保持（写进状态的“持仓未核实”）
+        let snap = l.e.state_snapshot(t0 + Duration::seconds(2));
+        assert!(snap.markets["m"].unknown_exposure);
+    }
+
+    /// 实盘 dry-run：订单只签名不发送，不会有链上 USDT 余额，也要照常报价（打印签名后的请求）
+    #[test]
+    fn live_dry_run_quotes_without_waiting_for_a_usdt_balance() {
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::without_balance(CFG_LIVE, t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        assert!(l.cmds().is_empty(), "真实实盘：没读到余额不挂单");
+        let mut d = Live::without_balance(CFG_LIVE, t0);
+        d.e.set_dry_run();
+        d.e.handle(odds(t0, 1.95, 1.95), t0);
+        let placed = d.cmds();
+        assert_eq!(
+            placed
+                .iter()
+                .filter(|c| matches!(c, VenueCommand::Place { .. }))
+                .count(),
+            2,
+            "{placed:?}"
+        );
     }
 
     /// initial_position 的成本记成持仓成本：已实现盈亏从 0 起算，两种结果下的盈亏不变

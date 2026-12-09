@@ -184,21 +184,16 @@ pub fn reconcile(
                 QuoteSide::Bid => plan.bid_budget,
                 QuoteSide::Ask => plan.ask_budget,
             };
-            // USDT 份额：买单占的钱要么在这一侧的份额之内，要么连同另一侧（实际占用和计划占用
-            // 取大的）一起放得下。计划把这一侧当成“卖出持仓”时份额是 0、另一侧可以用掉整份额度，
-            // 而簿上的旧买单还占着钱：不撤的话两边加起来会超出余额
+            // USDT：这张买单占的钱，连同另一侧（簿上实际占着的和计划要占的，取大的）必须一起
+            // 放得下。另一侧簿上的单可能撤不掉（撤单中、结果未知、已撮合等结算），钱一直占着；
+            // 只看“这一侧的份额”会把两边加起来超出余额的单留在簿上，两边都成交时结算失败
             let own_cost = o.exec.collateral_per_share(o.price) * rem;
             let budget_ok = match plan.risk {
                 _ if own_cost <= 1e-9 => true,
                 None => !budget.is_finite() || own_cost <= budget + 1e-6,
                 Some(r) => {
-                    let share = if budget.is_finite() {
-                        budget
-                    } else {
-                        planned_cost(side)
-                    };
                     let other = resting_cost(other_side).max(planned_cost(other_side));
-                    own_cost <= share + 1e-6 || own_cost + other <= r.collateral_room + 1e-6
+                    own_cost + other <= r.collateral_room + 1e-6
                 }
             };
             price_ok && size_ok && bound_ok && expiry_ok && risk_ok && budget_ok
@@ -213,7 +208,14 @@ pub fn reconcile(
                 cancelled_now = true;
             }
         }
-        if keep.is_none() && !cancelled_now && !busy {
+        // 新买单要占的钱加上另一侧簿上还挂着的（包括这一轮才发撤单、交易所还没确认的）必须
+        // 放得下：同一轮里撤掉一侧、在另一侧挂满，撤单确认之前两张单同时在簿上，合计会超出余额。
+        // 放不下就等另一侧撤单确认后的下一轮再挂
+        let fits = plan.risk.is_none_or(|r| {
+            let cost = planned_cost(side);
+            cost <= 1e-9 || cost + resting_cost(other_side) <= r.collateral_room + 1e-6
+        });
+        if keep.is_none() && !cancelled_now && !busy && fits {
             places.push(Action::Place {
                 side,
                 level: target,
@@ -322,7 +324,8 @@ mod tests {
         let stale = order(1, QuoteSide::Ask, 0.55, 50.0, OrderStatus::Live);
         p.risk = risk(40.0);
         let acts = rc(std::slice::from_ref(&stale), Some(&p));
-        assert!(acts.contains(&Action::Cancel { client_id: 1 }), "{acts:?}");
+        // 撤掉旧单，但同一轮不在买侧挂新单：撤单确认之前旧单还在簿上，23.5 + 22.5 > 40
+        assert_eq!(acts, vec![Action::Cancel { client_id: 1 }], "{acts:?}");
         // 额度够两边一起用（100）时保留，不为了换执行方式丢掉排队位置
         p.risk = risk(100.0);
         let acts = rc(std::slice::from_ref(&stale), Some(&p));
@@ -336,6 +339,91 @@ mod tests {
             order(2, QuoteSide::Ask, 0.55, 50.0, OrderStatus::Live),
         ];
         assert!(rc(&both, Some(&q)).is_empty());
+    }
+
+    /// 同一轮里撤掉一侧、在另一侧挂满：撤单确认之前两张单都在簿上，合计超出余额。
+    /// 新单要等另一侧的钱真正腾出来（撤单确认）之后再挂
+    #[test]
+    fn placing_waits_until_the_other_sides_cancel_frees_the_usdt() {
+        use crate::risk::{Position, RiskView};
+        // 余额只够一张：卖侧簿上是“买 B 50 股 @0.45”（22.5），计划改成只挂买侧 50 股 @0.47（23.5）
+        let mut p = plan(Some((0.47, 50.0)), None);
+        p.risk = Some(RiskView::new(
+            &Position::default(),
+            150.0,
+            1000.0,
+            0.0,
+            26.0,
+        ));
+        let ask = order(1, QuoteSide::Ask, 0.55, 50.0, OrderStatus::Live);
+        let acts = rc(std::slice::from_ref(&ask), Some(&p));
+        assert_eq!(acts, vec![Action::Cancel { client_id: 1 }], "{acts:?}");
+        // 撤单发出去了、还没确认：仍然不挂
+        let pending = OwnOrder {
+            status: OrderStatus::PendingCancel,
+            ..ask.clone()
+        };
+        assert!(rc(std::slice::from_ref(&pending), Some(&p)).is_empty());
+        // 撤单确认（单子没了）：挂
+        let acts = rc(&[], Some(&p));
+        assert!(
+            matches!(
+                acts.as_slice(),
+                [Action::Place {
+                    side: QuoteSide::Bid,
+                    ..
+                }]
+            ),
+            "{acts:?}"
+        );
+        // 余额够两张：照常同一轮挂
+        p.risk = Some(RiskView::new(
+            &Position::default(),
+            150.0,
+            1000.0,
+            0.0,
+            50.0,
+        ));
+        let acts = rc(std::slice::from_ref(&ask), Some(&p));
+        assert_eq!(acts.len(), 2, "{acts:?}");
+    }
+
+    /// 另一侧撤不掉的单（已撮合等结算、撤单中、结果未知）一直占着钱：这一侧的旧单不能因为
+    /// “在自己的份额之内”就留下，合计超出余额就要撤，也不能再挂新的
+    #[test]
+    fn usdt_held_by_an_uncancellable_order_on_the_other_side_is_respected() {
+        use crate::risk::{Position, RiskView};
+        // 余额 30，计划两侧各 30 股（各 14.4 左右），份额各 15
+        let mut p = plan(Some((0.48, 30.0)), Some((0.52, 30.0)));
+        p.bid_budget = 15.0;
+        p.ask_budget = 15.0;
+        p.risk = Some(RiskView::new(
+            &Position::default(),
+            150.0,
+            1000.0,
+            0.0,
+            30.0,
+        ));
+        // 卖侧有一张已撮合、等结算的“买 B 50 股 @0.52”（24）；买侧簿上 30 股 @0.48（14.4）
+        for status in [
+            OrderStatus::Settling,
+            OrderStatus::PendingCancel,
+            OrderStatus::Unknown,
+        ] {
+            let held = order(1, QuoteSide::Ask, 0.52, 50.0, status);
+            let bid = order(2, QuoteSide::Bid, 0.48, 30.0, OrderStatus::Live);
+            let acts = rc(&[held.clone(), bid], Some(&p));
+            assert_eq!(
+                acts,
+                vec![Action::Cancel { client_id: 2 }],
+                "{status:?}: {acts:?}"
+            );
+            // 买侧空了也不挂：14.4 + 24 > 30
+            assert!(
+                rc(std::slice::from_ref(&held), Some(&p)).is_empty(),
+                "{status:?}"
+            );
+        }
     }
 
     /// P1-4：容差内保留的旧单可能更贵：按旧单自己的价格重新核对风险额度

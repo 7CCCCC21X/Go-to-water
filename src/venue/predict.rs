@@ -2019,29 +2019,38 @@ impl ExecState {
             t.order_id = Some(vo.id.clone());
         }
         t.not_found = 0;
-        // 成交量单位：每张单第一次判定
-        if t.unit.is_none() {
-            if vo.amount == 0 || t.qty.shares == 0 || near(vo.amount, t.qty.shares) {
+        // 成交量单位：每张单第一次判定。amount 是 0（字段缺失）时判断不了，先不定——
+        // 以前直接当成股数，之后按 USDT 计的成交量就会被当成股数记账
+        if t.unit.is_none() && vo.amount > 0 {
+            if t.qty.shares == 0 || near(vo.amount, t.qty.shares) {
                 t.unit = Some(AmountUnit::Shares);
             } else if t.qty.usdt > 0 && near(vo.amount, t.qty.usdt) {
                 info!(market = %t.market, client_id = cid, "交易所订单的 amount 以 USDT 计，成交量按金额换算成股数");
                 t.unit = Some(AmountUnit::Usdt);
-            } else {
-                if !t.faulted {
-                    t.faulted = true;
-                    reports.push(ExecReport::Fault {
-                        market: t.market.clone(),
-                        reason: format!(
-                            "订单 {} 的 amount = {} 既不等于股数 {} 也不等于金额 {}：成交量单位无法确定，不能记账，请人工核对",
-                            t.hash, vo.amount, t.qty.shares, t.qty.usdt
-                        ),
-                    });
-                }
-                t.schedule(now + Duration::seconds(30), NextAction::Query);
-                return;
+            } else if !t.faulted {
+                t.faulted = true;
+                reports.push(ExecReport::Fault {
+                    market: t.market.clone(),
+                    reason: format!(
+                        "订单 {} 的 amount = {} 既不等于股数 {} 也不等于金额 {}：成交量单位无法确定，不能记账，请人工核对",
+                        t.hash, vo.amount, t.qty.shares, t.qty.usdt
+                    ),
+                });
             }
         }
-        if vo.amount_filled > t.raw_filled {
+        if t.unit.is_none() && vo.amount_filled > 0 && !t.faulted {
+            t.faulted = true;
+            reports.push(ExecReport::Fault {
+                market: t.market.clone(),
+                reason: format!(
+                    "订单 {} 有成交（amountFilled = {}），但交易所没给 amount，成交量单位无法确定，不能记账，请人工核对",
+                    t.hash, vo.amount_filled
+                ),
+            });
+        }
+        // 单位不确定时成交量不记账（上面已经报了 Fault：市场熔断、按单场上限占住额度），
+        // 但订单状态照样往下处理——以前在这里直接返回，结果未知的单永远停在“未知”，撤不掉
+        if t.unit.is_some() && vo.amount_filled > t.raw_filled {
             let total = t.to_shares(vo.amount_filled);
             t.raw_filled = vo.amount_filled;
             if total > t.filled_wei {
@@ -2077,8 +2086,14 @@ impl ExecState {
                     }
                 }
                 TState::Cancelling if t.cancel_requested && !t.in_flight => {
-                    // 撤单之后查到仍在簿上（例如单笔 401）：稍后重撤
-                    t.schedule(now + Duration::seconds(2), NextAction::Remove);
+                    // 撤单之后查到仍在簿上（例如单笔 401）：稍后重撤。已经安排了不晚于这个时间的
+                    // 重撤就不动：OPEN 列表每 2 秒来一次，每次都把重撤往后推 2 秒的话永远轮不到
+                    let at = now + Duration::seconds(2);
+                    if !(t.next_action == NextAction::Remove
+                        && t.next_check.is_some_and(|c| c <= at))
+                    {
+                        t.schedule(at, NextAction::Remove);
+                    }
                 }
                 // Open 正常；Settling / Final 不因为旧数据回退
                 _ => {}
@@ -2161,6 +2176,40 @@ impl ExecState {
                 }
             }
             _ => {}
+        }
+        // 状态没有推进（读到的是延迟副本里旧的 OPEN，或者没见过的状态）：结算中、刚结束、结果
+        // 未知、撤单中的单要接着查。调用方已经清掉了 next_check，这里不补的话就再也不会查它：
+        // 已撮合的单永远卡在“结算中”（这一侧一直不能挂单，也不会超时报警），晚到的成交漏记
+        if t.next_check.is_none() && !t.in_flight {
+            match t.state {
+                TState::Settling => {
+                    let since = t.settling_since.unwrap_or(now);
+                    if now - since > settle_watch && !t.faulted {
+                        t.faulted = true;
+                        reports.push(ExecReport::Fault {
+                            market: t.market.clone(),
+                            reason: format!(
+                                "订单 {} 已撮合 {} 秒仍未结算完（交易所返回 {:?}），请人工核对",
+                                t.hash,
+                                (now - since).num_seconds(),
+                                vo.status
+                            ),
+                        });
+                    }
+                    let wait = if t.faulted { 10 } else { SETTLING_POLL_SECS };
+                    t.schedule(now + Duration::seconds(wait), NextAction::Query);
+                }
+                TState::Final if t.watching(now, settle_watch) && !t.fully_filled() => {
+                    t.schedule(now + Duration::seconds(5), NextAction::Query);
+                }
+                TState::Unknown | TState::Placing => {
+                    t.schedule(now + Duration::seconds(3), NextAction::Query);
+                }
+                TState::Cancelling if t.cancel_requested => {
+                    t.schedule(now + Duration::seconds(2), NextAction::Remove);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -3781,6 +3830,177 @@ token_b = "222"
             s.on_order_status(2, Ok(None), t0() + Duration::seconds(3 + 5 * i));
         }
         assert!(s.tracked.is_empty());
+    }
+
+    fn queries(acts: &[IoAction], cid: u64) -> bool {
+        acts.iter()
+            .any(|a| matches!(a, IoAction::QueryHash { client_id, .. } if *client_id == cid))
+    }
+
+    fn removes(acts: &[IoAction], cid: u64) -> bool {
+        acts.iter().any(|a| match a {
+            IoAction::RemoveIds { client_ids, .. } | IoAction::RemoveHashes { client_ids, .. } => {
+                client_ids.contains(&cid)
+            }
+            _ => false,
+        })
+    }
+
+    /// 延迟副本回了一个旧的 OPEN：已撮合、等结算的单要接着查、到时间要报警，不能就此卡住
+    #[test]
+    fn stale_open_from_a_lagging_replica_does_not_freeze_a_settling_order() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        let mut t = t0() + Duration::seconds(5);
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 20 * WEI, "FILLED"))), t);
+        assert!(
+            r.iter().any(|x| matches!(x, ExecReport::Settling { .. })),
+            "{r:?}"
+        );
+        let mut asked = 0;
+        let mut faults = 0;
+        for _ in 0..60 {
+            t += Duration::seconds(2);
+            let acts = s.on_tick(t);
+            if queries(&acts, 1) {
+                asked += 1;
+                // 每次都是旧副本：还在簿上
+                let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 20 * WEI, "OPEN"))), t);
+                faults += r
+                    .iter()
+                    .filter(|x| matches!(x, ExecReport::Fault { .. }))
+                    .count();
+            }
+        }
+        assert!(asked >= 20, "结算中的单只查了 {asked} 次");
+        assert_eq!(faults, 1, "超过观察期仍未结算要报警（只报一次）");
+        assert_eq!(s.tracked[&1].state, TState::Settling);
+    }
+
+    /// 撤单后观察期内读到旧的 OPEN：接着查，撤单前已撮合的成交不能漏记
+    #[test]
+    fn stale_open_after_a_cancel_keeps_watching_for_the_late_fill() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        s.on_cancel(1, "m", t0());
+        let removed = Ok(RemoveResult {
+            removed: vec!["id1".into()],
+            ..Default::default()
+        });
+        s.on_removed(&[1], removed, t0());
+        let t = t0() + Duration::seconds(3);
+        assert!(queries(&s.on_tick(t), 1));
+        s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "OPEN"))), t);
+        // 5 秒后再查：其实撤单前成交了 20 股
+        let t = t + Duration::seconds(5);
+        assert!(queries(&s.on_tick(t), 1), "读到旧的 OPEN 后就不再查了");
+        let (r, _) = s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 20 * WEI, "CANCELLED"))), t);
+        assert!(
+            r.iter().any(
+                |x| matches!(x, ExecReport::Fill { shares, .. } if (*shares - 20.0).abs() < 1e-9)
+            ),
+            "{r:?}"
+        );
+    }
+
+    /// 没见过的状态（例如 MATCHING）：结果未知的单要接着查
+    #[test]
+    fn unrecognised_status_keeps_an_unknown_order_under_query() {
+        let mut s = st();
+        track(&mut s, 1, "0xaa");
+        s.on_placed(1, Err(RestError::Transport("timeout".into())), t0());
+        let t = t0() + Duration::seconds(3);
+        assert!(queries(&s.on_tick(t), 1));
+        s.on_order_status(1, Ok(Some(vo("id1", "0xaa", 0, "MATCHING"))), t);
+        assert!(queries(&s.on_tick(t + Duration::seconds(3)), 1));
+    }
+
+    /// 撤单后查到仍在簿上：2 秒后重撤。OPEN 列表每 2 秒来一次，不能每次都把重撤往后推
+    #[test]
+    fn open_lists_every_two_seconds_do_not_starve_the_cancel_retry() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        let t = t0() + Duration::seconds(10);
+        s.on_open_orders(&[], t);
+        assert!(queries(&s.on_tick(t), 1));
+        assert!(s.on_cancel_all(None, t).is_empty(), "查询在途时先不发");
+        s.on_order_status(
+            1,
+            Ok(Some(vo("id1", "0xaa", 0, "OPEN"))),
+            t + Duration::seconds(1),
+        );
+        let mut retried = None;
+        for i in 2..=12 {
+            let now = t + Duration::seconds(i);
+            if i % 2 == 0 {
+                s.on_open_orders(&[vo("id1", "0xaa", 0, "OPEN")], now);
+            }
+            if removes(&s.on_tick(now), 1) {
+                retried = Some(i);
+                break;
+            }
+        }
+        assert!(
+            retried.is_some_and(|i| i <= 3),
+            "重撤一直轮不到：{retried:?}"
+        );
+    }
+
+    /// amount 对不上（报了 Fault）也要接着处理订单状态：结果未知的单查到在簿上，要能撤掉
+    #[test]
+    fn amount_mismatch_does_not_stop_an_unknown_order_from_being_cancelled() {
+        let mut s = st();
+        track(&mut s, 1, "0xaa");
+        s.on_placed(1, Err(RestError::Transport("timeout".into())), t0());
+        s.on_cancel(1, "m", t0());
+        let t = t0() + Duration::seconds(3);
+        assert!(queries(&s.on_tick(t), 1));
+        let mut odd = vo("id1", "0xaa", 0, "OPEN");
+        odd.amount = 7 * WEI;
+        let (r, acts) = s.on_order_status(1, Ok(Some(odd)), t);
+        assert!(
+            r.iter().any(|x| matches!(x, ExecReport::Fault { .. })),
+            "{r:?}"
+        );
+        assert!(
+            removes(&acts, 1),
+            "单位对不上的单停在“未知”，永远撤不掉：{acts:?}"
+        );
+    }
+
+    /// 交易所没给 amount（解析成 0）：先不定成交量单位；有成交却定不了单位就报警、不记账
+    #[test]
+    fn missing_amount_does_not_lock_the_fill_unit() {
+        let mut s = st();
+        placed(&mut s, 1, "0xaa");
+        let mut bare = vo("id1", "0xaa", 0, "OPEN");
+        bare.amount = 0;
+        s.on_open_orders(std::slice::from_ref(&bare), t0() + Duration::seconds(2));
+        assert!(s.tracked[&1].unit.is_none());
+        // 之后给了 amount，按 USDT 计：成交量也按 USDT 换算（9.4 USDT @0.47 = 20 股）
+        let mut usdt = vo("id1", "0xaa", 9_400_000_000_000_000_000, "OPEN");
+        usdt.amount = Q50.usdt;
+        let (r, _) = s.on_open_orders(&[usdt], t0() + Duration::seconds(4));
+        assert!(
+            r.iter().any(
+                |x| matches!(x, ExecReport::Fill { shares, .. } if (*shares - 20.0).abs() < 1e-9)
+            ),
+            "{r:?}"
+        );
+        // 有成交、但始终没给 amount：报 Fault，不按股数瞎记
+        let mut s = st();
+        placed(&mut s, 2, "0xbb");
+        let mut filled = vo("id2", "0xbb", 20 * WEI, "OPEN");
+        filled.amount = 0;
+        let (r, _) = s.on_open_orders(&[filled], t0() + Duration::seconds(2));
+        assert!(
+            r.iter().any(|x| matches!(x, ExecReport::Fault { .. })),
+            "{r:?}"
+        );
+        assert!(
+            !r.iter().any(|x| matches!(x, ExecReport::Fill { .. })),
+            "{r:?}"
+        );
     }
 
     #[test]
