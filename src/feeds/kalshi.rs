@@ -12,7 +12,10 @@
 //!
 //! 两支队伍的市场是互补的（A 赢 = B 输），流动性分散在两个市场里：把它们合成一本以 A 计价的簿：
 //! A 的买单 = A 市场的 YES 买单 + B 市场的 NO 买单；A 的卖单 = 1 − A 市场的 NO 买单、1 − B 市场的 YES 买单。
-//! 有平局市场的事件（足球等）只在 `draw_rule = "not_a"` 时可用（A 市场的 YES 正好就是“A 赢”），且不合并 B。
+//! 合起来可能“倒挂”（A 的 YES 买价 + B 的 YES 买价 ≥ 1：扣掉手续费后不是套利机会，可以长期存在），
+//! 所以合并后把交叉的部分互相抵掉，剩下的才是有效盘口。
+//! 只支持两队对阵的事件；有平局市场的事件（足球等）只在 `draw_rule = "not_a"` 时可用
+//! （A 市场的 YES 正好就是“A 赢”），且不合并 B。
 //!
 //! 和 Polymarket 一样，参考价只用盘口的冲击价，从不用成交价（见 [`crate::pricing::book`]）。
 
@@ -91,47 +94,58 @@ fn is_tie(m: &KMarket) -> bool {
     t == "tie" || t == "draw" || m.ticker.to_ascii_uppercase().ends_with("-TIE")
 }
 
-/// 从事件的市场里挑出 A 队（和 B 队）的市场。
+/// 从事件的市场里挑出 A 队（和 B 队）的市场。两队的名字都必须对得上：
+/// B 队的名字也核对，是为了防止填成了 A 队的另一场比赛（那样参考价就是别的比赛的）。
 pub fn pick(
     markets: &[KMarket],
     name_a: &str,
     name_b: &str,
     draw_rule: Option<DrawRule>,
 ) -> Result<(KMarket, Option<KMarket>)> {
-    let find = |name: &str| {
-        let want = normalize_name(name);
-        markets
-            .iter()
-            .find(|m| normalize_name(&m.yes_sub_title) == want)
-            .cloned()
-    };
+    let teams: Vec<&KMarket> = markets.iter().filter(|m| !is_tie(m)).collect();
+    let has_tie = teams.len() != markets.len();
     let names = || {
-        markets
+        teams
             .iter()
             .map(|m| m.yes_sub_title.as_str())
             .collect::<Vec<_>>()
             .join(" / ")
     };
-    let a = find(name_a).ok_or_else(|| {
-        anyhow!(
-            "Kalshi 事件里没有叫「{name_a}」的队伍（有：{}）。用 [markets.kalshi] outcome_a_name 写 Kalshi 上的名字",
+    if teams.len() != 2 {
+        bail!(
+            "Kalshi 事件里有 {} 个队伍市场（{}）：只支持两队对阵的比赛，不支持冠军盘之类的多选事件",
+            teams.len(),
             names()
-        )
-    })?;
-    let has_tie = markets.iter().any(is_tie);
+        );
+    }
+    let find = |name: &str, key: &str| -> Result<KMarket> {
+        let want = normalize_name(name);
+        teams
+            .iter()
+            .find(|m| normalize_name(&m.yes_sub_title) == want)
+            .map(|m| (*m).clone())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Kalshi 事件里没有叫「{name}」的队伍（有：{}）。用 [markets.kalshi] {key} 写 Kalshi 上的名字",
+                    names()
+                )
+            })
+    };
+    let a = find(name_a, "outcome_a_name")?;
+    let b = find(name_b, "outcome_b_name")?;
+    if a.ticker == b.ticker {
+        bail!("A、B 两队对上了同一个 Kalshi 市场（{}）", a.ticker);
+    }
     if has_tie {
         if draw_rule != Some(DrawRule::NotA) {
             bail!(
                 "Kalshi 事件里有平局市场：只有 draw_rule = \"not_a\"（平局算 A 没赢）时，A 队市场的价格才等于 A token 的价格"
             );
         }
+        // 有平局时“B 没赢”不等于“A 赢”，不能合并 B 的盘口
         return Ok((a, None));
     }
-    let b = find(name_b);
-    if markets.len() == 2 && b.is_none() {
-        bail!("Kalshi 事件里没有叫「{name_b}」的队伍（有：{}）", names());
-    }
-    Ok((a, b))
+    Ok((a, Some(b)))
 }
 
 fn levels(ob: &Value, key: &str) -> Vec<(f64, f64)> {
@@ -179,8 +193,27 @@ pub fn book_for(a: &Value, b: Option<&Value>, now: chrono::DateTime<Utc>) -> L2B
             add(&mut asks, 1.0 - p, q);
         }
     }
+    let mut bids: Vec<(f64, f64)> = bids.into_values().collect();
+    let mut asks: Vec<(f64, f64)> = asks.into_values().collect();
+    bids.sort_by(|x, y| y.0.total_cmp(&x.0));
+    asks.sort_by(|x, y| x.0.total_cmp(&y.0));
+    // 两个市场合起来可能倒挂 / 锁住（买一 ≥ 卖一）。那不是真的可以成交的价差（扣掉手续费没有套利），
+    // 但会让这本簿没有“中间价”。把交叉的部分互相抵掉（假想它们成交了），剩下的才是有效盘口；
+    // 挂在最前面的 0.01 张“尘埃单”造成的倒挂，这样正好被抵掉
+    let (mut i, mut j) = (0, 0);
+    while i < bids.len() && j < asks.len() && bids[i].0 >= asks[j].0 - 1e-9 {
+        let q = bids[i].1.min(asks[j].1);
+        bids[i].1 -= q;
+        asks[j].1 -= q;
+        if bids[i].1 <= 1e-9 {
+            i += 1;
+        }
+        if asks[j].1 <= 1e-9 {
+            j += 1;
+        }
+    }
     let mut book = L2Book::new();
-    book.replace(bids.into_values(), asks.into_values(), now);
+    book.replace(bids.drain(i..), asks.drain(j..), now);
     book
 }
 
@@ -276,6 +309,28 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+/// `[markets.kalshi]` 里填的是市场 ticker 还是事件 ticker。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    Ticker(String),
+    Event(String),
+}
+
+/// 没填、或者还是模板里的占位符（“填写…”）都算没有：占位符 ticker 不能挡住填好的 event。
+pub fn target(mk: &MarketKalshi) -> Result<Target> {
+    let filled = |x: &Option<String>| {
+        x.as_deref()
+            .map(str::trim)
+            .filter(|v| !crate::config::is_placeholder(v))
+            .map(String::from)
+    };
+    match (filled(&mk.ticker), filled(&mk.event)) {
+        (Some(t), _) => Ok(Target::Ticker(t)),
+        (None, Some(e)) => Ok(Target::Event(e)),
+        (None, None) => bail!("[markets.kalshi] 要填 ticker 或 event"),
+    }
+}
+
 /// 核对这场比赛在 Kalshi 上的市场：ticker 存在、队名对得上、是否正在交易。
 pub async fn resolve(
     http: &reqwest::Client,
@@ -285,9 +340,9 @@ pub async fn resolve(
     outcome_b: &str,
     draw_rule: Option<DrawRule>,
 ) -> Result<Resolved> {
-    let event_ticker = match (&mk.ticker, &mk.event) {
-        (Some(t), _) if !t.trim().is_empty() => {
-            let v = get(http, cfg, &format!("/markets/{}", enc(t.trim())))
+    let event_ticker = match target(mk)? {
+        Target::Ticker(t) => {
+            let v = get(http, cfg, &format!("/markets/{}", enc(&t)))
                 .await
                 .map_err(|e| anyhow!("读取 Kalshi 市场 {t} 失败：{e}"))?;
             let m = v
@@ -299,8 +354,7 @@ pub async fn resolve(
             }
             m.event_ticker
         }
-        (_, Some(e)) if !e.trim().is_empty() => e.trim().to_string(),
-        _ => bail!("[markets.kalshi] 要填 ticker 或 event"),
+        Target::Event(e) => e,
     };
     let v = get(
         http,
@@ -314,7 +368,8 @@ pub async fn resolve(
         bail!("Kalshi 事件 {event_ticker} 里没有市场");
     }
     let name_a = mk.outcome_a_name.as_deref().unwrap_or(outcome_a);
-    let (a, b) = pick(&markets, name_a, outcome_b, draw_rule)
+    let name_b = mk.outcome_b_name.as_deref().unwrap_or(outcome_b);
+    let (a, b) = pick(&markets, name_a, name_b, draw_rule)
         .with_context(|| format!("Kalshi 事件 {event_ticker}"))?;
     let usable = [Some(&a), b.as_ref()]
         .into_iter()
@@ -353,12 +408,16 @@ pub async fn fetch_books(
     Ok(out)
 }
 
-/// 轮询订单簿，发给引擎（以 A 计价）。`new_subs`：启动时没核对成功、之后补上的订阅。
+/// 轮询订单簿，发给引擎（以 A 计价），并定期复查市场是否还在交易。
+/// `new_subs`：启动时没核对成功、之后补上的订阅（和启动时的订阅一样轮询、一样复查）。
+/// `max_backoff`：被限流时轮询间隔最多拉到这么长——必须明显短于引擎判断“数据过期”的时间
+/// （`engine.poly_max_age`），否则 Kalshi 会在“可用 / 过期”之间来回跳。
 pub async fn run(
     cfg: KalshiConfig,
     mut subs: Vec<KalshiSub>,
     ev_tx: UnboundedSender<Event>,
     mut new_subs: UnboundedReceiver<KalshiSub>,
+    max_backoff: std::time::Duration,
 ) {
     let http = match client() {
         Ok(h) => h,
@@ -372,6 +431,13 @@ pub async fn run(
         .to_std()
         .unwrap_or(std::time::Duration::from_secs(3))
         .max(std::time::Duration::from_millis(500));
+    let max_wait = max_backoff.max(base);
+    let recheck_every = cfg
+        .recheck_every
+        .to_std()
+        .unwrap_or(std::time::Duration::from_secs(600))
+        .max(std::time::Duration::from_secs(10));
+    let mut next_recheck = tokio::time::Instant::now() + recheck_every;
     let mut wait = base;
     let mut failures = 0u32;
     let mut down = false;
@@ -387,6 +453,12 @@ pub async fn run(
                     continue;
                 }
                 None => return,
+            }
+        }
+        if tokio::time::Instant::now() >= next_recheck {
+            next_recheck = tokio::time::Instant::now() + recheck_every;
+            if !recheck(&http, &cfg, &subs, &ev_tx).await {
+                return;
             }
         }
         let tickers: Vec<String> = subs
@@ -419,7 +491,7 @@ pub async fn run(
             Err(e) => {
                 failures += 1;
                 if matches!(e, KalshiError::RateLimited) {
-                    wait = (wait * 2).min(std::time::Duration::from_secs(60));
+                    wait = (wait * 2).min(max_wait);
                 }
                 if failures == 1 || failures.is_multiple_of(20) {
                     warn!(failures, "拉取 Kalshi 订单簿失败：{e}");
@@ -440,49 +512,54 @@ pub async fn run(
     }
 }
 
-/// 定期复查市场状态：不再交易（关闭、已出结果）时通知引擎。
-pub async fn watch(cfg: KalshiConfig, subs: Vec<KalshiSub>, ev_tx: UnboundedSender<Event>) {
-    if subs.is_empty() {
-        return;
-    }
-    let Ok(http) = client() else { return };
-    let every = cfg
-        .recheck_every
-        .to_std()
-        .unwrap_or(std::time::Duration::from_secs(600))
-        .max(std::time::Duration::from_secs(10));
-    let mut tick = tokio::time::interval(every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    tick.tick().await; // 启动时刚核对过
-    loop {
-        tick.tick().await;
-        for s in &subs {
-            match get(&http, &cfg, &format!("/markets/{}", enc(&s.a_ticker))).await {
-                Ok(v) => {
-                    let status = v
-                        .get("market")
-                        .map(|m| text(m, "status"))
-                        .unwrap_or_default();
-                    let usable = status == "active";
-                    let reason = if usable {
-                        "Kalshi 显示正在交易".to_string()
-                    } else {
-                        format!("Kalshi 市场状态是 {status}，不在交易")
-                    };
-                    let ev = Event::ReferenceStatus {
-                        market: s.market.clone(),
-                        source: RefSource::Kalshi,
-                        usable,
-                        reason,
-                    };
-                    if ev_tx.send(ev).is_err() {
-                        return;
-                    }
+/// 一个订阅现在的交易状态：两队的市场都是 active 才算可用。查不到（网络错误）返回 None，保持原状。
+async fn sub_status(
+    http: &reqwest::Client,
+    cfg: &KalshiConfig,
+    s: &KalshiSub,
+) -> Option<(bool, String)> {
+    for t in std::iter::once(&s.a_ticker).chain(s.b_ticker.as_ref()) {
+        match get(http, cfg, &format!("/markets/{}", enc(t))).await {
+            Ok(v) => {
+                let status = v
+                    .get("market")
+                    .map(|m| text(m, "status"))
+                    .unwrap_or_default();
+                if status != "active" {
+                    return Some((false, format!("Kalshi 市场 {t} 状态是 {status}，不在交易")));
                 }
-                Err(e) => debug!(market = %s.market, "复查 Kalshi 市场失败：{e}"),
+            }
+            Err(e) => {
+                debug!(market = %s.market, ticker = %t, "复查 Kalshi 市场失败：{e}");
+                return None;
             }
         }
     }
+    Some((true, "Kalshi 显示正在交易".to_string()))
+}
+
+/// 复查所有订阅的交易状态并通知引擎。返回 false 表示引擎已经退出。
+async fn recheck(
+    http: &reqwest::Client,
+    cfg: &KalshiConfig,
+    subs: &[KalshiSub],
+    ev_tx: &UnboundedSender<Event>,
+) -> bool {
+    for s in subs {
+        let Some((usable, reason)) = sub_status(http, cfg, s).await else {
+            continue;
+        };
+        let ev = Event::ReferenceStatus {
+            market: s.market.clone(),
+            source: RefSource::Kalshi,
+            usable,
+            reason,
+        };
+        if ev_tx.send(ev).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 /// 启动时核对失败（网络等）：后台重试，成功后补上订阅。
@@ -504,14 +581,16 @@ pub async fn resolve_later(
         match resolve(&http, &cfg, &mk, &outcome_a, &outcome_b, draw_rule).await {
             Ok(r) => {
                 info!(market = %market, ticker = %r.a_ticker, "Kalshi 市场核对成功（重试）");
-                if let Err(reason) = &r.usable {
-                    let _ = ev_tx.send(Event::ReferenceStatus {
-                        market: market.clone(),
-                        source: RefSource::Kalshi,
-                        usable: false,
-                        reason: reason.clone(),
-                    });
-                }
+                let (usable, reason) = match &r.usable {
+                    Ok(()) => (true, "Kalshi 显示正在交易".to_string()),
+                    Err(reason) => (false, reason.clone()),
+                };
+                let _ = ev_tx.send(Event::ReferenceStatus {
+                    market: market.clone(),
+                    source: RefSource::Kalshi,
+                    usable,
+                    reason,
+                });
                 let _ = sub_tx.send(KalshiSub {
                     market,
                     a_ticker: r.a_ticker,
@@ -566,6 +645,74 @@ mod tests {
         assert!(pick(&three, "Virtus.pro", "WBT Academy", None).is_err());
         let (a, b) = pick(&three, "Virtus.pro", "WBT Academy", Some(DrawRule::NotA)).unwrap();
         assert!(a.ticker.ends_with("-VP") && b.is_none());
+        // B 队名字对不上：报错并提示用 outcome_b_name（不能默认“另一个就是 B”——可能是 A 的另一场比赛）
+        let err = pick(&ms, "Virtus.pro", "Winline Academy", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("outcome_b_name"), "{err}");
+        // 冠军盘之类的多队事件：A 的 YES 不是“这场 A 赢”，不能用
+        let mut many = ms.clone();
+        many.push(KMarket {
+            ticker: "X-NAVI".into(),
+            event_ticker: "X".into(),
+            yes_sub_title: "NAVI".into(),
+            status: "active".into(),
+        });
+        let err = pick(&many, "Virtus.pro", "WBT Academy", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("3 个队伍市场"), "{err}");
+        // A、B 写成同一个队
+        assert!(pick(&ms, "Virtus.pro", "Virtus.pro", None).is_err());
+    }
+
+    #[test]
+    fn placeholder_ticker_does_not_hide_a_real_event() {
+        let mk = |ticker: Option<&str>, event: Option<&str>| MarketKalshi {
+            ticker: ticker.map(String::from),
+            event: event.map(String::from),
+            ..Default::default()
+        };
+        assert_eq!(
+            target(&mk(Some("填写"), Some(" KXCS2GAME-X "))).unwrap(),
+            Target::Event("KXCS2GAME-X".into())
+        );
+        assert_eq!(
+            target(&mk(Some("KXCS2GAME-X-VP"), Some("KXCS2GAME-X"))).unwrap(),
+            Target::Ticker("KXCS2GAME-X-VP".into())
+        );
+        assert!(target(&mk(Some(""), None)).is_err());
+        assert!(target(&mk(None, Some("填写事件"))).is_err());
+    }
+
+    #[test]
+    fn crossed_or_locked_merged_book_is_netted_out() {
+        let now = Utc::now();
+        // 真实抓到过的情形：两个市场最前面各挂着 0.01 张的小单，合起来正好锁在 0.70 / 0.70
+        let a = json!({"yes_dollars": [["0.6500", "100.00"], ["0.6800", "88.01"]],
+                       "no_dollars": [["0.2800", "300.00"], ["0.3000", "0.01"]]});
+        let b = json!({"yes_dollars": [["0.2700", "150.00"], ["0.2800", "0.01"]],
+                       "no_dollars": [["0.6700", "50.00"], ["0.7000", "0.01"]]});
+        let book = book_for(&a, Some(&b), now);
+        let top = book.top();
+        let (bid, ask) = (top.bid.unwrap(), top.ask.unwrap());
+        assert!(bid.price < ask.price, "{bid:?} {ask:?}");
+        assert_eq!(
+            bid.price, 0.68,
+            "0.70 的 0.01 张买单和 0.70 的 0.01 张卖单互相抵掉"
+        );
+        assert!((ask.price - 0.72).abs() < 1e-9, "{ask:?}");
+        assert!(book.signal(0.05, 50.0).is_some(), "抵掉之后有正常的参考价");
+        // 真的倒挂（两边都有量）：抵掉重叠的部分，剩下的不交叉
+        let a = json!({"yes_dollars": [["0.6000", "500.00"], ["0.7000", "100.00"]],
+                       "no_dollars": [["0.2500", "500.00"]]});
+        let b = json!({"yes_dollars": [["0.3200", "60.00"]], "no_dollars": []});
+        // A 买 0.70×100；B 的 YES 买 0.32×60 = A 卖 0.68×60 → 抵掉 60，剩 A 买 0.70×40
+        let book = book_for(&a, Some(&b), now);
+        let top = book.top();
+        assert_eq!(top.bid.unwrap().price, 0.70);
+        assert!((top.bid.unwrap().size - 40.0).abs() < 1e-9);
+        assert!((top.ask.unwrap().price - 0.75).abs() < 1e-9);
     }
 
     #[test]

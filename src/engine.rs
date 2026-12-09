@@ -160,6 +160,8 @@ pub struct MarketState {
     venue_status_reason: String,
     pub start_sources: BTreeMap<String, DateTime<Utc>>,
     pub last_fused_fair: Option<f64>,
+    /// 估值用的公允价（锚 + 参考市场的确认漂移）：成交时记下、markout 结算时对比，见 evaluate。
+    pub mark_fair: Option<f64>,
     pub last_decision: Option<Decision>,
     last_logged: String,
     venue_unhealthy_until: Option<DateTime<Utc>>,
@@ -215,6 +217,43 @@ impl RefState {
             .into_iter()
             .chain(self.signal.map(|s| s.ts))
             .max()
+    }
+
+    /// 收到一帧盘口。`good`：这一帧能不能用来定价（参考市场可用、深度够、价差不太宽）。
+    /// 用我们自己收到它的时间计时：确认价只认我们亲眼看到的时长，不认对方给的时间戳。
+    fn on_frame(&mut self, signal: Option<RefSignal>, good: bool, now: DateTime<Utc>) {
+        self.signal = signal;
+        self.alive_at = Some(now);
+        match signal {
+            Some(s) if good => self.confirm.push(now, s.micro),
+            // 不合格的一帧（空簿、太薄、太宽、市场不可用）：从现在起不算“观察到”
+            _ => self.confirm.gap(now),
+        }
+    }
+
+    /// 每次评估前调用：数据断了（超过 `max_age` 没有数据也没有心跳）就从最后一次活着的时间起
+    /// 中断观察；恢复了就接着观察；然后把此刻的确认价记进历史。
+    /// 确认价是随时间变化的（一个新价格要持续半个窗口才被确认），所以必须按时间采样，
+    /// 不能只在收到新盘口的那一刻记——否则价格变动后盘口长时间不动，历史里就一直是旧价。
+    fn maintain(&mut self, good: bool, now: DateTime<Utc>, max_age: Duration) {
+        let alive = self.alive();
+        let fresh = alive.is_some_and(|t| now - t <= max_age);
+        if !fresh {
+            if self.confirm.is_observing() {
+                match alive {
+                    Some(t) => self.confirm.gap(t),
+                    None => self.confirm.clear(),
+                }
+            }
+        } else if good
+            && !self.confirm.is_observing()
+            && let Some(s) = self.signal
+        {
+            self.confirm.push(now, s.micro);
+        }
+        if let Some(v) = self.confirm.value(now) {
+            self.series.push(now, v);
+        }
     }
 
     pub fn usable(&self) -> bool {
@@ -643,6 +682,7 @@ impl Engine {
                     venue_status_reason: String::new(),
                     start_sources: BTreeMap::new(),
                     last_fused_fair: None,
+                    mark_fair: None,
                     last_decision: None,
                     last_logged: String::new(),
                     venue_unhealthy_until: None,
@@ -978,17 +1018,11 @@ impl Engine {
                     debug!(market = %market, source = source.key(), "丢弃乱序的参考盘口");
                     return;
                 }
-                st.signal = signal;
-                st.alive_at = Some(now);
                 // 只有能用来定价的信号才算数：参考市场标记不可用、盘口太薄或太宽时的价格不进确认窗口，
                 // 也不能当作“锚定时刻的参考价”，否则一次薄盘口就会造成永久的偏差熔断。
-                // 漂移基准序列存的是确认价（时间加权中位数）：挂一下就撤的诱导单进不去
-                if let Some(s) = signal.filter(|s| st.usable && qcfg.poly_signal_ok(s)) {
-                    st.confirm.push(s.ts, s.micro);
-                    if let Some(v) = st.confirm.value(s.ts) {
-                        st.series.push(s.ts, v);
-                    }
-                }
+                // 漂移基准的历史存的是确认价（时间加权中位数，在 evaluate 里按时间采样）
+                let good = st.usable && signal.is_some_and(|s| qcfg.poly_signal_ok(&s));
+                st.on_frame(signal, good, now);
                 self.evaluate(&market, now);
             }
             Event::ReferenceAlive { market, source } => {
@@ -1395,7 +1429,8 @@ impl Engine {
                 if let Some(u) = self.usdt_balance.as_mut() {
                     *u -= exec.collateral_per_share(price) * shares + fee;
                 }
-                let fair_at_fill = m.last_fused_fair.unwrap_or(price);
+                // 和 markout 结算用同一个公允价（见 evaluate 里的 mark_fair）
+                let fair_at_fill = m.mark_fair.or(m.last_fused_fair).unwrap_or(price);
                 m.tox.on_fill(&self.tox_cfg, ts, side, fair_at_fill);
                 self.recent_fills.push_front(FillView {
                     ts,
@@ -1523,8 +1558,15 @@ impl Engine {
             .venue_book
             .as_ref()
             .filter(|_| m.venue_book_at.is_some_and(|t| now - t <= book_max_age));
-        // 当前可用的参考市场：标记可用、连接没断（数据或心跳够新）
+        // 参考市场：先维护确认窗口和确认价历史，再取当前可用的（标记可用、连接没断）
         let poly_max_age = self.engine_cfg.poly_max_age;
+        {
+            let qcfg = &m.quoter.cfg;
+            for st in m.refs.values_mut() {
+                let good = st.usable && st.signal.is_some_and(|s| qcfg.poly_signal_ok(&s));
+                st.maintain(good, now, poly_max_age);
+            }
+        }
         let refs: Vec<RefInput> = m
             .refs
             .iter()
@@ -1538,20 +1580,24 @@ impl Engine {
                     latest: sig,
                     confirmed: st.confirm.value(now),
                     at_anchor: m.anchor_ref_time.and_then(|t| st.series.reference_at(t)),
+                    first_seen: st.confirm.first_seen(),
                 })
             })
             .collect();
-        // 成交毒性：先用最新的“锚 + 参考市场的确认漂移（中位数）”结算到期的 markout，
-        // 再算这一轮的加宽。不报价的时候也照常结算，markout 不会被推迟到恢复报价时
-        if let Some(f) = &m.fair {
+        // 估值用的公允价 = 锚 + 参考市场的确认漂移（中位数）。成交时记下它、到期时再用它结算 markout：
+        // 两头必须是同一种算法，否则参考市场只要稳定地偏离基准，每笔成交都会被算成“被知情资金打了”。
+        // 不报价的时候也照常结算，markout 不会被推迟到恢复报价时
+        m.mark_fair = m.fair.as_ref().map(|f| {
             let drifts: Vec<f64> = refs
                 .iter()
                 .filter(|r| m.quoter.cfg.poly_signal_ok(&r.latest))
                 .filter_map(|r| Some(r.confirmed? - r.at_anchor?))
                 .collect();
             let drift = crate::pricing::consensus::median_of(drifts).unwrap_or(0.0);
-            m.tox
-                .on_fair(&self.tox_cfg, now, (f.p + drift).clamp(0.0, 1.0));
+            (f.p + drift).clamp(0.0, 1.0)
+        });
+        if let Some(mark) = m.mark_fair {
+            m.tox.on_fair(&self.tox_cfg, now, mark);
         }
 
         let decision = if self.shutting_down {
@@ -4154,5 +4200,196 @@ token_b = "222"
         assert_eq!(v.get("kalshi"), Some(&0.49));
         assert_eq!(v.get("polymarket"), Some(&0.47));
         assert_eq!(back.markets["m"].anchor_ref_value, Some(0.47));
+    }
+
+    // ───── 审查修复：确认价的采样、观察中断、markout 口径 ─────
+
+    /// 心跳 + 定时评估，每 `step` 秒一次，从 `from` 到 `to`（含）。
+    fn idle(h: &mut Harness, from: DateTime<Utc>, to: DateTime<Utc>, step: i64) {
+        let mut t = from;
+        while t <= to {
+            h.send(
+                Event::ReferenceAlive {
+                    market: "m".into(),
+                    source: RefSource::Polymarket,
+                },
+                t,
+            );
+            h.send(Event::Tick, t);
+            t += Duration::seconds(step);
+        }
+    }
+
+    #[test]
+    fn drift_baseline_follows_the_confirmed_price_while_the_book_is_static() {
+        // Poly 真实地从 0.50 涨到 0.54，之后盘口 5 分钟不动（只有心跳，没有新的盘口消息）。
+        // 这时赔率更新（新锚）：基准必须是 0.54。以前只在收到盘口的那一刻记确认价，
+        // 历史里一直是 0.50，新锚一来就被当成“又漂了 4¢”，无缘无故地撤单
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        let t1 = t0 + Duration::seconds(60);
+        h.send(reference(t1, 0.53, 0.55, 1000.0), t1);
+        assert_eq!(h.quotes(), (None, None), "真实的 +4¢ 漂移：撤单等赔率");
+        idle(
+            &mut h,
+            t1 + Duration::seconds(10),
+            t1 + Duration::minutes(5),
+            10,
+        );
+        // 新赔率（公允 ≈ 0.54），赔率自己的时间比我们收到它早 30 秒
+        let t2 = t1 + Duration::minutes(5) + Duration::seconds(5);
+        h.send(odds(t2 - Duration::seconds(30), 1.80, 2.13), t2);
+        let anchor_t = h.market().anchor_ref_time.unwrap();
+        let p0 = h.market().refs[&RefSource::Polymarket]
+            .series
+            .reference_at(anchor_t)
+            .unwrap();
+        assert!((p0 - 0.54).abs() < 1e-9, "基准应是已确认的 0.54，实际 {p0}");
+        let why = format!("{:?}", h.market().last_decision);
+        assert!(!why.contains("自锚定后移动"), "{why}");
+    }
+
+    #[test]
+    fn first_frame_after_reconnect_is_not_a_confirmed_baseline() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        idle(
+            &mut h,
+            t0 + Duration::seconds(5),
+            t0 + Duration::seconds(15),
+            5,
+        );
+        h.send(
+            odds(t0 + Duration::seconds(15), 1.95, 1.95),
+            t0 + Duration::seconds(15),
+        );
+        assert!(h.quotes().0.is_some());
+        // 断线重连
+        let t1 = t0 + Duration::seconds(20);
+        h.send(
+            Event::ReferenceDown {
+                market: "m".into(),
+                source: RefSource::Polymarket,
+            },
+            t1,
+        );
+        // 重连后的第一帧是被人推到 0.56 的盘口，同一秒赔率也更新了（新锚）
+        let t2 = t1 + Duration::seconds(5);
+        h.send(reference(t2, 0.55, 0.57, 1000.0), t2);
+        h.send(odds(t2, 1.94, 1.96), t2);
+        let st = &h.market().refs[&RefSource::Polymarket];
+        assert_eq!(st.confirm.value(t2), None, "第一帧不能直接算已确认");
+        let anchor_t = h.market().anchor_ref_time.unwrap();
+        let p0 = st.series.reference_at(anchor_t).unwrap();
+        assert!(
+            (p0 - 0.50).abs() < 1e-9,
+            "基准仍是断线前确认过的 0.50，实际 {p0}"
+        );
+        // 相对基准 +6¢：保护性撤单
+        assert_eq!(h.quotes(), (None, None));
+        // 诱导单撤掉，价格回到 0.50：没有假基准，报价恢复
+        let t3 = t2 + Duration::seconds(5);
+        h.send(reference(t3, 0.49, 0.51, 1000.0), t3);
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+    }
+
+    #[test]
+    fn unobserved_time_is_not_credited_to_the_last_good_price() {
+        // 盘口变薄 10 分钟（期间价格从 0.50 走到 0.60）。恢复后的第一帧不能得出“确认价 0.50”
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        idle(
+            &mut h,
+            t0 + Duration::seconds(5),
+            t0 + Duration::seconds(15),
+            5,
+        );
+        let t1 = t0 + Duration::seconds(20);
+        h.send(reference(t1, 0.54, 0.56, 5.0), t1); // 太薄：不合格
+        let st = &h.market().refs[&RefSource::Polymarket];
+        assert!(!st.confirm.is_observing());
+        let t2 = t1 + Duration::minutes(10);
+        h.send(reference(t2, 0.59, 0.61, 1000.0), t2);
+        let st = &h.market().refs[&RefSource::Polymarket];
+        assert_eq!(st.confirm.value(t2), None);
+        assert_eq!(st.confirm.first_seen(), Some(0.60));
+        // 数据和心跳都停了超过 poly_max_age（默认 30 秒）：观察中断，不会把 0.60 一直延长下去
+        let t3 = t2 + Duration::seconds(45);
+        h.send(Event::Tick, t3);
+        let st = &h.market().refs[&RefSource::Polymarket];
+        assert!(!st.confirm.is_observing());
+        assert_eq!(
+            st.confirm.value(t3),
+            None,
+            "只真的观察了 30 秒之前的那一小段"
+        );
+    }
+
+    #[test]
+    fn steady_reference_drift_is_not_counted_as_toxic_flow() {
+        // 参考市场稳定地比基准高 2.5¢（不到撤单线）。这期间的成交，之后价格没动，markout 应该是 0。
+        // 以前成交时记的是“报价用的公允价”，结算时用的是“锚 + 全部漂移”，两头口径不同，
+        // 每笔成交都会被算成亏 1.7¢，几笔之后就触发毒性冷却
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        l.e.handle(reference(t0, 0.49, 0.51, 1000.0), t0);
+        let t1 = t0 + Duration::seconds(15);
+        l.e.handle(Event::Tick, t1);
+        l.e.handle(odds(t1, 1.95, 1.95), t1);
+        // Poly 涨到 0.525 并停在那里
+        let t2 = t1 + Duration::seconds(5);
+        l.e.handle(reference(t2, 0.515, 0.535, 1000.0), t2);
+        let t3 = t2 + Duration::seconds(30);
+        l.e.handle(Event::Tick, t3);
+        let mark = l.m().mark_fair.unwrap();
+        let anchor = l.m().fair.as_ref().unwrap().p;
+        assert!((mark - anchor - 0.025).abs() < 1e-6, "{mark} vs {anchor}");
+        let cmds = l.accept_all(t3);
+        let ask = cmds
+            .iter()
+            .rev()
+            .find_map(|c| match c {
+                VenueCommand::Place {
+                    client_id,
+                    side: QuoteSide::Ask,
+                    price,
+                    ..
+                } => Some((*client_id, *price)),
+                _ => None,
+            })
+            .expect("有卖单");
+        l.exec(
+            ExecReport::Fill {
+                market: "m".into(),
+                client_id: ask.0,
+                fill_id: "tox1".into(),
+                price: ask.1,
+                shares: 10.0,
+                fee: 0.0,
+                ts: t3,
+            },
+            t3,
+        );
+        // 两分多钟后价格没变：结算出来的 markout 是 0
+        let t4 = t3 + Duration::seconds(130);
+        l.e.handle(
+            Event::ReferenceAlive {
+                market: "m".into(),
+                source: RefSource::Polymarket,
+            },
+            t4,
+        );
+        l.e.handle(Event::Tick, t4);
+        let tox_cfg = ToxicityConfig::default();
+        assert_eq!(l.m().tox.samples, 1);
+        assert!(
+            l.m().tox.markout(&tox_cfg, t4).abs() < 1e-6,
+            "{}",
+            l.m().tox.markout(&tox_cfg, t4)
+        );
     }
 }

@@ -203,10 +203,12 @@ pub struct RefInput {
     pub source: RefSource,
     /// 最新一帧（冲击价、深度、价差）
     pub latest: RefSignal,
-    /// 确认价：最近一段时间按时长加权的中位数（还没有时为 None）
+    /// 确认价：最近一段时间按时长加权的中位数（观察时间还不够时为 None）
     pub confirmed: Option<f64>,
     /// 锚定时刻的确认价（漂移基准）
     pub at_anchor: Option<f64>,
+    /// 这一段连续观察里第一次看到的参考价：还没有确认价时的临时基准，只用于保护性判断
+    pub first_seen: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -302,10 +304,42 @@ pub struct Quoter {
     cooldown_until: Option<DateTime<Utc>>,
     cooldown_reason: String,
     halted: Option<String>,
-    /// 自家盘口“像是配反了”的连续观察：(第一次看到的时间, 连续次数)。
-    flip_seen: Option<(DateTime<Utc>, u32)>,
-    /// 所有参考市场都和锚差很多的连续观察：(第一次看到的时间, 连续次数)。
-    basis_seen: Option<(DateTime<Utc>, u32)>,
+    /// 自家盘口“像是配反了”的连续观察。
+    flip_seen: Option<Streak>,
+    /// 所有参考市场都和锚差很多的连续观察。
+    basis_seen: Option<Streak>,
+}
+
+/// 连续看到某个异常的记录。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Streak {
+    since: DateTime<Utc>,
+    last: DateTime<Utc>,
+    n: u32,
+}
+
+/// 两次看到之间最多隔这么久还算“连续”。隔得更久（中间没有评估过：新闻窗口、锚过期……）
+/// 就重新开始计——“持续 30 秒”必须是真的一直看到，不能是相隔十分钟的两次一瞥。
+const STREAK_MAX_GAP_SECS: i64 = 10;
+
+/// 又看到一次：接上之前的记录，或者重新开始。
+fn bump(streak: &mut Option<Streak>, now: DateTime<Utc>) -> Streak {
+    let s = match *streak {
+        Some(s) if now >= s.last && now - s.last <= Duration::seconds(STREAK_MAX_GAP_SECS) => {
+            Streak {
+                last: now,
+                n: s.n + 1,
+                ..s
+            }
+        }
+        _ => Streak {
+            since: now,
+            last: now,
+            n: 1,
+        },
+    };
+    *streak = Some(s);
+    s
 }
 
 /// 参考市场和锚严重不符要持续这么久、看到这么多次才熔断（之前只撤单）：
@@ -316,9 +350,12 @@ const BASIS_CONFIRM_SECS: i64 = 30;
 /// 计算中的一个参考市场。
 struct RefCalc {
     label: &'static str,
+    /// 基准价（锚定时刻的确认价；`provisional` 时是临时基准）
     p0: f64,
+    /// 还没有确认价：只参与保护性判断（撤单、往保守方向调），不参与熔断、偏差统计和对称平移
+    provisional: bool,
     latest: f64,
-    confirmed: f64,
+    confirmed: Option<f64>,
     basis: f64,
     raw_drift: f64,
     conf_drift: f64,
@@ -429,16 +466,21 @@ impl Quoter {
             .iter()
             .filter(|r| c.poly_signal_ok(&r.latest))
             .map(|r| {
-                let confirmed = r.confirmed.unwrap_or(r.latest.micro);
-                let p0 = r.at_anchor.unwrap_or(confirmed);
+                // 基准：锚定时刻的确认价。刚连上 / 刚恢复、还没有任何确认价时，临时用这段观察里
+                // 第一次看到的价格：它可能是假的，所以只能让我们更保守，不能用来熔断或平移报价
+                let (p0, provisional) = match r.at_anchor.or(r.confirmed) {
+                    Some(p) => (p, false),
+                    None => (r.first_seen.unwrap_or(r.latest.micro), true),
+                };
                 RefCalc {
                     label: r.source.label(),
                     p0,
+                    provisional,
                     latest: r.latest.micro,
-                    confirmed,
+                    confirmed: r.confirmed,
                     basis: fv.p - p0,
                     raw_drift: r.latest.micro - p0,
-                    conf_drift: confirmed - p0,
+                    conf_drift: r.confirmed.map_or(0.0, |cf| cf - p0),
                 }
             })
             .collect();
@@ -456,19 +498,18 @@ impl Quoter {
             let far = |r: &RefCalc| r.basis.abs() >= c.basis_halt;
             if refs.iter().all(far) {
                 // 所有参考市场都和锚差很多：多半是比赛映射 / 结算规则错了，或 A/B 方向搞反。
-                // 持续一段时间才熔断：短时间被人推开的价格只会让我们暂停
-                let (since, n) = match self.basis_seen {
-                    Some((t, n)) => (t, n + 1),
-                    None => (x.now, 1),
-                };
-                self.basis_seen = Some((since, n));
+                // 要连续看到一段时间、且至少有一个是已确认的价格才熔断：
+                // 短时间被人推开的价格只会让我们暂停
+                let streak = bump(&mut self.basis_seen, x.now);
+                let held = x.now - streak.since;
                 let r = refs
                     .iter()
                     .min_by(|a, b| a.basis.abs().total_cmp(&b.basis.abs()))
                     .expect("非空");
                 let names = refs.iter().map(|r| r.label).collect::<Vec<_>>().join(" / ");
-                if n >= BASIS_CONFIRM_COUNT
-                    && x.now - since >= Duration::seconds(BASIS_CONFIRM_SECS)
+                if streak.n >= BASIS_CONFIRM_COUNT
+                    && held >= Duration::seconds(BASIS_CONFIRM_SECS)
+                    && refs.iter().any(|r| !r.provisional)
                 {
                     let flipped = ((1.0 - fv.p) - r.p0).abs();
                     let reason = if flipped < c.basis_jump {
@@ -478,7 +519,7 @@ impl Quoter {
                             r.p0,
                             r.basis * 100.0,
                             flipped * 100.0,
-                            (x.now - since).num_seconds()
+                            held.num_seconds()
                         )
                     } else {
                         format!(
@@ -486,17 +527,18 @@ impl Quoter {
                             fv.p,
                             r.p0,
                             r.basis * 100.0,
-                            (x.now - since).num_seconds()
+                            held.num_seconds()
                         )
                     };
                     self.halted = Some(reason.clone());
                     return Decision::halt(reason);
                 }
                 return Decision::cancel(format!(
-                    "锚 {:.3} 与 {names} {:.3} 相差 {:+.1}¢（确认中 {n}/{BASIS_CONFIRM_COUNT}），暂不挂单",
+                    "锚 {:.3} 与 {names} {:.3} 相差 {:+.1}¢（确认中，已持续 {}s），暂不挂单",
                     fv.p,
                     r.p0,
-                    r.basis * 100.0
+                    r.basis * 100.0,
+                    held.num_seconds()
                 ));
             }
             self.basis_seen = None;
@@ -512,9 +554,16 @@ impl Quoter {
                 }
                 refs.retain(|r| !far(r));
             }
-            let basis = median(refs.iter().map(|r| r.basis).collect()).unwrap_or(0.0);
-            // 只有在参考市场可用、真正做了检查之后才把这个锚标记为“已检查”
-            if x.anchor_seq != self.checked_anchor_seq {
+            // 偏差统计（突变 → 冷却）只用已确认的参考价；都还没确认就留到确认之后再检查这个锚
+            let confirmed_basis = median(
+                refs.iter()
+                    .filter(|r| !r.provisional)
+                    .map(|r| r.basis)
+                    .collect(),
+            );
+            if let Some(basis) = confirmed_basis
+                && x.anchor_seq != self.checked_anchor_seq
+            {
                 if let Some(b) = self.basis_ewma
                     && (basis - b).abs() >= c.basis_jump
                 {
@@ -558,6 +607,7 @@ impl Quoter {
                 }
                 RefMode::Symmetric => {
                     // 两边一起移：只用已确认的、所有参考市场方向一致的那部分
+                    // （还没确认的参考市场确认漂移记 0，所以有一个没确认就不移）
                     let d = if refs.iter().all(|r| r.conf_drift > 0.0) {
                         refs.iter()
                             .map(|r| r.conf_drift)
@@ -573,13 +623,21 @@ impl Quoter {
                     ask_shift = bid_shift;
                 }
             }
+            let basis = median(refs.iter().map(|r| r.basis).collect()).unwrap_or(0.0);
             extra += c.k_drift * max_raw + c.k_basis * basis.abs();
             notes.push(
                 refs.iter()
                     .map(|r| {
                         format!(
-                            "{} 参考 {:.3}（确认 {:.3}）漂移 {:+.3} 偏差 {:+.3}",
-                            r.label, r.latest, r.confirmed, r.raw_drift, r.basis
+                            "{} 参考 {:.3}（{}）漂移 {:+.3} 偏差 {:+.3}",
+                            r.label,
+                            r.latest,
+                            match r.confirmed {
+                                Some(cf) => format!("确认 {cf:.3}"),
+                                None => "确认中".to_string(),
+                            },
+                            r.raw_drift,
+                            r.basis
                         )
                     })
                     .collect::<Vec<_>>()
@@ -602,11 +660,7 @@ impl Quoter {
                 let looks_flipped =
                     flipped < c.basis_jump && (fv.p - 0.5).abs() >= FLIP_MIN_DISTANCE && deep;
                 if looks_flipped {
-                    let (since, n) = match self.flip_seen {
-                        Some((t, n)) => (t, n + 1),
-                        None => (x.now, 1),
-                    };
-                    self.flip_seen = Some((since, n));
+                    let Streak { since, n, .. } = bump(&mut self.flip_seen, x.now);
                     if n >= FLIP_CONFIRM_COUNT
                         && x.now - since >= Duration::seconds(FLIP_CONFIRM_SECS)
                     {
@@ -933,6 +987,7 @@ mod tests {
             latest: sig,
             confirmed: Some(sig.micro),
             at_anchor,
+            first_seen: Some(sig.micro),
         }
     }
 
@@ -1119,11 +1174,15 @@ mod tests {
         let mut q = Quoter::new(QuoterConfig::default());
         let mut x = inputs(0.70);
         set_poly(&mut x, Some(poly(0.30)), Some(0.30));
-        // 先撤单确认（防止被人短时间推开参考价就熔断到人工处理），持续 30 秒、3 次以上才熔断
-        for secs in [0, 15] {
+        // 先撤单确认（防止被人短时间推开参考价就熔断到人工处理），连续看到 30 秒以上才熔断
+        let at = |x: &QuoteInputs, secs: i64| {
             let mut y = x.clone();
             y.now = now() + Duration::seconds(secs);
-            match q.decide(&y) {
+            y.fair = Some(fv(0.70, 10 - secs));
+            y
+        };
+        for secs in [0, 8, 16, 24] {
+            match q.decide(&at(&x, secs)) {
                 Decision::CancelAll {
                     halt: false,
                     reason,
@@ -1132,9 +1191,7 @@ mod tests {
                 d => panic!("{d:?}"),
             }
         }
-        x.now = now() + Duration::seconds(31);
-        x.fair = Some(fv(0.70, -21));
-        match q.decide(&x) {
+        match q.decide(&at(&x, 32)) {
             Decision::CancelAll {
                 halt: true, reason, ..
             } => assert!(reason.contains("方向搞反"), "{reason}"),
@@ -1513,5 +1570,102 @@ mod tests {
             rref(RefSource::Kalshi, poly(0.59), Some(0.60)),
         ];
         assert!(approx(fair_of(split), 0.60));
+    }
+
+    #[test]
+    fn basis_halt_needs_a_continuous_streak() {
+        // 审查发现：两次相隔很久的“一瞥”（中间是新闻窗口，没有评估）不能凑成“持续 30 秒”
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.70);
+        set_poly(&mut x, Some(poly(0.30)), Some(0.30));
+        let at = |x: &QuoteInputs, secs: i64| {
+            let mut y = x.clone();
+            y.now = now() + Duration::seconds(secs);
+            y.fair = Some(fv(0.70, 10 - secs));
+            y
+        };
+        assert!(matches!(
+            q.decide(&at(&x, 0)),
+            Decision::CancelAll { halt: false, .. }
+        ));
+        // 10 分钟的新闻窗口：decide 提前返回，这段时间什么都没看到
+        let mut blackout = at(&x, 300);
+        blackout.blackout = Some("阵容公布".into());
+        assert!(matches!(
+            q.decide(&blackout),
+            Decision::CancelAll { halt: false, .. }
+        ));
+        // 之后又看到几次：从头开始计，不熔断
+        for secs in [600, 601, 602, 603] {
+            assert!(
+                matches!(
+                    q.decide(&at(&x, secs)),
+                    Decision::CancelAll { halt: false, .. }
+                ),
+                "t+{secs}s"
+            );
+        }
+        assert!(q.halted().is_none());
+        // 真的连续 30 秒：熔断
+        for secs in [610, 618, 626] {
+            q.decide(&at(&x, secs));
+        }
+        assert!(matches!(
+            q.decide(&at(&x, 634)),
+            Decision::CancelAll { halt: true, .. }
+        ));
+    }
+
+    #[test]
+    fn unconfirmed_reference_can_only_make_us_more_careful() {
+        // 刚连上的参考市场（还没有确认价、也没有基准）：第一次看到的价格只是临时基准
+        let fresh = |first: f64, latest: f64| RefInput {
+            source: RefSource::Polymarket,
+            latest: poly(latest),
+            confirmed: None,
+            at_anchor: None,
+            first_seen: Some(first),
+        };
+        // 1) 它和锚差很多：只撤单，永远不熔断（哪怕一直持续）
+        let mut q = Quoter::new(QuoterConfig::default());
+        for secs in [0, 8, 16, 24, 32, 40, 48] {
+            let mut x = inputs(0.70);
+            x.now = now() + Duration::seconds(secs);
+            x.fair = Some(fv(0.70, 10 - secs));
+            x.refs = vec![fresh(0.30, 0.30)];
+            assert!(
+                matches!(q.decide(&x), Decision::CancelAll { halt: false, .. }),
+                "t+{secs}s"
+            );
+        }
+        assert!(q.halted().is_none());
+        // 2) 相对第一次看到的价格大幅移动：照样撤单（保护性动作不用等确认）
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.60);
+        x.refs = vec![fresh(0.60, 0.64)];
+        match q.decide(&x) {
+            Decision::CancelAll {
+                refresh_anchor: true,
+                halt: false,
+                ..
+            } => {}
+            d => panic!("{d:?}"),
+        }
+        // 3) 对称模式下不会跟着没确认的价格平移；也不记进偏差统计（确认后才检查这个锚）
+        let mut q = Quoter::new(QuoterConfig {
+            ref_mode: RefMode::Symmetric,
+            ..Default::default()
+        });
+        let mut x = inputs(0.60);
+        x.refs = vec![fresh(0.60, 0.62)];
+        let p = plan(q.decide(&x));
+        assert!(approx(p.fair, 0.60), "{}", p.fair);
+        assert!(q.basis_ewma.is_none());
+        assert_eq!(q.checked_anchor_seq, 0);
+        assert!(
+            p.notes.iter().any(|n| n.contains("确认中")),
+            "{:?}",
+            p.notes
+        );
     }
 }

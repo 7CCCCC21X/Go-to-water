@@ -423,6 +423,9 @@ pub struct MarketKalshi {
     /// Kalshi 上 A 队的名字（默认用 outcome_a）
     #[serde(default)]
     pub outcome_a_name: Option<String>,
+    /// Kalshi 上 B 队的名字（默认用 outcome_b）。两队的名字都要对得上，防止填成别的比赛
+    #[serde(default)]
+    pub outcome_b_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -587,6 +590,33 @@ pub fn is_uint256_dec(s: &str) -> bool {
 }
 
 impl AppConfig {
+    /// 这场比赛实际会接哪些参考市场（全局开关开着，且这场填了有效的映射）。
+    pub fn references_for(&self, m: &MarketConfig) -> Vec<crate::pricing::book::RefSource> {
+        use crate::pricing::book::RefSource;
+        let filled = |x: &Option<String>| x.as_deref().is_some_and(|v| !is_placeholder(v));
+        let mut out = Vec::new();
+        if self.polymarket.enabled
+            && m.polymarket
+                .as_ref()
+                .is_some_and(|p| filled(&p.token_a) || filled(&p.slug))
+        {
+            out.push(RefSource::Polymarket);
+        }
+        if self.kalshi.enabled
+            && m.kalshi
+                .as_ref()
+                .is_some_and(|k| filled(&k.ticker) || filled(&k.event))
+        {
+            out.push(RefSource::Kalshi);
+        }
+        out
+    }
+
+    /// 模拟盘按参考盘口撮合时用哪个参考市场：优先 Polymarket，没有就用 Kalshi。
+    pub fn paper_reference_for(&self, m: &MarketConfig) -> Option<crate::pricing::book::RefSource> {
+        self.references_for(m).into_iter().next()
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("读取配置 {}", path.display()))?;
@@ -767,6 +797,14 @@ impl AppConfig {
         }
         positive("kalshi.poll_every", k.poll_every)?;
         positive("kalshi.recheck_every", k.recheck_every)?;
+        // 轮询比“数据过期”的判断还慢的话，Kalshi 会在可用 / 过期之间来回跳
+        if k.enabled && k.poll_every * 3 > self.engine.poly_max_age {
+            bail!(
+                "kalshi.poll_every（{}s）太慢：不能超过 engine.poly_max_age（{}s）的三分之一",
+                k.poll_every.num_seconds(),
+                self.engine.poly_max_age.num_seconds()
+            );
+        }
         if self.engine.reference_confirm < Duration::zero()
             || self.engine.reference_confirm > Duration::minutes(10)
         {
@@ -991,6 +1029,18 @@ impl AppConfig {
                 w.push(format!(
                     "{name}.impact_notional = {n} USDT：参考价只看很少的挂单，容易被小单推动（建议 ≥ 50）"
                 ));
+            }
+        }
+        if self.engine.mode == Mode::Paper
+            && self.engine.paper_fill_source == PaperFillSource::Reference
+        {
+            for m in self.active_markets() {
+                if self.paper_reference_for(m).is_none() {
+                    w.push(format!(
+                        "{}: 模拟盘按参考盘口撮合（paper_fill_source = \"reference\"），但这场没有可用的 Polymarket / Kalshi 参考：不会有模拟成交",
+                        m.id
+                    ));
+                }
             }
         }
         if !self.kalshi.enabled && self.active_markets().any(|m| m.kalshi.is_some()) {

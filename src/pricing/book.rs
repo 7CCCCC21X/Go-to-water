@@ -285,13 +285,21 @@ pub fn microprice(bid: Level, ask: Level) -> f64 {
     (ask.price * bid.size + bid.price * ask.size) / denom
 }
 
-/// 时间加权中位数：最近 `window` 时间里，每个价格按“它持续了多久”加权取中位数。
+/// 时间加权中位数（“确认价”）：最近 `window` 时间里，每个价格按“它持续了多久”加权取中位数。
 /// 只持续了不到一半窗口的价格（例如挂一下就撤的诱导单）不可能成为中位数。
+///
+/// 只有**真的观察到**的时间才算数：断线、盘口太薄 / 太宽的那段时间用 [`gap`](Self::gap) 标出来，
+/// 不会把之前的价格“延长”过去。窗口里观察到的时间不足一半时没有确认价（刚连上、刚恢复的头几秒，
+/// 第一帧不会直接被当成已确认）。
 #[derive(Debug, Clone)]
 pub struct TimeMedian {
-    buf: VecDeque<(DateTime<Utc>, f64)>,
+    /// (从这一刻起, 观察到的价格)。`None` = 从这一刻起没有合格的观察。
+    buf: VecDeque<(DateTime<Utc>, Option<f64>)>,
     window: Duration,
 }
+
+/// 窗口里至少要有这么大比例的时间是真的观察到了，才给确认价。
+const MIN_COVERAGE: f64 = 0.5;
 
 impl TimeMedian {
     pub fn new(window: Duration) -> Self {
@@ -301,47 +309,93 @@ impl TimeMedian {
         }
     }
 
-    pub fn push(&mut self, t: DateTime<Utc>, v: f64) {
-        if !v.is_finite() || self.buf.back().is_some_and(|(last, _)| t < *last) {
-            return;
+    fn append(&mut self, t: DateTime<Utc>, v: Option<f64>) {
+        match self.buf.back_mut() {
+            Some((last_t, last_v)) => {
+                if t < *last_t || *last_v == v {
+                    return; // 乱序，或者状态没变
+                }
+                if t == *last_t {
+                    *last_v = v;
+                } else {
+                    self.buf.push_back((t, v));
+                }
+            }
+            // 开头的“没有观察”没有意义
+            None if v.is_none() => return,
+            None => self.buf.push_back((t, v)),
         }
-        self.buf.push_back((t, v));
-        // 保留窗口开始前的最后一个点：它代表窗口开始时的价格
+        // 保留窗口开始前的最后一个点：它代表窗口开始时的状态
         let start = t - self.window;
         while self.buf.len() > 1 && self.buf[1].0 <= start {
             self.buf.pop_front();
         }
     }
 
+    /// 从 `t` 起观察到价格 `v`（一直算到下一次 push / gap）。
+    pub fn push(&mut self, t: DateTime<Utc>, v: f64) {
+        if v.is_finite() {
+            self.append(t, Some(v));
+        }
+    }
+
+    /// 从 `t` 起没有合格的观察（断线、盘口不合格）。
+    pub fn gap(&mut self, t: DateTime<Utc>) {
+        self.append(t, None);
+    }
+
     pub fn clear(&mut self) {
         self.buf.clear();
     }
 
-    /// 截至 `now` 的时间加权中位数。窗口为 0 时就是最新值。
+    /// 现在是否处在“观察中”（最后一个状态是价格，不是中断）。
+    pub fn is_observing(&self) -> bool {
+        matches!(self.buf.back(), Some((_, Some(_))))
+    }
+
+    /// 这一段连续观察（上一次中断之后）里第一次看到的价格。
+    pub fn first_seen(&self) -> Option<f64> {
+        let mut first = None;
+        for (_, v) in self.buf.iter().rev() {
+            match v {
+                Some(x) => first = Some(*x),
+                None => break,
+            }
+        }
+        first
+    }
+
+    /// 截至 `now` 的确认价。窗口为 0 时就是最新观察到的价格（不做确认）。
     pub fn value(&self, now: DateTime<Utc>) -> Option<f64> {
-        let last = self.buf.back()?;
+        let (_, last) = self.buf.back()?;
         if self.window <= Duration::zero() {
-            return Some(last.1);
+            return *last;
         }
         let start = now - self.window;
         let mut spans: Vec<(f64, f64)> = Vec::with_capacity(self.buf.len());
         for (i, (t, v)) in self.buf.iter().enumerate() {
+            let Some(v) = v else { continue };
             let from = (*t).max(start);
-            let to = self.buf.get(i + 1).map_or(now, |(n, _)| *n).max(from);
-            let secs = (to - from).num_milliseconds() as f64;
-            if secs > 0.0 {
-                spans.push((*v, secs));
+            let to = self
+                .buf
+                .get(i + 1)
+                .map_or(now, |(n, _)| *n)
+                .min(now)
+                .max(from);
+            let ms = (to - from).num_milliseconds() as f64;
+            if ms > 0.0 {
+                spans.push((*v, ms));
             }
         }
-        if spans.is_empty() {
-            return Some(last.1);
+        let observed: f64 = spans.iter().map(|(_, w)| w).sum();
+        if observed < self.window.num_milliseconds() as f64 * MIN_COVERAGE {
+            return None;
         }
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let total: f64 = spans.iter().map(|(_, w)| w).sum();
         let mut acc = 0.0;
         for (v, w) in &spans {
             acc += w;
-            if acc >= total / 2.0 {
+            if acc >= observed / 2.0 {
                 return Some(*v);
             }
         }
@@ -548,6 +602,34 @@ mod tests {
         z.push(ts(0), 0.4);
         z.push(ts(1), 0.6);
         assert_eq!(z.value(ts(1)), Some(0.6));
+        z.gap(ts(2));
+        assert_eq!(z.value(ts(3)), None);
+    }
+
+    #[test]
+    fn time_median_needs_real_observation() {
+        // 第一帧不会立刻被当成已确认：要观察满半个窗口
+        let mut m = TimeMedian::new(Duration::seconds(20));
+        m.push(ts(0), 0.56);
+        assert_eq!(m.value(ts(0)), None);
+        assert_eq!(m.value(ts(9)), None);
+        assert_eq!(m.value(ts(10)), Some(0.56));
+        assert_eq!(m.first_seen(), Some(0.56));
+        // 中断（断线 / 盘口不合格）的时间不算：不会把 0.50 延长到 10 分钟之后
+        let mut g = TimeMedian::new(Duration::seconds(20));
+        g.push(ts(0), 0.50);
+        g.gap(ts(30));
+        assert!(!g.is_observing());
+        assert_eq!(g.value(ts(35)), Some(0.50), "窗口里还有 15 秒的观察");
+        assert_eq!(g.value(ts(45)), None, "只剩 5 秒了");
+        g.push(ts(630), 0.60);
+        assert_eq!(g.value(ts(630)), None, "恢复后的第一帧也要重新确认");
+        assert_eq!(g.first_seen(), Some(0.60), "中断之后重新算“第一次看到”");
+        assert_eq!(g.value(ts(641)), Some(0.60));
+        // 状态没变的重复 push / gap 不占位置；乱序的丢掉
+        g.push(ts(642), 0.60);
+        g.push(ts(600), 0.10);
+        assert_eq!(g.value(ts(650)), Some(0.60));
     }
 
     #[test]

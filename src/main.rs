@@ -877,23 +877,9 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
         {
             sources.push(format!("手动赔率({}条)", qs.len()));
         }
-        let poly_ok = m.polymarket.as_ref().is_some_and(|p| {
-            p.token_a.is_some()
-                || p.slug
-                    .as_deref()
-                    .is_some_and(|s| !prematch_mm::config::is_placeholder(s))
-        });
-        if cfg.polymarket.enabled && poly_ok {
-            sources.push("polymarket".into());
-        }
-        let kalshi_ok = m.kalshi.as_ref().is_some_and(|k| {
-            [&k.ticker, &k.event].into_iter().any(|x| {
-                x.as_deref()
-                    .is_some_and(|v| !prematch_mm::config::is_placeholder(v))
-            })
-        });
-        if cfg.kalshi.enabled && kalshi_ok {
-            sources.push("kalshi".into());
+        // 和 run 用同一个判断：全局开关开着、这场填了有效的映射
+        for r in cfg.references_for(m) {
+            sources.push(r.key().into());
         }
         let predict_ok = m
             .predict
@@ -1805,16 +1791,16 @@ async fn cmd_run(
             warn!("启动期间收到退出信号：还没挂任何单，直接退出");
             return Ok(());
         }
-        tokio::spawn(kalshi::watch(
-            cfg.kalshi.clone(),
-            ksubs.clone(),
-            ev_tx.clone(),
-        ));
+        // 被限流时轮询最多放慢到“数据过期时间”的一半：再慢 Kalshi 就会在可用 / 过期之间来回跳
+        let max_backoff = (cfg.engine.poly_max_age / 2)
+            .to_std()
+            .unwrap_or(std::time::Duration::from_secs(15));
         tokio::spawn(kalshi::run(
             cfg.kalshi.clone(),
             ksubs,
             ev_tx.clone(),
             ksub_rx,
+            max_backoff,
         ));
     }
 
@@ -1895,6 +1881,12 @@ async fn cmd_run(
         info!(source = ?cfg.engine.paper_fill_source, "模拟盘模式：对手价穿过挂单价时按挂单价成交");
     }
     let fill_source = cfg.engine.paper_fill_source;
+    // 模拟盘按参考盘口撮合时，每场用哪个参考市场的盘口：配了 Polymarket 用 Polymarket，
+    // 只配了 Kalshi 的用 Kalshi（两个都用会把同一笔流动性算两次）
+    let paper_ref: HashMap<String, RefSource> = cfg
+        .active_markets()
+        .filter_map(|m| Some((m.id.clone(), cfg.paper_reference_for(m)?)))
+        .collect();
 
     // 网页看板（设置了 DASHBOARD_PASSWORD 才启用）
     let started_at = Utc::now();
@@ -1948,16 +1940,17 @@ async fn cmd_run(
         let mut reports = Vec::new();
         if let Some(p) = paper.as_mut() {
             match (&ev, fill_source) {
-                // 模拟盘按 Polymarket 的盘口撮合（Kalshi 只作参考价，不用来模拟成交）
                 (
                     Event::Reference {
                         market,
-                        source: RefSource::Polymarket,
+                        source,
                         top,
                         ..
                     },
                     PaperFillSource::Reference,
-                ) => reports.extend(p.on_book(market, top, now)),
+                ) if paper_ref.get(market) == Some(source) => {
+                    reports.extend(p.on_book(market, top, now))
+                }
                 (Event::VenueBook { market, book }, PaperFillSource::Venue) => {
                     reports.extend(p.on_book(market, &book.top(), now))
                 }
