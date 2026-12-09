@@ -203,7 +203,8 @@ pub fn parse(
                 ));
                 limit
             }
-            Some(at) => at,
+            // 时钟误差内比保存时间晚一点的，也不能晚于保存时间（读数不可能来自未来）
+            Some(at) => at.min(limit),
             None => match saved_at {
                 Some(t) => t,
                 None => {
@@ -481,9 +482,12 @@ odds = { "the one" = 4.00, "Mouz" = 1.22 }
         let right = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T20:00:00+08:00\"";
         let p = parse(right, now, now, &names()).unwrap();
         assert_eq!(p.quotes["m1"][0].as_of, now);
-        // 60 秒以内的时钟误差可以接受
+        // 60 秒以内的时钟误差可以接受，但读数时间不晚于保存时间（不能来自未来）
         let skew = "[[quote]]\nmarket = \"m1\"\nbookmaker = \"p\"\nodds = [1.5, 2.6]\nat = \"2026-12-05T12:00:30Z\"";
-        assert!(parse(skew, now, now, &names()).is_ok());
+        assert_eq!(
+            parse(skew, now, now, &names()).unwrap().quotes["m1"][0].as_of,
+            now
+        );
     }
 
     fn names2() -> HashMap<MarketId, MarketNames> {

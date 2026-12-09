@@ -205,8 +205,13 @@ pub struct RefInput {
     pub latest: RefSignal,
     /// 确认价：最近一段时间按时长加权的中位数（观察时间还不够时为 None）
     pub confirmed: Option<f64>,
-    /// 锚定时刻的确认价（漂移基准）
+    /// 锚定时刻的参考价（漂移基准）：引擎按确认价的滞后对齐过（取锚定后半个确认窗口时的确认价，
+    /// 它反映的正是锚定那一刻的价格）。锚刚变、还没到那个时刻时为 None
     pub at_anchor: Option<f64>,
+    /// 锚定时刻之前最后一个确认价（刚断线不久的话沿用断线前的）。`at_anchor` 还不知道的那
+    /// 半个窗口里当漂移基准用：重连后被人推过的第一帧不能当基准，赔率刚变时参考市场的大幅变动
+    /// 也要能看出来。只用于漂移（保护性），不用于偏差统计和对称平移
+    pub prior: Option<f64>,
     /// 这一段连续观察里第一次看到的参考价：还没有确认价时的临时基准，只用于保护性判断
     pub first_seen: Option<f64>,
 }
@@ -354,15 +359,32 @@ const BASIS_CONFIRM_SECS: i64 = 30;
 /// 计算中的一个参考市场。
 struct RefCalc {
     label: &'static str,
-    /// 基准价（锚定时刻的确认价；`provisional` 时是临时基准）
-    p0: f64,
-    /// 还没有确认价：只参与保护性判断（撤单、往保守方向调），不参与熔断、偏差统计和对称平移
+    /// 现在还没有确认价：只参与保护性判断（撤单、往保守方向调），不能熔断、不能记成或解除
+    /// “锚存疑”、不参与偏差统计和对称平移，也不能让一个已确认、说锚差很多的参考市场被忽略
     provisional: bool,
     latest: f64,
     confirmed: Option<f64>,
+    /// 锚 − 参考市场现在的价格（已确认的用确认价，没确认的用最新一帧）。判断“锚和参考市场
+    /// 差很多”（配错比赛、方向反了）用它：锚定时刻的价格会因为确认的滞后而落后，赔率和参考
+    /// 市场一起变动时会被当成一大笔偏差
     basis: f64,
+    /// 锚 − 锚定时刻的参考价：锚变了以后，新锚和参考市场的结构性偏差（偏差突变检查用）
+    basis_at_anchor: Option<f64>,
     raw_drift: f64,
     conf_drift: f64,
+}
+
+/// 参考市场相对漂移基准的移动 `drift` 里，真正“离锚而去”的那部分。`basis0` = 基准价 − 锚。
+///
+/// 朝着锚靠拢、把锚定时的偏差抹平的那一段不算漂移：赔率先动、参考市场几秒后才跟上来时，
+/// 锚是新的，并没有过时（以前这会被当成一大笔漂移，撤单等刷新，刷新回来指纹不变，一停就是
+/// 十几分钟）。越过锚以后的部分照算。
+pub fn away_from_anchor(drift: f64, basis0: f64) -> f64 {
+    if drift * basis0 < 0.0 {
+        drift.signum() * (drift.abs() - basis0.abs()).max(0.0)
+    } else {
+        drift
+    }
 }
 
 fn median(mut v: Vec<f64>) -> Option<f64> {
@@ -483,21 +505,26 @@ impl Quoter {
             .iter()
             .filter(|r| c.poly_signal_ok(&r.latest))
             .map(|r| {
-                // 基准：锚定时刻的确认价。刚连上 / 刚恢复、还没有任何确认价时，临时用这段观察里
-                // 第一次看到的价格：它可能是假的，所以只能让我们更保守，不能用来熔断或平移报价
-                let (p0, provisional) = match r.at_anchor.or(r.confirmed) {
-                    Some(p) => (p, false),
-                    None => (r.first_seen.unwrap_or(r.latest.micro), true),
-                };
+                // 漂移基准：锚定时刻的参考价；还不知道（锚刚变）时用锚定时刻之前最后一个确认价，
+                // 再没有就用现在的确认价、这段观察里第一次看到的价格
+                let p0 = r
+                    .at_anchor
+                    .or(r.prior)
+                    .or(r.confirmed)
+                    .or(r.first_seen)
+                    .unwrap_or(r.latest.micro);
                 RefCalc {
                     label: r.source.label(),
-                    p0,
-                    provisional,
+                    provisional: r.confirmed.is_none(),
                     latest: r.latest.micro,
                     confirmed: r.confirmed,
-                    basis: fv.p - p0,
-                    raw_drift: r.latest.micro - p0,
-                    conf_drift: r.confirmed.map_or(0.0, |cf| cf - p0),
+                    basis: fv.p - r.confirmed.unwrap_or(r.latest.micro),
+                    basis_at_anchor: r.at_anchor.map(|a| fv.p - a),
+                    raw_drift: away_from_anchor(r.latest.micro - p0, p0 - fv.p),
+                    conf_drift: match (r.confirmed, r.at_anchor) {
+                        (Some(cf), Some(a)) => away_from_anchor(cf - a, a - fv.p),
+                        _ => 0.0,
+                    },
                 }
             })
             .collect();
@@ -521,32 +548,45 @@ impl Quoter {
         } else {
             // —— 锚与参考市场的偏差 ——
             let far = |r: &RefCalc| r.basis.abs() >= c.basis_halt;
-            if refs.iter().all(far) {
-                // 所有参考市场都和锚差很多：多半是比赛映射 / 结算规则错了，或 A/B 方向搞反。
-                // 要连续看到一段时间、且至少有一个是已确认的价格才熔断：
-                // 短时间被人推开的价格只会让我们暂停
-                let streak = bump(&mut self.basis_seen, x.now);
-                let held = x.now - streak.since;
-                let r = refs
+            let names = refs.iter().map(|r| r.label).collect::<Vec<_>>().join(" / ");
+            let confirmed: Vec<&RefCalc> = refs.iter().filter(|r| !r.provisional).collect();
+            if !confirmed.is_empty() && confirmed.iter().all(|r| far(r)) {
+                // 已确认的参考市场都和锚差很多：多半是比赛映射 / 结算规则错了，或 A/B 方向搞反。
+                // 记成“存疑”（重启也保持），不挂单；连还没确认的也都差很多、并且连续看到一段时间
+                // 才熔断——还没确认的参考市场和锚对得上时不熔断，但也不能拿它当理由照常报价
+                //（以前一个刚连上、还没确认的参考市场就能让已确认的那个被忽略，按配反的锚挂单）
+                let all_far = refs.iter().all(far);
+                let r = confirmed
                     .iter()
                     .min_by(|a, b| a.basis.abs().total_cmp(&b.basis.abs()))
                     .expect("非空");
-                let names = refs.iter().map(|r| r.label).collect::<Vec<_>>().join(" / ");
+                let price = r.confirmed.unwrap_or(r.latest);
                 self.basis_suspect = Some(format!(
-                    "{names} 曾显示锚 {:.3} 偏差 {:+.1}¢",
+                    "{} 曾显示锚 {:.3} 偏差 {:+.1}¢",
+                    r.label,
                     fv.p,
                     r.basis * 100.0
                 ));
-                if streak.n >= BASIS_CONFIRM_COUNT
-                    && held >= Duration::seconds(BASIS_CONFIRM_SECS)
-                    && refs.iter().any(|r| !r.provisional)
+                if !all_far {
+                    self.basis_seen = None;
+                    return Decision::cancel(format!(
+                        "锚 {:.3} 与已确认的 {} {:.3} 相差 {:+.1}¢，只有还没确认的参考价和锚对得上：先不挂单",
+                        fv.p,
+                        r.label,
+                        price,
+                        r.basis * 100.0
+                    ));
+                }
+                let streak = bump(&mut self.basis_seen, x.now);
+                let held = x.now - streak.since;
+                if streak.n >= BASIS_CONFIRM_COUNT && held >= Duration::seconds(BASIS_CONFIRM_SECS)
                 {
-                    let flipped = ((1.0 - fv.p) - r.p0).abs();
+                    let flipped = ((1.0 - fv.p) - price).abs();
                     let reason = if flipped < c.basis_jump {
                         format!(
                             "锚 {:.3} 与 {names} {:.3} 相差 {:+.1}¢，而 1−锚 只差 {:.1}¢（持续 {}s）：疑似 A/B 方向搞反，熔断",
                             fv.p,
-                            r.p0,
+                            price,
                             r.basis * 100.0,
                             flipped * 100.0,
                             held.num_seconds()
@@ -555,7 +595,7 @@ impl Quoter {
                         format!(
                             "锚 {:.3} 与 {names} {:.3} 相差 {:+.1}¢（持续 {}s）：疑似比赛映射或结算规则不一致（整场/单图、弃赛、加时），熔断",
                             fv.p,
-                            r.p0,
+                            price,
                             r.basis * 100.0,
                             held.num_seconds()
                         )
@@ -566,22 +606,30 @@ impl Quoter {
                 return Decision::cancel(format!(
                     "锚 {:.3} 与 {names} {:.3} 相差 {:+.1}¢（确认中，已持续 {}s），暂不挂单",
                     fv.p,
-                    r.p0,
+                    price,
                     r.basis * 100.0,
                     held.num_seconds()
                 ));
             }
             self.basis_seen = None;
             if let Some(why) = &self.basis_suspect {
-                // 之前所有参考市场都说锚差很多。要有一个**已确认**的参考价和锚对得上才算解除：
-                // 刚恢复、还没确认的第一眼不算
-                if refs.iter().any(|r| !far(r) && !r.provisional) {
+                // 之前已确认的参考市场说锚差很多。要有一个**已确认**的参考价和锚对得上才算解除：
+                // 刚恢复、还没确认的第一眼不算（哪怕历史上的锚定价和锚对得上）
+                if confirmed.iter().any(|r| !far(r)) {
                     self.basis_suspect = None;
                 } else {
                     return Decision::cancel(format!(
                         "{why}，现在的参考价还没确认：确认和锚对得上之后再挂单"
                     ));
                 }
+            }
+            if confirmed.is_empty() && refs.iter().all(far) {
+                // 都还没确认、最新一帧都离锚很远：这一刻先不挂，但不记成“存疑”
+                // （挂一下就撤的单不能让我们长时间停挂）
+                return Decision::cancel(format!(
+                    "{names} 的最新价离锚 {:.3} 很远（还没确认），先不挂单",
+                    fv.p
+                ));
             }
             if refs.iter().any(far) {
                 // 只有部分参考市场和锚差很多：那几个可能被操纵、过期或配错，不用它们
@@ -595,11 +643,12 @@ impl Quoter {
                 }
                 refs.retain(|r| !far(r));
             }
-            // 偏差统计（突变 → 冷却）只用已确认的参考价；都还没确认就留到确认之后再检查这个锚
+            // 偏差统计（突变 → 冷却）：新锚和锚定时刻参考价的偏差。锚定时刻的价格还不知道（锚刚变）
+            // 就留到知道之后再检查这个锚
             let confirmed_basis = median(
                 refs.iter()
                     .filter(|r| !r.provisional)
-                    .map(|r| r.basis)
+                    .filter_map(|r| r.basis_at_anchor)
                     .collect(),
             );
             if let Some(basis) = confirmed_basis
@@ -1085,6 +1134,7 @@ mod tests {
             latest: sig,
             confirmed: Some(sig.micro),
             at_anchor,
+            prior: None,
             first_seen: Some(sig.micro),
         }
     }
@@ -1240,12 +1290,12 @@ mod tests {
             ..Default::default()
         });
         let mut x = inputs(0.60);
-        set_poly(&mut x, Some(poly(0.60)), Some(0.58)); // 漂移 +2¢
+        set_poly(&mut x, Some(poly(0.62)), Some(0.60)); // 锚定时和锚一致，之后离锚而去 +2¢
         let p = plan(q.decide(&x));
         assert!(approx(p.fair, 0.60 + 0.8 * 0.02));
-        // h = 0.015 + 0.005 + 0.5×0.02 + 0.25×0.02 = 0.035
+        // h = 0.015 + 0.005 + 0.5×0.02（漂移）+ 0.25×0.02（偏差：锚 0.60 − 参考 0.62）
         assert!(approx(p.half_spread, 0.035));
-        set_poly(&mut x, Some(poly(0.615)), Some(0.58)); // 漂移 +3.5¢
+        set_poly(&mut x, Some(poly(0.635)), Some(0.60)); // 漂移 +3.5¢
         match q.decide(&x) {
             Decision::CancelAll {
                 refresh_anchor,
@@ -1341,6 +1391,7 @@ mod tests {
             latest: poly(0.70),
             confirmed: None,
             at_anchor: None,
+            prior: None,
             first_seen: Some(0.70),
         });
         match q.decide(&at(&fresh, 610)) {
@@ -1366,6 +1417,111 @@ mod tests {
         assert!(q.suspect().is_some());
         q.reset_halt();
         assert!(matches!(q.decide(&at(&none, 645)), Decision::Quote(_)));
+    }
+
+    fn unconfirmed(source: RefSource, latest: f64, at_anchor: Option<f64>) -> RefInput {
+        RefInput {
+            source,
+            latest: poly(latest),
+            confirmed: None,
+            at_anchor,
+            prior: None,
+            first_seen: Some(latest),
+        }
+    }
+
+    /// 已确认的参考市场说锚差很多（可能配反了），另一个刚连上、还没确认的说对得上：
+    /// 不能拿还没确认的那个当理由按这个锚挂单（以前会），也不能就此熔断
+    #[test]
+    fn an_unconfirmed_reference_cannot_overrule_a_confirmed_one_that_disagrees() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.70);
+        set_poly(&mut x, Some(poly(0.30)), Some(0.30));
+        x.refs.push(unconfirmed(RefSource::Kalshi, 0.70, None));
+        for secs in [0, 20, 40, 80] {
+            let mut y = x.clone();
+            y.now = now() + Duration::seconds(secs);
+            y.fair = Some(fv(0.70, 10 - secs));
+            match q.decide(&y) {
+                Decision::CancelAll { halt, reason, .. } => {
+                    assert!(!halt, "{secs}s 只有一个参考市场确认过，不熔断：{reason}")
+                }
+                d => panic!("{secs}s 按可能配反的锚报价了：{d:?}"),
+            }
+        }
+        assert!(q.suspect().is_some());
+    }
+
+    /// 存疑之后参考市场重连：第一帧还没确认（哪怕锚定时刻的历史价和锚对得上）不能解除存疑
+    #[test]
+    fn suspect_is_not_cleared_by_an_unconfirmed_frame_with_a_matching_history() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut far = inputs(0.70);
+        set_poly(&mut far, Some(poly(0.30)), Some(0.30));
+        assert!(matches!(q.decide(&far), Decision::CancelAll { .. }));
+        assert!(q.suspect().is_some());
+        // 重连：最新一帧离锚 40¢、还没确认；锚定时刻的历史价是 0.70
+        let mut back = inputs(0.70);
+        back.refs
+            .push(unconfirmed(RefSource::Polymarket, 0.30, Some(0.70)));
+        assert!(matches!(q.decide(&back), Decision::CancelAll { .. }));
+        assert!(q.suspect().is_some(), "没确认的一帧就把存疑清掉了");
+        // 最新一帧和锚对得上、历史价也对得上，但还没确认（可能是被推过来的）：照样不解除
+        let mut agree = inputs(0.70);
+        agree
+            .refs
+            .push(unconfirmed(RefSource::Polymarket, 0.70, Some(0.70)));
+        assert!(matches!(q.decide(&agree), Decision::CancelAll { .. }));
+        assert!(q.suspect().is_some(), "没确认的一帧就把存疑清掉了");
+        // 确认之后才解除
+        let mut ok = inputs(0.70);
+        set_poly(&mut ok, Some(poly(0.70)), Some(0.70));
+        assert!(matches!(q.decide(&ok), Decision::Quote(_)));
+        assert!(q.suspect().is_none());
+    }
+
+    /// 只有一帧还没确认的价格离锚很远（挂一下就撤的单）：这一刻不挂，但不记成“存疑”
+    /// （存疑会写进状态文件、重启也保持，参考市场断了就一直停挂）
+    #[test]
+    fn a_single_unconfirmed_far_frame_does_not_mark_the_anchor_suspect() {
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.70);
+        x.refs.push(unconfirmed(RefSource::Polymarket, 0.30, None));
+        assert!(matches!(
+            q.decide(&x),
+            Decision::CancelAll { halt: false, .. }
+        ));
+        assert!(q.suspect().is_none());
+        // 参考市场随后断了：照常（加宽）报价
+        assert!(matches!(q.decide(&inputs(0.70)), Decision::Quote(_)));
+    }
+
+    /// 参考市场朝着锚靠拢（赔率先动、参考市场跟上来）不算漂移；离锚而去、越过锚的部分照算
+    #[test]
+    fn a_reference_catching_up_with_the_anchor_is_not_drift() {
+        assert_eq!(away_from_anchor(0.13, -0.12), 0.01_f64.max(0.13 - 0.12));
+        assert!((away_from_anchor(0.13, -0.12) - 0.01).abs() < 1e-12);
+        assert_eq!(away_from_anchor(0.05, -0.12), 0.0);
+        assert_eq!(away_from_anchor(-0.05, -0.12), -0.05);
+        assert_eq!(away_from_anchor(0.06, 0.0), 0.06);
+        // 赔率已经到 0.62，锚定时参考市场还在 0.50，现在到了 0.63：照常报价（不撤单等刷新）
+        let mut q = Quoter::new(QuoterConfig::default());
+        let mut x = inputs(0.62);
+        set_poly(&mut x, Some(poly(0.63)), Some(0.50));
+        assert!(
+            matches!(q.decide(&x), Decision::Quote(_)),
+            "{:?}",
+            q.decide(&x)
+        );
+        // 锚定时参考市场比锚低 4¢，之后再往下走 4¢（离锚而去，偏差 8¢ 还不到熔断线）：撤单等刷新
+        set_poly(&mut x, Some(poly(0.54)), Some(0.58));
+        assert!(matches!(
+            q.decide(&x),
+            Decision::CancelAll {
+                refresh_anchor: true,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1785,6 +1941,7 @@ mod tests {
             latest: poly(latest),
             confirmed: None,
             at_anchor: None,
+            prior: None,
             first_seen: Some(first),
         };
         // 1) 它和锚差很多：只撤单，永远不熔断（哪怕一直持续）

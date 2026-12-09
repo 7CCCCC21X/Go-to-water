@@ -55,9 +55,10 @@ impl L2Book {
         self.updated_at = Some(ts);
     }
 
-    /// 设置某一档的总量（不是增量）；size ≤ 0 删除该档。
+    /// 设置某一档的总量（不是增量）；size ≤ 0 删除该档。价格不在 (0, 1) 之内的档忽略：
+    /// 二元市场的价格不可能是这样，进了簿会让深度算成负数之类的怪值。
     pub fn set(&mut self, side: QuoteSide, price: f64, size: f64) {
-        if !(price.is_finite() && size.is_finite()) {
+        if !(price.is_finite() && size.is_finite()) || price <= 0.0 || price >= 1.0 {
             return;
         }
         let map = match side {
@@ -108,8 +109,13 @@ impl L2Book {
         let Some(mid) = self.top().mid() else {
             return 0.0;
         };
-        let lo = key(mid - band);
-        let hi = key(mid + band);
+        self.depth_notional_around(mid, band)
+    }
+
+    /// 以 `center` 为中心 ±band 内较薄一侧的挂单金额（USDT），算法同 [`depth_notional_within`](Self::depth_notional_within)。
+    pub fn depth_notional_around(&self, center: f64, band: f64) -> f64 {
+        let lo = key(center - band);
+        let hi = key(center + band);
         let b: f64 = self.bids.range(lo..).map(|(k, s)| unkey(*k) * s).sum();
         let a: f64 = self
             .asks
@@ -189,13 +195,17 @@ impl L2Book {
         }
         let ib = self.impact_price(QuoteSide::Bid, impact_notional)?;
         let ia = self.impact_price(QuoteSide::Ask, impact_notional)?;
+        let micro = 0.5 * (ib + ia);
         Some(RefSignal {
             bid: bid.price,
             ask: ask.price,
             mid: 0.5 * (bid.price + ask.price),
-            micro: 0.5 * (ib + ia),
-            spread: ask.price - bid.price,
-            depth_notional: self.depth_notional_within(depth_band),
+            micro,
+            // 价差和深度都按冲击价算，不按最前面的一档：在价差里挂一两股的“尘埃单”，以前就能把
+            // 中间价带偏、让真实的几百上千 USDT 深度落到范围外（参考市场被判成太薄，不能用），
+            // 或者把很宽的盘口伪装成很窄的
+            spread: (ia - ib).max(ask.price - bid.price),
+            depth_notional: self.depth_notional_around(micro, depth_band),
             ts: self.updated_at?,
         })
     }
@@ -429,6 +439,8 @@ pub struct SeriesBuffer {
     buf: VecDeque<(DateTime<Utc>, Option<f64>)>,
     max_age: Duration,
     max_points: usize,
+    /// 重启恢复的基准所在的时刻（见 [`seed`](Self::seed)）
+    seeded_at: Option<DateTime<Utc>>,
 }
 
 impl SeriesBuffer {
@@ -436,6 +448,7 @@ impl SeriesBuffer {
         Self {
             buf: VecDeque::new(),
             max_age,
+            seeded_at: None,
             max_points: 50_000,
         }
     }
@@ -500,6 +513,7 @@ impl SeriesBuffer {
         if !v.is_finite() || self.buf.front().is_some_and(|(t0, _)| *t0 <= t) {
             return;
         }
+        self.seeded_at = Some(t);
         // 后面紧接着就是一段中断的话，中断改成从这个点起算
         if self.buf.front().is_some_and(|(_, v0)| v0.is_none()) {
             self.buf.pop_front();
@@ -532,7 +546,15 @@ impl SeriesBuffer {
         let idx = self.buf.partition_point(|(ts, _)| *ts <= t);
         let at = match idx.checked_sub(1).map(|i| self.buf[i]) {
             Some((_, Some(v))) => Some(v),
-            Some((since, None)) if t - since <= max_stale && idx >= 2 => self.buf[idx - 2].1,
+            // 刚中断不久：中断前的值还算数。重启恢复的基准例外，它只代表那一个时刻
+            // （之后停机了多久不知道），只有正好查那个时刻才用它
+            Some((since, None))
+                if t - since <= max_stale
+                    && idx >= 2
+                    && (self.seeded_at != Some(since) || t == since) =>
+            {
+                self.buf[idx - 2].1
+            }
             _ => None,
         };
         at.or_else(|| self.first_after(t))
@@ -617,6 +639,36 @@ mod tests {
         wide.replace([(0.44, 100.0)], [(0.51, 100.0)], ts(0));
         let d = wide.depth_notional_within(0.03);
         assert_eq!(format!("{d:.0}"), "0");
+    }
+
+    /// 在价差里挂 1 股的尘埃单：不能让真实深度落到范围外（参考市场被判太薄），
+    /// 也不能把很宽的盘口伪装成很窄的
+    #[test]
+    fn dust_inside_the_spread_neither_blinds_depth_nor_narrows_the_spread() {
+        let mut b = L2Book::new();
+        b.replace([(0.484, 2000.0)], [(0.516, 2000.0)], ts(0));
+        let honest = b.signal(0.03, 50.0).unwrap();
+        assert!(honest.depth_notional > 900.0, "{}", honest.depth_notional);
+        b.set(QuoteSide::Bid, 0.515, 1.0);
+        let s = b.signal(0.03, 50.0).unwrap();
+        assert!(
+            s.depth_notional > 900.0,
+            "1 股就把深度压到 {}",
+            s.depth_notional
+        );
+        assert!(s.spread > 0.03, "价差被伪装成 {}", s.spread);
+        // 很宽的盘口两边各放 1 股：价差仍按真实挂单算
+        let mut wide = L2Book::new();
+        wide.replace([(0.471, 2000.0)], [(0.529, 2000.0)], ts(0));
+        wide.set(QuoteSide::Bid, 0.49, 1.0);
+        wide.set(QuoteSide::Ask, 0.51, 1.0);
+        assert!(wide.signal(0.03, 50.0).unwrap().spread > 0.05);
+        // 价格不在 (0, 1) 的档不进簿（以前卖一 1.5 会算出负的深度）
+        let mut bad = L2Book::new();
+        bad.replace([(0.48, 100.0), (-0.1, 5.0)], [(1.5, 100.0)], ts(0));
+        assert!(bad.best_ask().is_none());
+        assert_eq!(bad.best_bid().unwrap().price, 0.48);
+        assert!(bad.signal(0.03, 50.0).is_none());
     }
 
     #[test]
@@ -812,6 +864,13 @@ mod tests {
         assert_eq!(down.reference_at(ts(0), stale), Some(0.50));
         assert_eq!(down.reference_at(ts(1200), stale), Some(0.62));
         assert_eq!(down.at(ts(600)), None);
+        // 恢复的基准只代表那一个时刻：之后几秒、几十秒的锚也不能沿用它（停机了多久不知道），
+        // 只有正好查那个时刻才用（实时断线的短暂中断仍然沿用断线前的值）
+        let mut seed = SeriesBuffer::new(Duration::hours(12));
+        seed.seed(ts(0), 0.50);
+        seed.push(ts(1800), 0.70);
+        assert_eq!(seed.reference_at(ts(0), stale), Some(0.50));
+        assert_eq!(seed.reference_at(ts(20), stale), Some(0.70));
         // 最前面已经是一段中断（更早的数据过期被清掉后剩下的）：中断改从基准之后起算，不重复记
         let mut g = SeriesBuffer::new(Duration::seconds(50));
         g.push(ts(0), 0.50);

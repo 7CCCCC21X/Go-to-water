@@ -97,7 +97,7 @@ const STALE_WEIGHT_QUANTILE: f64 = 0.25;
 /// “一样”，按公司名固定取一条。同一个交易所的两个站点交替刷新时，代表不会来回换，公允价和
 /// 赔率指纹也就不会跟着抖（指纹一变就会被当成“锚变了”，漂移基准被重置）。
 const GROUP_TIE_SECS: i64 = 120;
-/// 价格差超过这么多（各结果去掉抽水后的概率，最大的那个差）就不算“一样”：价格真的动了
+/// 价格差超过这么多（按配置的方法去掉抽水后 A 结果的概率差）就不算“一样”：价格真的动了
 /// （旧的那个站点还是消息前的价），用最新的那条，不能为了不抖而用旧价定价。
 const GROUP_TIE_MAX_DIFF: f64 = 0.005;
 
@@ -179,57 +179,72 @@ pub struct FairValue {
 
 /// 同一家公司只保留最新的一条（多个来源或乱序到达时去重）。
 pub fn latest_per_bookmaker(quotes: &[BookQuote]) -> Vec<BookQuote> {
-    latest_per_group(quotes, |k| k.to_string())
+    let mut by: HashMap<String, &BookQuote> = HashMap::new();
+    for q in quotes {
+        let key = q.bookmaker.to_lowercase();
+        match by.get(&key) {
+            Some(have) if have.as_of >= q.as_of => {}
+            _ => {
+                by.insert(key, q);
+            }
+        }
+    }
+    let mut out: Vec<BookQuote> = by.into_values().cloned().collect();
+    out.sort_by(|a, b| a.bookmaker.cmp(&b.bookmaker));
+    out
 }
 
-/// 按比例去掉抽水后各结果的概率（只用来比较两条报价是不是一个价）。
-fn normalized(odds: &[f64]) -> Vec<f64> {
-    let inv: Vec<f64> = odds.iter().map(|o| 1.0 / o).collect();
-    let total: f64 = inv.iter().sum();
-    inv.iter().map(|x| x / total).collect()
-}
-
-/// 两条报价是不是一个价（结果数相同，每个结果的概率差都不超过 [`GROUP_TIE_MAX_DIFF`]）。
-fn same_price(a: &[f64], b: &[f64]) -> bool {
-    a.len() == b.len()
-        && normalized(a)
-            .iter()
-            .zip(normalized(b))
-            .all(|(x, y)| (x - y).abs() <= GROUP_TIE_MAX_DIFF)
-}
-
-/// 同一组（同一个流动性来源）只保留一条：最新的；有几条差不多一样新（见 [`GROUP_TIE_SECS`]）
-/// 时取公司名最小的那条（同名取最新的），但它的价格和最新那条明显不一样时还是用最新的。
-fn latest_per_group(quotes: &[BookQuote], group: impl Fn(&str) -> String) -> Vec<BookQuote> {
-    let mut by: HashMap<String, Vec<&BookQuote>> = HashMap::new();
+/// 同一组（同一个流动性来源）只保留一条，在**能用来定价**的报价里挑（能去水、抽水在范围内、
+/// 没过期，见 `priceable`）：最新的；有几条差不多一样新（见 [`GROUP_TIE_SECS`]）时取公司名最小
+/// 的那条（同名取最新的），但它去水后的概率和最新那条差超过 [`GROUP_TIE_MAX_DIFF`] 时还是用最新的。
+/// 一组里一条能用的都没有时，留最新的那条（好在列表里显示它为什么不能用）。
+///
+/// 以前先挑代表再检查：同组的另一个站点抽水超限、赔率不合法或快过期时，它可能被挑成代表，
+/// 健康的那个站点被丢掉，整组锚就没了。比较“是不是一个价”也改用配置的去水方法
+/// （以前按比例去水，强弱悬殊时和默认的 power 去水差得不少）。
+fn group_representatives(
+    quotes: &[BookQuote],
+    group: impl Fn(&str) -> String,
+    priceable: impl Fn(&BookQuote) -> Option<f64>,
+) -> Vec<BookQuote> {
+    let mut by: HashMap<String, Vec<(&BookQuote, Option<f64>)>> = HashMap::new();
     for q in quotes {
         by.entry(group(&q.bookmaker.to_lowercase()))
             .or_default()
-            .push(q);
+            .push((q, priceable(q)));
     }
     let tie = Duration::seconds(GROUP_TIE_SECS);
+    fn by_name(a: &BookQuote, b: &BookQuote) -> std::cmp::Ordering {
+        a.bookmaker
+            .to_lowercase()
+            .cmp(&b.bookmaker.to_lowercase())
+            .then(b.as_of.cmp(&a.as_of))
+    }
+    // 最新的一条（一样新时取名字靠前的）
+    fn newest_of<'a>(qs: &[(&'a BookQuote, Option<f64>)]) -> Option<(&'a BookQuote, Option<f64>)> {
+        qs.iter()
+            .copied()
+            .min_by(|(a, _), (b, _)| b.as_of.cmp(&a.as_of).then_with(|| by_name(a, b)))
+    }
     let mut out: Vec<BookQuote> = by
         .into_values()
         .filter_map(|qs| {
-            let by_name = |a: &&BookQuote, b: &&BookQuote| {
-                a.bookmaker
-                    .to_lowercase()
-                    .cmp(&b.bookmaker.to_lowercase())
-                    .then(b.as_of.cmp(&a.as_of))
+            let ok: Vec<(&BookQuote, Option<f64>)> =
+                qs.iter().copied().filter(|(_, p)| p.is_some()).collect();
+            if ok.is_empty() {
+                return newest_of(&qs).map(|(q, _)| q.clone());
+            }
+            let (newest, p_new) = newest_of(&ok)?;
+            let (stable, p_stable) = ok
+                .iter()
+                .copied()
+                .filter(|(q, _)| newest.as_of - q.as_of <= tie)
+                .min_by(|(a, _), (b, _)| by_name(a, b))?;
+            let same = match (p_stable, p_new) {
+                (Some(a), Some(b)) => (a - b).abs() <= GROUP_TIE_MAX_DIFF,
+                _ => false,
             };
-            // 最新的一条（一样新时取名字靠前的）
-            let newest = *qs
-                .iter()
-                .min_by(|a, b| b.as_of.cmp(&a.as_of).then_with(|| by_name(a, b)))?;
-            let stable = *qs
-                .iter()
-                .filter(|q| newest.as_of - q.as_of <= tie)
-                .min_by(|a, b| by_name(a, b))?;
-            Some(if same_price(&stable.odds, &newest.odds) {
-                stable.clone()
-            } else {
-                newest.clone()
-            })
+            Some(if same { stable.clone() } else { newest.clone() })
         })
         .collect();
     out.sort_by(|a, b| a.bookmaker.cmp(&b.bookmaker));
@@ -242,7 +257,20 @@ pub fn consensus(
     now: DateTime<Utc>,
     draw_rule: Option<DrawRule>,
 ) -> Option<FairValue> {
-    let quotes = latest_per_group(quotes, |k| cfg.group_of(k));
+    let quotes = latest_per_bookmaker(quotes);
+    let quotes = group_representatives(
+        &quotes,
+        |k| cfg.group_of(k),
+        |q| {
+            let d = devig(&q.odds, cfg.method).ok()?;
+            let p = binary_prob(&d.probs, draw_rule)?;
+            let age_secs = ((now - q.as_of).num_milliseconds() as f64 / 1000.0).max(0.0);
+            (d.margin <= cfg.max_margin
+                && d.margin >= cfg.min_margin
+                && age_secs <= cfg.max_age_secs)
+                .then_some(p)
+        },
+    );
     let mut books: Vec<BookFair> = Vec::with_capacity(quotes.len());
     for q in &quotes {
         let key = q.bookmaker.to_lowercase();
@@ -841,6 +869,32 @@ mod tests {
         assert_eq!(fv.books.len(), 1);
         assert_eq!(fv.books[0].bookmaker, "betfair_ex_uk");
         assert!(fv.p > 0.52, "{}", fv.p);
+    }
+
+    /// 同组另一个站点抽水超限、赔率不合法：不能被挑成代表、把健康的站点挤掉（整组锚就没了）
+    #[test]
+    fn group_representative_is_chosen_among_usable_quotes() {
+        let now = Utc::now();
+        let cfg = ConsensusConfig::default();
+        for bad in [
+            q("betfair_ex_eu", 1.60, 1.60, 0, now),
+            q("betfair_ex_eu", 1.0, 2.0, 0, now),
+        ] {
+            let fv = consensus(
+                &[bad.clone(), q("betfair_ex_uk", 1.95, 1.97, 30, now)],
+                &cfg,
+                now,
+                None,
+            )
+            .unwrap_or_else(|| panic!("健康的站点被 {:?} 挤掉了", bad.odds));
+            assert!(
+                fv.books
+                    .iter()
+                    .any(|b| b.bookmaker == "betfair_ex_uk" && b.used),
+                "{:?}",
+                fv.books
+            );
+        }
     }
 
     /// 同一个交易所的两个站点交替刷新：代表不来回换，赔率指纹和公允价都不抖

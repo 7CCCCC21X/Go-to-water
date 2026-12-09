@@ -625,6 +625,31 @@ impl Totals {
     }
 }
 
+/// 锚定时刻的参考价要等这么久才能从确认价里读出来（见 [`anchor_baseline`]）：确认价是过去
+/// 一个窗口的时间中位数，新价格要持续半个窗口才被确认；再多等四分之一个窗口，赔率和参考市场
+/// 前后差几秒变动的也算同时。
+fn baseline_delay(window: Duration) -> Duration {
+    window * 3 / 4
+}
+
+/// 锚定时刻 `anchor_t` 的参考价（漂移基准），按确认价的滞后对齐（见 [`baseline_delay`]）。
+/// 以前直接取锚定时刻的确认价：赔率和参考市场同时变动时，读到的还是变动前的旧价，被当成
+/// 一大笔漂移（撤单）甚至偏差（熔断），对称模式下还会把这次变动算两遍。
+/// 那个时刻还没到（锚刚变）时返回 None。
+fn anchor_baseline(
+    series: &SeriesBuffer,
+    anchor_t: DateTime<Utc>,
+    now: DateTime<Utc>,
+    window: Duration,
+    max_stale: Duration,
+) -> Option<f64> {
+    let t = anchor_t + baseline_delay(window);
+    if t > now {
+        return None;
+    }
+    series.reference_at(t, max_stale)
+}
+
 /// 重启后的持仓对账：链上持仓（`a`、`b`）与重启前的记录一致 → 沿用记录（现金流里含
 /// 已实现盈亏和手续费）。没有记录 → 按链上成本重建（已实现盈亏未知，记 0）。
 ///
@@ -819,9 +844,11 @@ impl Engine {
                 if !values.is_empty() {
                     m.anchor_fp = Some(fp);
                     m.anchor_ref_time = Some(t);
+                    // 存下来的是按滞后对齐后的值（见 anchor_baseline）：补在同一个时刻，查得到原值
+                    let at = t + baseline_delay(self.engine_cfg.reference_confirm);
                     for (src, v) in values {
                         if let Some(st) = m.refs.get_mut(&src) {
-                            st.series.seed(t, v);
+                            st.series.seed(at, v);
                         }
                     }
                 }
@@ -875,7 +902,13 @@ impl Engine {
                         .filter_map(|(src, st)| {
                             Some((
                                 src.key().to_string(),
-                                st.series.reference_at(t, self.engine_cfg.poly_max_age)?,
+                                anchor_baseline(
+                                    &st.series,
+                                    t,
+                                    now,
+                                    self.engine_cfg.reference_confirm,
+                                    self.engine_cfg.poly_max_age,
+                                )?,
                             ))
                         })
                         .collect()
@@ -1350,7 +1383,9 @@ impl Engine {
                 if changed || rebase || m.anchor_ref_time.is_none() {
                     m.anchor_seq += 1;
                     m.anchor_fp = Some(fv.fingerprint);
-                    m.anchor_ref_time = Some(fv.as_of);
+                    // 不晚于现在：时钟误差内的“未来”读数时间会让漂移基准一直跟着参考市场走，
+                    // 期间参考市场怎么动都算不出漂移
+                    m.anchor_ref_time = Some(fv.as_of.min(now));
                     debug!(market = %id, p = fv.p, n = fv.n_used, changed, rebase, "锚更新");
                 }
                 m.fair = Some(fv);
@@ -1666,6 +1701,7 @@ impl Engine {
             .filter(|_| m.venue_book_at.is_some_and(|t| now - t <= book_max_age));
         // 参考市场：先维护确认窗口和确认价历史，再取当前可用的（标记可用、连接没断）
         let poly_max_age = self.engine_cfg.poly_max_age;
+        let confirm_window = self.engine_cfg.reference_confirm;
         {
             let qcfg = &m.quoter.cfg;
             for st in m.refs.values_mut() {
@@ -1685,7 +1721,10 @@ impl Engine {
                     source: *src,
                     latest: sig,
                     confirmed: st.confirm.value(now),
-                    at_anchor: m
+                    at_anchor: m.anchor_ref_time.and_then(|t| {
+                        anchor_baseline(&st.series, t, now, confirm_window, poly_max_age)
+                    }),
+                    prior: m
                         .anchor_ref_time
                         .and_then(|t| st.series.reference_at(t, poly_max_age)),
                     first_seen: st.confirm.first_seen(),
@@ -1696,10 +1735,18 @@ impl Engine {
         // 两头必须是同一种算法，否则参考市场只要稳定地偏离基准，每笔成交都会被算成“被知情资金打了”。
         // 不报价的时候也照常结算，markout 不会被推迟到恢复报价时
         m.mark_fair = m.fair.as_ref().map(|f| {
+            // 和锚差很多（报价时被忽略）的参考市场也不参与估值
             let drifts: Vec<f64> = refs
                 .iter()
                 .filter(|r| m.quoter.cfg.poly_signal_ok(&r.latest))
-                .filter_map(|r| Some(r.confirmed? - r.at_anchor?))
+                .filter(|r| {
+                    r.confirmed
+                        .is_some_and(|cf| (f.p - cf).abs() < m.quoter.cfg.basis_halt)
+                })
+                .filter_map(|r| {
+                    let (cf, a) = (r.confirmed?, r.at_anchor?);
+                    Some(crate::strategy::quoter::away_from_anchor(cf - a, a - f.p))
+                })
                 .collect();
             let drift = crate::pricing::consensus::median_of(drifts).unwrap_or(0.0);
             (f.p + drift).clamp(0.0, 1.0)
@@ -3021,6 +3068,59 @@ token_b = "222"
             2,
             "{placed:?}"
         );
+    }
+
+    /// 赔率和参考市场同时大幅变动（突发消息）：确认价要过半个窗口才跟上，不能因此把锚定时刻的
+    /// 参考价当成旧价——那会算出一大笔“偏差”（30 秒后熔断）或“漂移”（撤单 15 分钟）
+    #[test]
+    fn bookmaker_and_reference_moving_together_is_neither_drift_nor_mismatch() {
+        for (a, b, label) in [(1.55, 2.53, "12¢"), (1.84, 2.08, "4¢")] {
+            let t0 = start() - Duration::hours(5);
+            let mut h = Harness::new(CFG, t0);
+            idle_with_reference(&mut h, t0, t0 + Duration::seconds(15), 0.49, 0.51);
+            let t1 = t0 + Duration::seconds(20);
+            h.send(odds(t1, 1.95, 1.95), t1);
+            assert!(h.quotes().0.is_some());
+            // 参考市场一直有数据，直到同一时刻赔率变了、参考市场也到了新价位
+            let t2 = t1 + Duration::seconds(30);
+            idle_with_reference(&mut h, t1, t2 - Duration::seconds(5), 0.49, 0.51);
+            h.send(odds(t2, a, b), t2);
+            let fair = h.market().fair.as_ref().unwrap().p;
+            let mid = (fair * 100.0).round() / 100.0;
+            idle_with_reference(
+                &mut h,
+                t2,
+                t2 + Duration::seconds(60),
+                mid - 0.01,
+                mid + 0.01,
+            );
+            let m = h.market();
+            assert!(
+                m.quoter.halted().is_none(),
+                "{label}：误熔断 {:?}",
+                m.quoter.halted()
+            );
+            assert!(
+                m.quoter.suspect().is_none(),
+                "{label}：{:?}",
+                m.quoter.suspect()
+            );
+            assert!(
+                h.quotes().0.is_some(),
+                "{label}：一分钟后仍不报价：{:?}",
+                m.last_decision
+            );
+        }
+    }
+
+    /// 赔率的读数时间比现在晚一点（时钟误差内）：锚定时刻不能在未来，否则漂移基准会一直
+    /// 跟着参考市场走，期间参考市场怎么动都算不出漂移
+    #[test]
+    fn anchor_time_is_never_in_the_future() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0 + Duration::seconds(50), 1.95, 1.95), t0);
+        assert_eq!(h.market().anchor_ref_time, Some(t0));
     }
 
     /// 持仓未核实的市场不能在线解除：重启（持仓从链上重新同步）之后才能解除
@@ -5176,14 +5276,20 @@ token_b = "222"
         let t1 = t0 + Duration::seconds(15);
         l.e.handle(Event::Tick, t1);
         l.e.handle(odds(t1, 1.95, 1.95), t1);
-        // Poly 涨到 0.525 并停在那里
-        let t2 = t1 + Duration::seconds(5);
+        // 锚定之后 Poly 涨到 0.525 并停在那里（锚定后 20 秒，明显晚于锚定）
+        let t2 = t1 + Duration::seconds(20);
+        l.e.handle(
+            reference(t1 + Duration::seconds(10), 0.49, 0.51, 1000.0),
+            t1 + Duration::seconds(10),
+        );
+        l.e.handle(Event::Tick, t1 + Duration::seconds(16));
         l.e.handle(reference(t2, 0.515, 0.535, 1000.0), t2);
         let t3 = t2 + Duration::seconds(30);
         l.e.handle(Event::Tick, t3);
+        // 估值 = 锚 + 离锚而去的漂移：参考市场从比锚略低的 0.50 涨过锚到 0.525，估值就是 0.525
         let mark = l.m().mark_fair.unwrap();
         let anchor = l.m().fair.as_ref().unwrap().p;
-        assert!((mark - anchor - 0.025).abs() < 1e-6, "{mark} vs {anchor}");
+        assert!((mark - 0.525).abs() < 1e-6, "{mark} vs {anchor}");
         let cmds = l.accept_all(t3);
         let ask = cmds
             .iter()
