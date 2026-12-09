@@ -1233,22 +1233,44 @@ async fn check_fetch(cfg: &AppConfig, now: chrono::DateTime<Utc>, issues: &mut V
                             .collect();
                         match kalshi::fetch_books(&http, &cfg.kalshi, &tickers).await {
                             Ok(books) => {
-                                let book = kalshi::book_for(
-                                    books.get(&r.a_ticker).unwrap_or(&serde_json::Value::Null),
-                                    r.b_ticker.as_ref().and_then(|t| books.get(t)),
-                                    now,
-                                );
-                                match book.signal(cfg.kalshi.depth_band, cfg.kalshi.impact_notional)
-                                {
-                                    Some(sg) => println!(
-                                        "  Kalshi 盘口（A 计价）：买 {:.3} / 卖 {:.3}，参考价（冲击价）{:.3}，±{:.0}¢ 内较薄一侧 {:.0} USDT",
-                                        sg.bid,
-                                        sg.ask,
-                                        sg.micro,
-                                        cfg.kalshi.depth_band * 100.0,
-                                        sg.depth_notional
+                                let sub = kalshi::KalshiSub {
+                                    market: m.id.clone(),
+                                    a_ticker: r.a_ticker.clone(),
+                                    b_ticker: r.b_ticker.clone(),
+                                };
+                                // 和运行时同一套规则：缺一队的盘口就没有参考价，不拿一半来合
+                                match kalshi::sub_book(&sub, &books, now) {
+                                    Err(t) => println!(
+                                        "  Kalshi 批量返回里没有 {t} 的盘口：运行时这种时候没有 Kalshi 参考价"
                                     ),
-                                    None => println!("  Kalshi 盘口是空的（还没人挂单）"),
+                                    Ok(book) => match book
+                                        .signal(cfg.kalshi.depth_band, cfg.kalshi.impact_notional)
+                                    {
+                                        Some(sg) => {
+                                            println!(
+                                                "  Kalshi 盘口（A 计价）：买 {:.3} / 卖 {:.3}，参考价（冲击价）{:.3}，±{:.0}¢ 内较薄一侧 {:.0} USDT",
+                                                sg.bid,
+                                                sg.ask,
+                                                sg.micro,
+                                                cfg.kalshi.depth_band * 100.0,
+                                                sg.depth_notional
+                                            );
+                                            // 运行时太薄、太宽的参考盘口不参与（和 Polymarket 同一个标准）。
+                                            // 盘口随时在变，只提示、不算待处理项
+                                            if let Ok(q) = cfg.quoter_for(m)
+                                                && !q.poly_signal_ok(&sg)
+                                            {
+                                                println!(
+                                                    "  ⚠ 现在太薄或价差太宽（要求较薄一侧 ≥ {:.0} USDT、价差 ≤ {:.0}¢）：这一刻不会用作参考价",
+                                                    q.poly_min_depth,
+                                                    q.poly_max_spread * 100.0
+                                                );
+                                            }
+                                        }
+                                        None => println!(
+                                            "  Kalshi 盘口是空的或只有一边（还没什么人挂单）：这一刻没有参考价"
+                                        ),
+                                    },
                                 }
                             }
                             Err(e) => println!("  Kalshi 盘口读取失败：{e}"),
