@@ -15,6 +15,7 @@ use crate::dashboard::{
     VenueView, exec_label, finite, side_label, status_label,
 };
 use crate::feeds::RefreshSignal;
+use crate::monitor::SourceMonitor;
 use crate::oms::{Action, OrderStatus, OwnOrder, ReconcileConfig, reconcile};
 use crate::pricing::book::{L2Book, RefSignal, RefSource, SeriesBuffer, TimeMedian};
 use crate::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
@@ -517,6 +518,9 @@ pub struct Engine {
     /// 停用了、但状态文件里还有持仓（或未核对的敞口）的市场 → 最坏亏损。这些仓位在比赛结算前
     /// 风险仍在，照样占用全局额度；以前完全不算，其他市场可以把全局额度用满
     inactive_reserve: BTreeMap<MarketId, f64>,
+    /// 数据源监控（只读，不影响报价）
+    monitor: SourceMonitor,
+    last_monitor_report: Option<DateTime<Utc>>,
     /// 最近一次买入成交（成交时已从 `usdt_balance` 里扣过）的时间，见 [`USDT_FILL_GRACE_SECS`]
     last_buy_fill_at: Option<DateTime<Utc>>,
     /// 最近成交（新的在前），给看板用。
@@ -816,6 +820,8 @@ impl Engine {
                 .map(|m| m.id.clone())
                 .collect(),
             inactive_reserve: BTreeMap::new(),
+            monitor: SourceMonitor::new(cfg.monitor.clone()),
+            last_monitor_report: None,
             last_buy_fill_at: None,
             recent_fills: VecDeque::new(),
             selection: cfg.selection.clone(),
@@ -1110,6 +1116,25 @@ impl Engine {
                     }
                 }
                 self.recompute_fair(&market, now);
+                // 数据源监控：每家公司去水后的价格，按它自己的读数时间记
+                if self.monitor.enabled() {
+                    let books: Vec<(String, f64, f64)> = self
+                        .markets
+                        .get(&market)
+                        .and_then(|m| m.fair.as_ref())
+                        .map(|f| {
+                            f.books
+                                .iter()
+                                .filter(|b| b.p.is_finite())
+                                .map(|b| (b.bookmaker.clone(), b.p, b.age_secs))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for (book, p, age) in books {
+                        let t = now - Duration::milliseconds((age.max(0.0) * 1000.0) as i64);
+                        self.monitor.observe(&market, &book, t, p, now);
+                    }
+                }
                 self.evaluate(&market, now);
                 if source == crate::feeds::manual::SOURCE {
                     self.manual_receipt(&market, old_fair, now);
@@ -1189,6 +1214,11 @@ impl Engine {
                 // 漂移基准的历史存的是确认价（时间加权中位数，在 evaluate 里按时间采样）
                 let good = st.usable && signal.is_some_and(|s| qcfg.poly_signal_ok(&s));
                 st.on_frame(signal, good, now);
+                // 数据源监控：只记能用来定价的盘口（太薄、太宽的价格跳动是噪音）
+                if good && let Some(s) = signal {
+                    self.monitor
+                        .observe(&market, source.key(), s.ts, s.micro, now);
+                }
                 self.evaluate(&market, now);
             }
             Event::ReferenceAlive { market, source } => {
@@ -1293,6 +1323,18 @@ impl Engine {
                     debug!(market = %market, "丢弃乱序的自家盘口快照");
                     return;
                 }
+                // 数据源监控：Predict 盘口的中间价，扣掉我们自己的挂单（不然看到的是自己在动）
+                if self.monitor.enabled() {
+                    let top = book.top_without(&m.own_book_levels(now));
+                    if let (Some(b), Some(a)) = (top.bid, top.ask)
+                        && a.price > b.price
+                        && a.price - b.price <= m.quoter.cfg.venue_check_max_spread
+                    {
+                        let t = book.updated_at.unwrap_or(now);
+                        self.monitor
+                            .observe(&market, "predict", t, 0.5 * (a.price + b.price), now);
+                    }
+                }
                 m.venue_book = Some(book);
                 m.venue_book_at = Some(now);
                 self.evaluate(&market, now);
@@ -1394,6 +1436,7 @@ impl Engine {
             }
             Event::Tick => {
                 self.housekeeping(now);
+                self.report_sources(now);
                 // 定期重算公允价：没有新赔率时，过期的报价（超过 max_age）也要按时退出共识，
                 // 新鲜度权重也要随时间衰减，不能冻结在最后一次收到赔率时的结果
                 if self
@@ -2104,6 +2147,34 @@ impl Engine {
         }
     }
 
+    /// 定期在日志里打一行数据源监控的汇总（谁先动、各自变价多少）。
+    fn report_sources(&mut self, now: DateTime<Utc>) {
+        if !self.monitor.enabled() {
+            return;
+        }
+        match self.last_monitor_report {
+            None => self.last_monitor_report = Some(now),
+            Some(t) if now - t >= self.monitor.report_every() => {
+                self.last_monitor_report = Some(now);
+                let stats = self.monitor.stats(now);
+                if stats.is_empty() {
+                    return;
+                }
+                let fastest = stats
+                    .first()
+                    .filter(|s| s.joint > 0)
+                    .map(|s| s.source.clone());
+                info!(
+                    fastest = fastest.as_deref(),
+                    joint_moves = self.monitor.joint_moves(now),
+                    "{}",
+                    self.monitor.summary(now)
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
     pub fn total_committed(&self) -> f64 {
         // 从 +0 起加：f64 的空求和是 -0，没有市场时状态行会显示“-0.00”
         self.markets
@@ -2252,6 +2323,10 @@ impl Engine {
             usdt_balance: self.usdt_balance,
             markets,
             fills: self.recent_fills.iter().cloned().collect(),
+            sources: self.monitor.stats(now),
+            source_joint_moves: self.monitor.joint_moves(now),
+            source_move_cents: self.monitor.config().move_cents,
+            source_window_mins: self.monitor.config().window.num_minutes(),
         }
     }
 
@@ -5578,6 +5653,53 @@ token_b = "444"
         }
         assert!(quoted_again, "{:?}", h.market().last_decision);
         assert!(h.market().quoter.suspect().is_none());
+    }
+
+    /// 数据源监控：Polymarket 先涨 3¢，30 秒后赔率才跟上——看板上 Polymarket 排第一，
+    /// 博彩公司的跟随延迟是 30 秒；Predict 盘口（扣掉自己的单）也记进去
+    #[test]
+    fn the_source_monitor_ranks_who_moved_first() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(20), 0.49, 0.51);
+        let mut venue = L2Book::new();
+        venue.replace([(0.48, 500.0)], [(0.52, 500.0)], t0);
+        h.send(
+            Event::VenueBook {
+                market: "m".into(),
+                book: venue,
+            },
+            t0,
+        );
+        // Polymarket 先涨到 0.53
+        let t1 = t0 + Duration::seconds(60);
+        idle_with_reference(&mut h, t1, t1 + Duration::seconds(20), 0.52, 0.54);
+        // 30 秒后赔率跟上（约 0.53）
+        let t2 = t1 + Duration::seconds(30);
+        h.send(odds(t2, 1.82, 2.08), t2);
+        let mut venue = L2Book::new();
+        venue.replace([(0.51, 500.0)], [(0.55, 500.0)], t2 + Duration::seconds(10));
+        h.send(
+            Event::VenueBook {
+                market: "m".into(),
+                book: venue,
+            },
+            t2 + Duration::seconds(10),
+        );
+        let view = h.engine.snapshot(t2 + Duration::seconds(20));
+        let first = &view.sources[0];
+        assert_eq!(first.source, "polymarket", "{:?}", view.sources);
+        assert!(first.led >= 1);
+        let pin = view
+            .sources
+            .iter()
+            .find(|s| s.source == "pinnacle")
+            .expect("pinnacle");
+        assert_eq!(pin.median_lag_secs, Some(30.0), "{pin:?}");
+        let predict = view.sources.iter().find(|s| s.source == "predict").unwrap();
+        assert_eq!(predict.median_lag_secs, Some(40.0), "{predict:?}");
+        assert!(view.source_joint_moves >= 1);
     }
 
     /// 参考盘口每 5 秒一帧、定时器每 5 秒一次，持续到 `to`。

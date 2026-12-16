@@ -595,6 +595,8 @@ pub struct AppConfig {
     pub kalshi: KalshiConfig,
     pub predict: PredictConfig,
     pub selection: SelectionConfig,
+    /// 数据源监控（谁变价最多、联动时谁先动），只读，不影响报价
+    pub monitor: crate::monitor::MonitorConfig,
     pub markets: Vec<MarketConfig>,
 }
 
@@ -882,6 +884,12 @@ impl AppConfig {
                 bail!("市场 {} 的 [markets.kalshi] 要填 ticker 或 event", m.id);
             }
         }
+        let mo = &self.monitor;
+        finite_range("monitor.move_cents", mo.move_cents, 0.1, 20.0)?;
+        if mo.window <= Duration::zero() || mo.window > Duration::hours(1) {
+            bail!("monitor.window 必须在 0 到 1 小时之间");
+        }
+        positive("monitor.report_every", mo.report_every)?;
         let rc = &self.reconcile;
         if !(rc.size_tolerance >= 0.0 && rc.size_tolerance < 1.0 && rc.price_tolerance_ticks >= 0.0)
         {
@@ -1502,6 +1510,25 @@ mod tests {
             local.err().unwrap()
         );
         assert!(with("odds_api", "base_url = \"http://odds.example.com\"").is_ok());
+    }
+
+    /// 数据源监控的参数要在合理范围内
+    #[test]
+    fn monitor_settings_are_checked() {
+        let with = |line: &str| AppConfig::parse(&format!("{SAMPLE}\n[monitor]\n{line}\n"));
+        let cfg = with("move_cents = 2.0\nwindow = \"5m\"").unwrap();
+        assert_eq!(cfg.monitor.move_cents, 2.0);
+        assert!(cfg.monitor.enabled);
+        for bad in [
+            "move_cents = 0",
+            "move_cents = nan",
+            "window = \"2h\"",
+            "report_every = \"0s\"",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        assert!(with("typo = 1").is_err());
+        assert!(!with("enabled = false").unwrap().monitor.enabled);
     }
 
     /// 停用市场的 Predict token：实盘启动时它们上面的遗留挂单也要撤

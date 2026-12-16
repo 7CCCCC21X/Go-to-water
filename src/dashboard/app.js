@@ -310,6 +310,25 @@
         : h('p', { class: 'empty', text: '还没有成交' }));
   }
 
+  function sourcesSection(d) {
+    const rows = d.sources || [];
+    const ago = (s) => (isNum(s) ? `${dur(s)}前` : DASH);
+    const secs = (s) => (isNum(s) ? dur(s) : DASH);
+    return h('section', null, h('h2', { text: '数据源：谁先动' }),
+      rows.length
+        ? h('div', { class: 'panel' },
+          table(['数据源', '先动 / 联动', '跟随时晚', '先动时领先', '最近 1 小时变价', '最近一次变价'], rows.map((s) => [
+            s.source,
+            s.joint ? `${s.led} / ${s.joint}` : DASH,
+            secs(s.median_lag_secs),
+            secs(s.lead_by_secs),
+            String(s.changes_last_hour),
+            ago(s.last_change_secs),
+          ]), [1, 2, 3, 4, 5], true),
+          h('p', { class: 'note', text: `最近 6 小时联动 ${d.source_joint_moves || 0} 次（几个源在 ${d.source_window_mins} 分钟内同向移动 ≥ ${d.source_move_cents}¢ 算一次），最快的在最上面。赔率接口、Kalshi、Predict 盘口是定时拉取的，会晚一个拉取间隔以内。` }))
+        : h('p', { class: 'empty', text: '还没有数据' }));
+  }
+
   function alertsSection(d) {
     const alerts = d.alerts || [];
     const lvl = (a) => (a.level === 'error'
@@ -356,6 +375,7 @@
         (d.markets || []).length
           ? h('div', { class: 'markets' }, d.markets.map((m) => card(m, d)))
           : h('p', { class: 'empty', text: '配置里没有启用的市场' })),
+      sourcesSection(d),
       fillsSection(d),
       alertsSection(d));
   }

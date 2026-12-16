@@ -16,6 +16,7 @@
 //! - [`selection`]：按 Polymarket 的比赛等级挑比赛
 //! - [`discover`]：列出 Polymarket 上即将开始的电竞比赛（带等级），生成配置段
 //! - [`state`]：状态落盘（熔断、已实现盈亏、漂移基准），重启后恢复
+//! - [`monitor`]：数据源监控（谁变价最多、联动时谁先动），只读
 
 pub mod config;
 pub mod dashboard;
@@ -23,6 +24,7 @@ pub mod discover;
 pub mod engine;
 pub mod feeds;
 pub mod logging;
+pub mod monitor;
 pub mod net;
 pub mod oms;
 pub mod pricing;

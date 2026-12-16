@@ -84,6 +84,13 @@ pub struct EngineView {
     pub markets: Vec<MarketView>,
     /// 最近成交（新的在前）。
     pub fills: Vec<FillView>,
+    /// 数据源监控：每个源的变价次数、联动时先动 / 跟随的次数和延迟（最快的在前）。
+    pub sources: Vec<crate::monitor::SourceStat>,
+    /// 最近几小时里的联动次数（至少两个源同向移动）。
+    pub source_joint_moves: usize,
+    /// 移动多少美分算一次移动、相隔几分钟以内算同一次联动（`[monitor]`）。
+    pub source_move_cents: f64,
+    pub source_window_mins: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
