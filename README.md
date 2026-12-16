@@ -76,6 +76,20 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 | `PREMATCH_STATE_FILE` | `/data/state.json` | **实盘必须设**（也可以写在配置的 `[engine] state_file`）。熔断和已实现盈亏存在卷上，重新部署后不丢 |
 | `DASHBOARD_PASSWORD` | 一串长随机密码（≥ 12 个字符） | 可选：启用网页看板（见下文）。建议 Seal |
 
+   没设 `PREMATCH_CONFIG_TOML`（或 `PREMATCH_CONFIG`）时程序找不到配置，启动就退出，Railway 反复重启后显示 Crashed。第一次部署可以先填这段最小配置（模拟盘、还没有比赛：程序正常运行，等你往里加 `[[markets]]`）：
+
+   ```toml
+   [engine]
+   mode = "paper"
+   state_file = "/data/state.json"
+
+   [manual_odds]
+   enabled = true
+   path = "/data/odds.toml"
+   ```
+
+   改完变量要点控制台上方的 **Deploy**（应用这些改动）才会生效。
+
 5. 重启策略用默认的 On Failure 即可；**不要开 Serverless（App Sleeping）**。
 6. **建议关掉自动部署**（服务 Settings 里 GitHub 自动部署点 Disable）：这个分支上的任何推送（包括以后让 Claude 改代码）都会触发重新部署，也就是在你不知情时重启做市程序。要更新时按 Ctrl/Cmd+K → Deploy Latest Commit 手动部署。如果保留自动部署，至少设 Watch Paths（Settings → Build）：`src/**`、`Cargo.toml`、`Cargo.lock`、`Dockerfile`。每次部署 = 程序重启：旧实例全撤退出，新实例实盘先对账再挂单。
 
@@ -281,7 +295,7 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | Polymarket WS / Gamma | 照官方 Rust SDK（`polymarket_client_sdk_v2` 0.9.2）源码 |
 | Kalshi | 对照官方文档 docs.kalshi.com，并用真实接口核对（2026-12-08）：事件 / 市场结构、`orderbook_fp` 只给两边买单、未知 ticker 404 / 空簿、批量订单簿、限流；实际跑一场 CS2 比赛，两队市场合并后的盘口和参考价进入引擎和看板。2026-12-09 改完轮询后再用三场 Dota 2 比赛实跑：状态复查连续进行的 80 秒里，三场的 Kalshi 数据始终只有 0–2 秒的延迟 |
 | 防操纵 | 单元测试：尘埃单不改变参考价和报价、挂一下就撤的诱导单不会成为漂移基准（关掉确认窗口时会，作对照）、拉抬只抬卖价不抬买价、一个参考市场被推开时被忽略、两边都偏离要持续 30 秒才熔断、成交消息不影响盘口 |
-| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 363 个 |
+| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 364 个 |
 | 比赛等级 / discover | 2026-12-07 用 Polymarket Gamma 真实数据核对：电竞事件都带 `eventMetadata.leagueTier`（未来 48 小时 66 场全有），按 slug 查市场的返回里也有；实盘程序跑两场真实比赛，1 级参与、4 级按 `max_tier = 3` 被排除；`discover --toml` 生成的配置能通过校验 |
 | 网页看板 | 单元测试（密码校验、每个路径都要密码、安全头、HTTP 端到端、快照内容、告警合并）；浏览器实测桌面 / 手机 / 深色三种布局、严格 CSP 下无报错、停掉程序后显示“连接中断” |
 | 容器镜像 | 本地 Docker 构建并运行：配置来自 `PREMATCH_CONFIG_TOML`、赔率文件在挂载的 `/data`、运行中更新赔率生效、JSON 日志、程序为 PID 1、SIGTERM 全撤后退出码 0 |
@@ -302,6 +316,6 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 ## 运行测试
 
 ```bash
-cargo test                                   # 363 个单元 / 集成测试
+cargo test                                   # 364 个单元 / 集成测试
 cargo clippy --all-targets -- -D warnings
 ```

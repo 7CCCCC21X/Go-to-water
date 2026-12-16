@@ -2105,12 +2105,17 @@ impl Engine {
     }
 
     pub fn total_committed(&self) -> f64 {
-        self.markets.values().map(|m| m.committed()).sum::<f64>() + self.inactive_reserved()
+        // 从 +0 起加：f64 的空求和是 -0，没有市场时状态行会显示“-0.00”
+        self.markets
+            .values()
+            .map(|m| m.committed())
+            .fold(0.0, |a, b| a + b)
+            + self.inactive_reserved()
     }
 
     /// 停用了、比赛还没结算、状态文件里还有持仓（或未核对敞口）的市场占住的最坏亏损合计。
     fn inactive_reserved(&self) -> f64 {
-        self.inactive_reserve.values().sum()
+        self.inactive_reserve.values().fold(0.0, |a, b| a + b)
     }
 
     /// 给网页看板的状态快照。
@@ -4702,6 +4707,16 @@ token_b = "222"
     fn with_store(e: &mut Engine, path: &std::path::Path, mode: &str, now: DateTime<Utc>) {
         let (store, saved) = StateStore::open(path.to_path_buf(), mode).unwrap();
         e.attach_store(store, saved, now).unwrap();
+    }
+
+    /// 没有市场时，全局已承诺最坏亏损是 0，不是 -0（状态行显示“-0.00”）
+    #[test]
+    fn no_markets_commit_plus_zero() {
+        let cfg = "[engine]\nmode = \"paper\"\n";
+        let h = Harness::new(cfg, start());
+        let c = h.engine.total_committed();
+        assert!(c == 0.0 && c.is_sign_positive(), "{c}");
+        assert_eq!(format!("{c:.2}"), "0.00");
     }
 
     /// 停用的市场在状态文件里还有持仓（比赛没结算）：它的最坏亏损占住全局额度，其他市场
