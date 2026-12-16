@@ -33,7 +33,7 @@ use chrono::{DateTime, Duration, Utc};
 use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
 use sha3::{Digest, Keccak256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, error, info, warn};
@@ -493,6 +493,23 @@ pub fn erc20_balance_calldata(owner: &Address) -> String {
     let mut data = selector.to_vec();
     data.extend_from_slice(&addr_word(owner));
     format!("0x{}", hex::encode(data))
+}
+
+/// ERC-20 `allowance(owner, spender)` 的调用数据。
+pub fn erc20_allowance_calldata(owner: &Address, spender: &Address) -> String {
+    let selector = &keccak(b"allowance(address,address)")[..4];
+    let mut data = selector.to_vec();
+    data.extend_from_slice(&addr_word(owner));
+    data.extend_from_slice(&addr_word(spender));
+    format!("0x{}", hex::encode(data))
+}
+
+/// 同 [`parse_uint_result`]，但超出 u128 的按 u128::MAX 算（授权额度常设成 2^256 − 1，“无限”）。
+pub fn parse_uint_result_saturating(v: &Value) -> Result<u128> {
+    match parse_uint_result(v) {
+        Err(e) if e.to_string().contains("超出 u128") => Ok(u128::MAX),
+        other => other,
+    }
 }
 
 /// 严格解析 eth_call 返回的 uint256：必须是 32 字节的十六进制，缺失/空/null 一律报错
@@ -1495,6 +1512,18 @@ impl PredictRest {
     pub async fn erc20_balance(&self, contract: &str, owner: &Address) -> Result<u128> {
         let params = json!([{ "to": contract, "data": erc20_balance_calldata(owner) }, "latest"]);
         parse_uint_result(&self.rpc("eth_call", params).await?)
+    }
+
+    /// `owner` 允许 `spender` 动用多少 `contract`（ERC-20）。
+    pub async fn erc20_allowance(
+        &self,
+        contract: &str,
+        owner: &Address,
+        spender: &Address,
+    ) -> Result<u128> {
+        let params =
+            json!([{ "to": contract, "data": erc20_allowance_calldata(owner, spender) }, "latest"]);
+        parse_uint_result_saturating(&self.rpc("eth_call", params).await?)
     }
 
     pub async fn erc20_balance_at(
@@ -2963,6 +2992,41 @@ impl PredictExecutor {
         self.rest.clone()
     }
 
+    /// 钱包有没有把 USDT 授权给各市场用的交易合约（官方：没有授权，交易所会拒单；授权每个合约
+    /// 做一次、付 BNB 手续费，程序不替你做）。返回没授权的问题说明（空 = 都授权了）。
+    async fn usdt_allowance_problems(&self) -> Result<Vec<String>> {
+        let mut by_spender: BTreeMap<&'static str, Vec<MarketId>> = BTreeMap::new();
+        for (id, m) in &self.markets {
+            by_spender
+                .entry(self.contracts.exchange(m.neg_risk, m.yield_bearing))
+                .or_default()
+                .push(id.clone());
+        }
+        let mut problems = Vec::new();
+        for (spender, ids) in by_spender {
+            let allowance = self
+                .rest
+                .erc20_allowance(&self.usdt, &self.maker, &parse_address(spender)?)
+                .await
+                .context("读取 USDT 授权额度失败")?;
+            if allowance == 0 {
+                problems.push(format!(
+                    "钱包 {} 还没有把 USDT 授权给 Predict 交易合约 {spender}（{} 用这个合约）：买单会全部被交易所拒掉。\
+                     请用这个钱包在 Predict 网页上完成交易授权，或用官方 SDK 的 setApprovals()（每个合约一笔 BNB 手续费）",
+                    address_hex(&self.maker),
+                    ids.join("、")
+                ));
+            } else {
+                info!(
+                    spender,
+                    allowance_usdt = allowance as f64 / WEI as f64,
+                    "USDT 已授权给交易合约"
+                );
+            }
+        }
+        Ok(problems)
+    }
+
     /// 停用市场的 token（见 `AppConfig::disabled_predict_tokens`）：启动时这些 token 上的遗留挂单
     /// 也一起撤掉、一起复查。
     pub fn with_disabled_tokens(mut self, tokens: HashMap<String, MarketId>) -> Self {
@@ -3077,6 +3141,15 @@ impl PredictExecutor {
                     }
                 }
             }
+            // 授权情况也查一下（只读）：实盘启动时没授权会拒绝启动
+            match self.usdt_allowance_problems().await {
+                Ok(problems) => {
+                    for p in problems {
+                        error!("[dry-run] {p}（实盘会拒绝启动）");
+                    }
+                }
+                Err(e) => warn!("[dry-run] 读取 USDT 授权额度失败：{e:#}"),
+            }
             return Ok(());
         }
         // RPC 必须和签名用的链一致：测试网配置却读主网余额（或反过来），持仓核对全错
@@ -3110,6 +3183,11 @@ impl PredictExecutor {
                 tradable: ok,
                 reason,
             });
+        }
+        // USDT 没授权给交易合约：每张单都会被拒，不启动
+        let problems = self.usdt_allowance_problems().await?;
+        if !problems.is_empty() {
+            bail!("{}", problems.join("；"));
         }
         // 遗留挂单：上次运行崩溃/被杀留下的单，一律撤掉
         let open = self
@@ -4783,6 +4861,22 @@ token_b = "222"
         assert_eq!(reset_at_from(-5, now), now);
     }
 
+    /// 授权额度：调用数据按 allowance(address,address) 编码；“无限授权”（2^256 − 1）不报错
+    #[test]
+    fn allowance_calls_and_unlimited_values() {
+        let owner = parse_address("0x1111111111111111111111111111111111111111").unwrap();
+        let spender = parse_address("0x8BC070BEdAB741406F4B1Eb65A72bee27894B689").unwrap();
+        let data = erc20_allowance_calldata(&owner, &spender);
+        assert!(data.starts_with("0xdd62ed3e"), "{data}");
+        assert_eq!(data.len(), 2 + 8 + 64 * 2);
+        assert!(data.ends_with("8bc070bedab741406f4b1eb65a72bee27894b689"));
+        let max = json!({"result": format!("0x{}", "f".repeat(64))});
+        assert_eq!(parse_uint_result_saturating(&max).unwrap(), u128::MAX);
+        let zero = json!({"result": format!("0x{}", "0".repeat(64))});
+        assert_eq!(parse_uint_result_saturating(&zero).unwrap(), 0);
+        assert!(parse_uint_result_saturating(&json!({"result": null})).is_err());
+    }
+
     /// 余额核对连到落后的节点（区块号倒退）：这一轮不用，不能拿旧余额覆盖
     #[test]
     fn balance_reads_from_a_lagging_node_are_skipped() {
@@ -5285,6 +5379,43 @@ token_b = "222"
             ..Default::default()
         };
         PredictRest::new(cfg, None).unwrap()
+    }
+
+    /// 授权额度走 eth_call：没授权是 0，“无限授权”按最大值算
+    #[tokio::test]
+    async fn allowance_is_read_over_rpc() {
+        static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        fn handler(_head: &str, body: &str) -> (u16, String) {
+            assert!(body.contains("0xdd62ed3e"), "{body}");
+            let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let word = if n == 0 {
+                "0".repeat(64)
+            } else {
+                "f".repeat(64)
+            };
+            (
+                200,
+                format!(r#"{{"jsonrpc":"2.0","id":1,"result":"0x{word}"}}"#),
+            )
+        }
+        let base = mock_http_full(handler).await;
+        let cfg = PredictConfig {
+            rpc_url: base,
+            api_key_env: "PREMATCH_TEST_NO_SUCH_KEY".into(),
+            ..Default::default()
+        };
+        let rest = PredictRest::new(cfg, None).unwrap();
+        let owner = [1u8; 20];
+        let spender = [2u8; 20];
+        let usdt = "0x55d398326f99059fF775485246999027B3197955";
+        assert_eq!(
+            rest.erc20_allowance(usdt, &owner, &spender).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            rest.erc20_allowance(usdt, &owner, &spender).await.unwrap(),
+            u128::MAX
+        );
     }
 
     /// 读接口撞了 429：之后的读请求等窗口重置再发，不接着撞
