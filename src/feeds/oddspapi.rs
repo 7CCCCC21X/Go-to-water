@@ -73,7 +73,22 @@ pub fn sport_id_for(sport: &str) -> Option<u32> {
         "mma" | "ufc" => 20,
         "boxing" => 21,
         "soccer" => 10,
-        _ => return None,
+        // The Odds API 的写法（basketball_nba、icehockey_nhl……）：按前缀认项目
+        _ => {
+            return [
+                ("basketball", 11),
+                ("tennis", 12),
+                ("baseball", 13),
+                ("americanfootball", 14),
+                ("icehockey", 15),
+                ("mma", 20),
+                ("boxing", 21),
+                ("soccer", 10),
+            ]
+            .into_iter()
+            .find(|(p, _)| s.starts_with(p))
+            .map(|(_, id)| id);
+        }
     };
     Some(id)
 }
@@ -174,7 +189,12 @@ pub struct Odd {
     pub price: Option<f64>,
     pub active: Option<bool>,
     pub market_active: Option<bool>,
+    /// OddsPapi 看到这次变化的时间（毫秒）：价格、限额、开关变了都会更新
     pub changed_at: Option<i64>,
+    /// 公司自己给的变价时间（毫秒），有的公司没有。`changedAt − bookmakerChangedAt` = OddsPapi 的观测延迟
+    pub bookmaker_changed_at: Option<i64>,
+    /// 这个价格最多接受多少注（公司给的才有）。交易所是最优一档的挂单量
+    pub limit: Option<f64>,
 }
 
 /// 一家公司在这场比赛上的状态。
@@ -440,10 +460,56 @@ pub struct BookResult {
     pub note: Option<String>,
     /// 这家的主客队和 OddsPapi 相反（已按官方说明对调）
     pub rotated: bool,
+    /// 各结果里最小的限额（公司给了才有）
+    pub limit: Option<f64>,
+    /// OddsPapi 看到变化比公司自己的变价时间晚多少（毫秒，取各结果里最大的）
+    pub delay_ms: Option<i64>,
 }
 
 fn ms_to_time(ms: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_millis_opt(ms).single()
+}
+
+/// 公司自己的变价时间比 OddsPapi 看到的时间早这么多以内才信（再早多半是公司的时钟不对）。
+const MAX_OBSERVE_DELAY_MS: i64 = 10 * 60 * 1000;
+
+/// 一家公司几条结果的时间。
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RowTimes {
+    /// 最近一次变价的时间（数据源监控用）：各结果里最早的那个（两边一起变价时就是变价那一刻；
+    /// 之后某一边只是限额变了，不算）。优先用公司自己的时间
+    changed: Option<DateTime<Utc>>,
+    /// OddsPapi 最后一次看到这个盘口有变化（价格、限额、开关）的时间：各结果里最晚的
+    observed: Option<DateTime<Utc>>,
+    delay_ms: Option<i64>,
+}
+
+fn row_times(rows: &[&Odd], now: DateTime<Utc>) -> RowTimes {
+    // 未来的时间不可信（时钟或数据异常）
+    let ok = |t: DateTime<Utc>| t <= now + Duration::seconds(60);
+    let mut changed: Option<DateTime<Utc>> = None;
+    let mut observed: Option<DateTime<Utc>> = None;
+    let mut delay_ms: Option<i64> = None;
+    for o in rows {
+        let Some(t1) = o.changed_at else { continue };
+        let book = o
+            .bookmaker_changed_at
+            .filter(|t0| (0..=MAX_OBSERVE_DELAY_MS).contains(&(t1 - t0)));
+        if let Some(t0) = book {
+            delay_ms = delay_ms.max(Some(t1 - t0));
+        }
+        if let Some(t) = ms_to_time(book.unwrap_or(t1)).filter(|t| ok(*t)) {
+            changed = Some(changed.map_or(t, |c| c.min(t)));
+        }
+        if let Some(t) = ms_to_time(t1).filter(|t| ok(*t)) {
+            observed = observed.max(Some(t));
+        }
+    }
+    RowTimes {
+        changed,
+        observed,
+        delay_ms,
+    }
 }
 
 /// 把一场比赛的赔率转成按 [A, B, (平)] 排好的各家报价，顺序同 `bookmakers`。
@@ -477,6 +543,8 @@ pub fn quotes_for(
             quote: None,
             note: None,
             rotated: false,
+            limit: None,
+            delay_ms: None,
         };
         let note = |r: &mut BookResult, s: &str| r.note = Some(s.to_string());
         if is_reference_book(&slug) {
@@ -513,7 +581,7 @@ pub fn quotes_for(
         r.rotated = meta.participants_rotated == Some(true);
         let want: Vec<i64> = [ids.one, ids.two].into_iter().chain(ids.draw).collect();
         let mut prices = Vec::with_capacity(want.len());
-        let mut changed: Option<i64> = None;
+        let mut rows_used: Vec<&Odd> = Vec::with_capacity(want.len());
         for oid in want {
             let row = rows
                 .values()
@@ -535,7 +603,7 @@ pub fn quotes_for(
                 break;
             };
             prices.push(p);
-            changed = changed.max(o.changed_at);
+            rows_used.push(o);
         }
         if r.note.is_some() {
             out.push(r);
@@ -549,16 +617,20 @@ pub fn quotes_for(
         let (pa, pb) = if a_is_p1 { (p1, p2) } else { (p2, p1) };
         let mut odds = vec![pa, pb];
         odds.extend(prices.get(2).copied());
-        // 未来的变价时间不可信（时钟或数据异常），不交给监控
-        let changed_at = changed
-            .and_then(ms_to_time)
-            .filter(|t| *t <= now + Duration::seconds(60));
+        let times = row_times(&rows_used, now);
+        r.limit = rows_used
+            .iter()
+            .map(|o| o.limit.filter(|l| l.is_finite() && *l >= 0.0))
+            .collect::<Option<Vec<f64>>>()
+            .and_then(|v| v.into_iter().reduce(f64::min));
+        r.delay_ms = times.delay_ms;
         r.quote = Some(BookQuote {
             bookmaker: slug,
             odds,
             as_of: now,
             source: SOURCE.into(),
-            changed_at,
+            changed_at: times.changed,
+            confirmed_at: times.observed,
         });
         out.push(r);
     }
@@ -637,15 +709,23 @@ impl Cache {
         }
     }
 
-    /// 先写临时文件再改名：写到一半断电也不会留下半个文件。
+    /// 先写临时文件再改名：写到一半断电也不会留下半个文件。临时文件名带进程号和序号：
+    /// `check --fetch` 和运行中的程序同时写时，不会写进同一个临时文件。
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".tmp");
+        tmp.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, text)
-            .and_then(|_| std::fs::rename(&tmp, path))
-            .map_err(|e| format!("写不了缓存文件 {}: {e}", path.display()))
+        let r = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path));
+        if r.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        r.map_err(|e| format!("写不了缓存文件 {}: {e}", path.display()))
     }
 }
 
@@ -679,7 +759,25 @@ impl Ledger {
         }
     }
 
+    /// 读最新的文件 → 改 → 写回，整个过程锁住（`<文件>.lock`）：两个进程同时记账时，
+    /// 后写的不会用自己手里的旧数把先写的覆盖掉。
     pub fn update(&mut self, f: impl FnOnce(&mut Cache)) {
+        let lock = self.path.as_ref().and_then(|p| {
+            let mut lp = p.as_os_str().to_owned();
+            lp.push(".lock");
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(PathBuf::from(lp))
+                .ok()?;
+            file.lock().ok()?;
+            Some(file)
+        });
+        if self.path.is_some() && lock.is_none() && !self.warned {
+            self.warned = true;
+            warn!("OddsPapi 缓存文件加不了锁，和 check --fetch 同时运行时计数可能少记");
+        }
         self.reload();
         f(&mut self.mem);
         if let Some(p) = &self.path
@@ -687,6 +785,8 @@ impl Ledger {
         {
             warn!("OddsPapi {e}（请求计数重启后会丢）");
         }
+        // 文件关闭时锁自动释放
+        drop(lock);
     }
 
     /// 本月已用的请求数。
@@ -737,17 +837,202 @@ pub fn tier_interval(
         .min()
 }
 
-/// 额度允许的最短间隔：本月剩下的次数（扣掉保留的）均摊到月底。用完了返回 None。
-pub fn budget_interval(cfg: &OddsPapiConfig, used: u32, now: DateTime<Utc>) -> Option<Duration> {
-    let left = i64::from(cfg.monthly_requests) - i64::from(cfg.reserve_requests) - i64::from(used);
-    if left < 1 {
-        return None;
+/// 本月能用于常规轮询的次数（扣掉保留的）。
+pub fn usable(cfg: &OddsPapiConfig) -> u32 {
+    cfg.monthly_requests.saturating_sub(cfg.reserve_requests)
+}
+
+/// 这个月的起止（UTC）：额度按自然月算。
+fn month_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = Utc
+        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+        .single()
+        .expect("合法日期");
+    (start, super::odds_api::month_end(now))
+}
+
+/// 月初就能用的次数：可用额度的十分之一（至少 5 次）。
+pub fn burst(cfg: &OddsPapiConfig) -> f64 {
+    let u = f64::from(usable(cfg));
+    (u * 0.1).max(5.0).min(u)
+}
+
+/// 每秒攒下的次数：可用额度按整个月平均。
+fn accrual_per_sec(cfg: &OddsPapiConfig, now: DateTime<Utc>) -> f64 {
+    let (s, e) = month_bounds(now);
+    f64::from(usable(cfg)) / (e - s).num_seconds().max(1) as f64
+}
+
+/// 现在还能花的次数：额度随时间平均攒下来（月初先给一份 [`burst`]），**没用完的留着以后用**。
+/// 以前按“剩下的次数 / 剩下的时间”均摊，没有比赛的日子省下来的额度永远用不上，
+/// 比赛当天仍然只能按平均的慢节奏拉。
+pub fn tokens(cfg: &OddsPapiConfig, used: u32, now: DateTime<Utc>) -> f64 {
+    let (s, e) = month_bounds(now);
+    let frac = (now - s).num_seconds() as f64 / (e - s).num_seconds().max(1) as f64;
+    let u = f64::from(usable(cfg));
+    (u * frac.clamp(0.0, 1.0) + burst(cfg)).min(u) - f64::from(used)
+}
+
+/// 单独一场比赛从开始拉到开赛，按档位一共要拉多少次（同时进行的几场共用请求，所以几场
+/// 加起来是上限）。`open_before` = 开赛前多久开始报价。
+pub fn per_match_requests(tiers: &[PollTier], open_before: Duration) -> f64 {
+    let span = open_before + Duration::minutes(POLL_LEAD_MINS);
+    let mut points: Vec<Duration> = tiers
+        .iter()
+        .map(|t| t.within)
+        .filter(|w| *w > Duration::zero() && *w < span)
+        .collect();
+    points.push(span);
+    points.sort();
+    points.dedup();
+    let mut total = 0.0;
+    let mut lo = Duration::zero();
+    for hi in points {
+        // 距开赛 (lo, hi] 这一段：within ≥ hi 的档位都适用，取最密的
+        if let Some(every) = tiers
+            .iter()
+            .filter(|t| t.within >= hi)
+            .map(|t| t.every)
+            .min()
+        {
+            total += (hi - lo).num_seconds() as f64 / every.num_seconds().max(1) as f64;
+        }
+        lo = hi;
     }
-    let secs_left = (super::odds_api::month_end(now) - now)
-        .num_seconds()
-        .max(60) as f64;
-    let even = Duration::seconds((secs_left / left as f64).ceil() as i64);
-    Some(even.max(cfg.min_interval))
+    total
+}
+
+/// 一场要拉赔率的比赛：开赛时间，以及从什么时候开始拉（报价开放前半小时）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slot {
+    pub start: DateTime<Utc>,
+    pub poll_from: DateTime<Utc>,
+}
+
+impl Slot {
+    fn pollable(&self, tiers: &[PollTier], now: DateTime<Utc>) -> bool {
+        now >= self.poll_from && tier_interval(tiers, self.start, now).is_some()
+    }
+}
+
+/// 下一次拉取的安排。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pace {
+    /// 最早什么时候拉
+    pub at: DateTime<Utc>,
+    /// 按现在的额度，两次拉取的间隔
+    pub interval: Duration,
+    /// 现在能花的次数（已经扣掉留给之后开赛前的）
+    pub spare: f64,
+    /// 正在某场比赛开赛前最密的那一档里
+    pub near_start: bool,
+    /// 额度最早什么时候够拉一次（不看间隔）；失败重试也不能早于它
+    pub ready: DateTime<Utc>,
+}
+
+/// 轮询节奏：按档位（离开赛越近越密）和额度决定下一次什么时候拉。
+///
+/// - 额度随时间攒（[`tokens`]），没比赛时省下的留到有比赛时用；
+/// - 先给之后各场比赛开赛前最密的那一档（默认 2 小时内每 3 分钟）留够次数（扣掉到那时还能攒的），
+///   剩下的才给离开赛还远的时候用：额度紧时宁可远期拉得慢，也不让开赛前那段没得拉；
+/// - 额度不够按档位拉时，把间隔拉长、平均摊到这一段，不会前面拉得勤、后面断粮；
+/// - `forced`（参考市场先动了，请求提前刷新）：只要有富余，过了最小间隔就拉。
+///
+/// 没有要拉的比赛（都还没到开始拉的时候、或者都开赛了）返回 None。
+pub fn pace(
+    cfg: &OddsPapiConfig,
+    used: u32,
+    now: DateTime<Utc>,
+    last: Option<DateTime<Utc>>,
+    slots: &[Slot],
+    forced: bool,
+) -> Option<Pace> {
+    let desired = slots
+        .iter()
+        .filter(|s| s.pollable(&cfg.tiers, now))
+        .filter_map(|s| tier_interval(&cfg.tiers, s.start, now))
+        .min()?;
+    let (_, month_end) = month_bounds(now);
+    let rate = accrual_per_sec(cfg, now);
+    let tokens = tokens(cfg, used, now);
+    // 最密的一档（间隔最短）
+    let fast = cfg
+        .tiers
+        .iter()
+        .min_by_key(|t| (t.every, std::cmp::Reverse(t.within)))
+        .expect("有比赛可拉说明至少有一档");
+    // 各场开赛前最密那一档的时间段，合并重叠的
+    let mut windows: Vec<(DateTime<Utc>, DateTime<Utc>)> = slots
+        .iter()
+        .filter(|s| s.start > now)
+        .map(|s| ((s.start - fast.within).max(s.poll_from), s.start))
+        .filter(|(a, b)| a < b)
+        .collect();
+    windows.sort();
+    let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    for (a, b) in windows {
+        match merged.last_mut() {
+            Some((_, end)) if a <= *end => *end = (*end).max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    let every = fast.every.num_seconds().max(1) as f64;
+    let current = merged.iter().find(|(a, b)| *a <= now && now < *b).copied();
+    // 之后（还没开始的）各段要用的次数，扣掉到那一段结束时还能攒的：留着不动
+    let mut reserve: f64 = 0.0;
+    let mut need: f64 = 0.0;
+    for (a, b) in merged.iter().filter(|(a, _)| *a > now && *a < month_end) {
+        let end = (*b).min(month_end);
+        need += (end - *a).num_seconds() as f64 / every;
+        reserve = reserve.max(need - rate * (end - now).num_seconds() as f64);
+    }
+    let spare = tokens - reserve;
+    let mut interval = match current {
+        // 正在开赛前最密的一档：够就按档位，不够就把剩下的次数摊到这一段
+        Some((_, b)) => {
+            let left = (b - now).num_seconds() as f64;
+            if spare >= left / every || spare < 1.0 {
+                desired
+            } else {
+                Duration::seconds((left / spare).ceil() as i64).max(desired)
+            }
+        }
+        // 离开赛还远：到下一段最密的档位开始之前，能花的次数够不够按档位拉
+        None => {
+            let until = merged
+                .iter()
+                .find(|(a, _)| *a > now)
+                .map_or(month_end, |(a, _)| *a)
+                .min(month_end);
+            let span = (until - now).num_seconds().max(1) as f64;
+            let capacity = spare + rate * span;
+            let wanted = span / desired.num_seconds().max(1) as f64;
+            if capacity >= wanted || capacity < 1.0 {
+                desired
+            } else {
+                Duration::seconds((span / capacity).ceil() as i64).max(desired)
+            }
+        }
+    };
+    if forced {
+        interval = cfg.min_interval;
+    }
+    interval = interval.max(cfg.min_interval);
+    let ready = if spare < 1.0 {
+        // 现在没有富余：等攒够一次
+        let wait = ((1.0 - spare) / rate.max(1e-12)).ceil();
+        (now + Duration::seconds(wait.min(40.0 * 86_400.0) as i64)).min(month_end.max(now))
+    } else {
+        now
+    };
+    let at = last.map_or(now, |l| l + interval).max(ready);
+    Some(Pace {
+        at,
+        interval,
+        spare,
+        near_start: current.is_some(),
+        ready,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -762,6 +1047,8 @@ pub enum ApiError {
     Forbidden(String),
     /// 429：等这么久再试
     RateLimited(Duration),
+    /// 本月能用的次数用完了（没发出去）
+    Budget,
     Other(String),
 }
 
@@ -771,6 +1058,7 @@ impl std::fmt::Display for ApiError {
             ApiError::BadKey(c) => write!(f, "key 无效（{c}）"),
             ApiError::Forbidden(c) => write!(f, "没有权限（{c}），套餐可能不含这个接口"),
             ApiError::RateLimited(d) => write!(f, "被限流，{} 秒后再试", d.num_seconds()),
+            ApiError::Budget => write!(f, "本月的请求次数用完了"),
             ApiError::Other(e) => write!(f, "{e}"),
         }
     }
@@ -881,11 +1169,18 @@ pub struct Session<'a> {
     pub no_outcomes: &'a mut HashMap<String, String>,
     /// 这一轮发了几个请求
     pub requests: u32,
+    /// 本月最多用到这么多次（轮询：扣掉保留的；`check --fetch`：整个套餐）。每个请求发出前
+    /// 都核对：一轮里要查目录、找比赛、拉赔率好几个请求，以前只在一轮开始前看一次，会用穿保留额度
+    pub limit: u32,
 }
 
 impl Session<'_> {
     async fn get(&mut self, path: &str, query: &[(&str, String)]) -> Result<String, ApiError> {
-        self.ledger.count_request(Utc::now());
+        let now = Utc::now();
+        if self.ledger.used(now) >= self.limit {
+            return Err(ApiError::Budget);
+        }
+        self.ledger.count_request(now);
         self.requests += 1;
         self.client.get(path, query).await
     }
@@ -949,6 +1244,15 @@ impl Session<'_> {
 
     /// 这些比赛的主盘赔率（每 100 场一个请求）。
     pub async fn odds(&mut self, fixture_ids: &[String]) -> Result<Vec<Fixture>, ApiError> {
+        let mut out = Vec::new();
+        for chunk in fixture_ids.chunks(MAX_FIXTURES_PER_CALL) {
+            out.extend(self.odds_chunk(chunk).await?);
+        }
+        Ok(out)
+    }
+
+    /// 一个请求：最多 100 场的主盘赔率。
+    pub async fn odds_chunk(&mut self, fixture_ids: &[String]) -> Result<Vec<Fixture>, ApiError> {
         let books = self
             .cfg
             .bookmakers
@@ -957,20 +1261,14 @@ impl Session<'_> {
             .filter(|b| !b.is_empty() && !is_reference_book(b))
             .collect::<Vec<_>>()
             .join(",");
-        let mut out = Vec::new();
-        for chunk in fixture_ids.chunks(MAX_FIXTURES_PER_CALL) {
-            let text = self
-                .get(
-                    "/fixtures/odds/main",
-                    &[
-                        ("fixtureIds", chunk.join(",")),
-                        ("bookmakers", books.clone()),
-                    ],
-                )
-                .await?;
-            out.extend(parse_fixtures(&text).map_err(ApiError::Other)?);
-        }
-        Ok(out)
+        let ids = &fixture_ids[..fixture_ids.len().min(MAX_FIXTURES_PER_CALL)];
+        let text = self
+            .get(
+                "/fixtures/odds/main",
+                &[("fixtureIds", ids.join(",")), ("bookmakers", books)],
+            )
+            .await?;
+        parse_fixtures(&text).map_err(ApiError::Other)
     }
 }
 
@@ -985,7 +1283,12 @@ pub struct OddsPapiMarket {
     pub target: OddsPapiTarget,
     /// 配置里的开赛时间
     pub start: DateTime<Utc>,
+    /// 开赛前多久开始报价（时间表的 `open_before`）。再早半小时开始拉，更早拉了也用不上
+    pub open_before: Duration,
 }
+
+/// 报价开放前多久开始拉赔率（第一次要找比赛、等赔率到位）。
+pub const POLL_LEAD_MINS: i64 = 30;
 
 /// 一场比赛的轮询状态。
 struct Tracked {
@@ -1044,8 +1347,15 @@ impl Tracked {
         self.m.target.names.len() == 3
     }
 
+    fn slot(&self) -> Slot {
+        Slot {
+            start: self.start,
+            poll_from: self.start - self.m.open_before - Duration::minutes(POLL_LEAD_MINS),
+        }
+    }
+
     fn pollable(&self, tiers: &[PollTier], now: DateTime<Utc>) -> bool {
-        !self.done && tier_interval(tiers, self.start, now).is_some()
+        !self.done && self.slot().pollable(tiers, now)
     }
 }
 
@@ -1180,132 +1490,173 @@ async fn poll_once(
         .copied()
         .filter(|i| ids_of.contains_key(i) && ms[*i].fixture.is_some())
         .collect();
-    let mut fixture_ids: Vec<String> = with_fx
-        .iter()
-        .filter_map(|&i| ms[i].fixture.clone())
-        .collect();
-    fixture_ids.sort();
-    fixture_ids.dedup();
-    if fixture_ids.is_empty() {
-        return Ok(0);
-    }
-    let fixtures = sess.odds(&fixture_ids).await?;
-    let got = Utc::now();
-    let by_id: HashMap<&str, &Fixture> = fixtures
-        .iter()
-        .map(|f| (f.fixture_id.as_str(), f))
-        .collect();
-    let mut sent = 0;
-    for i in with_fx {
-        let ids = ids_of[&i];
-        let t = &mut ms[i];
-        let fid = t.fixture.clone().expect("上面筛过");
-        let Some(fx) = by_id.get(fid.as_str()).copied() else {
-            miss(t, cfg, sess.ledger, ev_tx);
-            continue;
-        };
-        match fx.status_id() {
-            Some(3 | 4) => {
-                let reissued = fx
-                    .reissued_fixture_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != fid);
-                match reissued {
-                    Some(new) if !t.pinned() => {
-                        info!(market = %t.m.id, old = %fid, new = %new, "OddsPapi：这场比赛换了新的 id，改用新的");
-                        t.fixture = Some(new.to_string());
-                        let (id, cached) = (
-                            t.m.id.clone(),
-                            CachedFixture {
-                                fixture_id: new.to_string(),
-                                key: t.key.clone(),
-                            },
-                        );
-                        sess.ledger.update(|c| {
-                            c.fixtures.insert(id, cached);
-                        });
-                    }
-                    _ => {
-                        lose(t, "OddsPapi 显示这场比赛已取消（或撤下）".into(), ev_tx);
-                        if t.pinned() {
-                            // 配置里写死的比赛 id 不会自己变：不再拉它（每次都花额度），改配置后重启
-                            t.done = true;
-                        } else {
-                            forget_fixture(t, sess.ledger);
-                        }
-                    }
-                }
-                continue;
-            }
-            Some(1 | 2) => {
-                if let Some(start) = fx.start() {
-                    let _ = ev_tx.send(Event::StartTime {
-                        market: t.m.id.clone(),
-                        source: SOURCE.into(),
-                        start,
-                    });
-                }
-                lose(t, "OddsPapi 显示比赛已经开始（或结束）".into(), ev_tx);
-                t.done = true;
-                continue;
-            }
-            _ => {}
-        }
-        let Some(a_is_p1) = fx
-            .participants
-            .as_ref()
-            .and_then(|p| orientation(p, &t.m.target.names[0], &t.m.target.names[1]))
-        else {
-            lose(
-                t,
-                format!(
-                    "OddsPapi 比赛 {fid} 的队名（{}）和配置（{} / {}）对不上",
-                    fx.names(),
-                    t.a(),
-                    t.b()
-                ),
-                ev_tx,
-            );
-            forget_fixture(t, sess.ledger);
-            continue;
-        };
-        if let Some(start) = fx.start() {
-            if start != t.start {
-                info!(market = %t.m.id, "OddsPapi 开赛时间 {start}（之前 {}）", t.start);
-                t.start = start;
-            }
-            let _ = ev_tx.send(Event::StartTime {
-                market: t.m.id.clone(),
-                source: SOURCE.into(),
-                start,
-            });
-        }
-        let results = quotes_for(fx, &ids, a_is_p1, &cfg.bookmakers, got);
-        for r in &results {
-            if let Some(n) = &r.note {
-                debug!(market = %t.m.id, bookmaker = %r.bookmaker, "OddsPapi 不用这家：{n}");
-            }
-        }
-        let quotes: Vec<BookQuote> = results.into_iter().filter_map(|r| r.quote).collect();
-        if quotes.is_empty() && !t.empty {
-            warn!(market = %t.m.id, "OddsPapi 上这场暂时没有可用的公司报价（停盘、断线或没开盘），清掉旧报价");
-        }
-        t.empty = quotes.is_empty();
-        if t.lost {
-            info!(market = %t.m.id, "OddsPapi 恢复：重新拿到这场的赔率");
-        }
-        t.lost = false;
-        t.misses = 0;
-        // 完整快照：不在里面的公司（停盘、断线）由引擎移除
-        let _ = ev_tx.send(Event::Odds {
-            market: t.m.id.clone(),
-            source: SOURCE.into(),
-            quotes,
-        });
-        sent += 1;
+    let (mut sent, reissued) = deliver(sess, ms, &with_fx, &ids_of, ev_tx).await?;
+    // 比赛换了新 id：这一轮就把新比赛的赔率拉回来（多花一次请求），不用等下一轮（可能几十分钟后）
+    if !reissued.is_empty() {
+        sent += deliver(sess, ms, &reissued, &ids_of, ev_tx).await?.0;
     }
     Ok(sent)
+}
+
+/// 处理一场比赛在赔率响应里的结果。
+enum Applied {
+    Sent,
+    /// 换了新的比赛 id，还没拉到新比赛的赔率
+    Reissued,
+    Nothing,
+}
+
+/// 拉这些比赛的赔率（每 100 场一个请求）并发给引擎。一批处理完再拉下一批：后面的请求失败，
+/// 前面已经花了额度拉回来的不会丢。返回发出赔率的场数和换了新 id 的比赛。
+async fn deliver(
+    sess: &mut Session<'_>,
+    ms: &mut [Tracked],
+    idx: &[usize],
+    ids_of: &HashMap<usize, OutcomeIds>,
+    ev_tx: &UnboundedSender<Event>,
+) -> Result<(usize, Vec<usize>), ApiError> {
+    let mut fixture_ids: Vec<String> = idx.iter().filter_map(|&i| ms[i].fixture.clone()).collect();
+    fixture_ids.sort();
+    fixture_ids.dedup();
+    let mut sent = 0;
+    let mut reissued = Vec::new();
+    for chunk in fixture_ids.chunks(MAX_FIXTURES_PER_CALL) {
+        let fixtures = sess.odds_chunk(chunk).await?;
+        let got = Utc::now();
+        let by_id: HashMap<&str, &Fixture> = fixtures
+            .iter()
+            .map(|f| (f.fixture_id.as_str(), f))
+            .collect();
+        for &i in idx {
+            let Some(fid) = ms[i].fixture.clone().filter(|f| chunk.contains(f)) else {
+                continue;
+            };
+            let fx = by_id.get(fid.as_str()).copied();
+            match apply_fixture(sess, &mut ms[i], &fid, fx, ids_of[&i], ev_tx, got) {
+                Applied::Sent => sent += 1,
+                Applied::Reissued => reissued.push(i),
+                Applied::Nothing => {}
+            }
+        }
+    }
+    Ok((sent, reissued))
+}
+
+fn apply_fixture(
+    sess: &mut Session<'_>,
+    t: &mut Tracked,
+    fid: &str,
+    fx: Option<&Fixture>,
+    ids: OutcomeIds,
+    ev_tx: &UnboundedSender<Event>,
+    got: DateTime<Utc>,
+) -> Applied {
+    let cfg = sess.cfg;
+    let Some(fx) = fx else {
+        miss(t, cfg, sess.ledger, ev_tx);
+        return Applied::Nothing;
+    };
+    match fx.status_id() {
+        Some(3 | 4) => {
+            let reissued = fx
+                .reissued_fixture_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != fid);
+            return match reissued {
+                Some(new) if !t.pinned() => {
+                    info!(market = %t.m.id, old = %fid, new = %new, "OddsPapi：这场比赛换了新的 id，改用新的");
+                    t.fixture = Some(new.to_string());
+                    let (id, cached) = (
+                        t.m.id.clone(),
+                        CachedFixture {
+                            fixture_id: new.to_string(),
+                            key: t.key.clone(),
+                        },
+                    );
+                    sess.ledger.update(|c| {
+                        c.fixtures.insert(id, cached);
+                    });
+                    Applied::Reissued
+                }
+                _ => {
+                    lose(t, "OddsPapi 显示这场比赛已取消（或撤下）".into(), ev_tx);
+                    if t.pinned() {
+                        // 配置里写死的比赛 id 不会自己变：不再拉它（每次都花额度），改配置后重启
+                        t.done = true;
+                    } else {
+                        forget_fixture(t, sess.ledger);
+                    }
+                    Applied::Nothing
+                }
+            };
+        }
+        Some(1 | 2) => {
+            if let Some(start) = fx.start() {
+                let _ = ev_tx.send(Event::StartTime {
+                    market: t.m.id.clone(),
+                    source: SOURCE.into(),
+                    start,
+                });
+            }
+            lose(t, "OddsPapi 显示比赛已经开始（或结束）".into(), ev_tx);
+            t.done = true;
+            return Applied::Nothing;
+        }
+        _ => {}
+    }
+    let Some(a_is_p1) = fx
+        .participants
+        .as_ref()
+        .and_then(|p| orientation(p, &t.m.target.names[0], &t.m.target.names[1]))
+    else {
+        lose(
+            t,
+            format!(
+                "OddsPapi 比赛 {fid} 的队名（{}）和配置（{} / {}）对不上",
+                fx.names(),
+                t.a(),
+                t.b()
+            ),
+            ev_tx,
+        );
+        forget_fixture(t, sess.ledger);
+        return Applied::Nothing;
+    };
+    if let Some(start) = fx.start() {
+        if start != t.start {
+            info!(market = %t.m.id, "OddsPapi 开赛时间 {start}（之前 {}）", t.start);
+            t.start = start;
+        }
+        let _ = ev_tx.send(Event::StartTime {
+            market: t.m.id.clone(),
+            source: SOURCE.into(),
+            start,
+        });
+    }
+    let results = quotes_for(fx, &ids, a_is_p1, &cfg.bookmakers, got);
+    for r in &results {
+        if let Some(n) = &r.note {
+            debug!(market = %t.m.id, bookmaker = %r.bookmaker, "OddsPapi 不用这家：{n}");
+        }
+    }
+    let quotes: Vec<BookQuote> = results.into_iter().filter_map(|r| r.quote).collect();
+    if quotes.is_empty() && !t.empty {
+        warn!(market = %t.m.id, "OddsPapi 上这场暂时没有可用的公司报价（停盘、断线或没开盘），清掉旧报价");
+    }
+    t.empty = quotes.is_empty();
+    if t.lost {
+        info!(market = %t.m.id, "OddsPapi 恢复：重新拿到这场的赔率");
+    }
+    t.lost = false;
+    t.misses = 0;
+    // 完整快照：不在里面的公司（停盘、断线）由引擎移除
+    let _ = ev_tx.send(Event::Odds {
+        market: t.m.id.clone(),
+        source: SOURCE.into(),
+        quotes,
+    });
+    Applied::Sent
 }
 
 /// 睡到 `deadline`；期间有这些市场要求提前刷新就提前醒（返回 true）。
@@ -1374,6 +1725,9 @@ pub async fn run_with(
         .map(|m| Tracked::new(m, ledger.cache()))
         .collect();
     let mut no_outcomes: HashMap<String, String> = HashMap::new();
+    let slots = |ms: &[Tracked]| -> Vec<Slot> {
+        ms.iter().filter(|t| !t.done).map(Tracked::slot).collect()
+    };
     {
         let now = Utc::now();
         let used = ledger.used(now);
@@ -1382,17 +1736,11 @@ pub async fn run_with(
             used,
             monthly = cfg.monthly_requests,
             cache = %ledger.path().map_or("（只在内存里）".into(), |p| p.display().to_string()),
-            "OddsPapi 已启动，本月已用 {used}/{} 次；按剩余额度最快每 {}拉一次",
+            "OddsPapi 已启动，本月已用 {used}/{} 次，现在可用约 {:.0} 次",
             cfg.monthly_requests,
-            budget_interval(&cfg, used, now).map_or("（已用完）".into(), human)
+            tokens(&cfg, used, now).max(0.0)
         );
     }
-    let max_within = cfg
-        .tiers
-        .iter()
-        .map(|t| t.within)
-        .max()
-        .unwrap_or(Duration::hours(48));
     let mut last_fetch: Option<DateTime<Utc>> = None;
     let mut retry_at: Option<DateTime<Utc>> = None;
     let mut fail_streak: u32 = 0;
@@ -1400,6 +1748,7 @@ pub async fn run_with(
     let mut rate_backoff = Duration::seconds(30);
     let mut forced = false;
     let mut out_warned: Option<String> = None;
+    let mut last_interval: Option<Duration> = None;
     loop {
         let now = Utc::now();
         if refresh.take().iter().any(|id| ours.contains(id)) {
@@ -1412,26 +1761,8 @@ pub async fn run_with(
             }
             paused_until = None;
         }
-        let desired = ms
-            .iter()
-            .filter(|t| t.pollable(&cfg.tiers, now))
-            .filter_map(|t| tier_interval(&cfg.tiers, t.start, now))
-            .min();
-        let Some(desired) = desired else {
-            // 现在没有要拉的比赛：睡到最近一场进入轮询档位（最多 10 分钟醒一次看看）
-            forced = false;
-            let next = ms
-                .iter()
-                .filter(|t| !t.done && t.start > now)
-                .map(|t| t.start - max_within)
-                .min()
-                .unwrap_or(now + Duration::minutes(10))
-                .clamp(now + Duration::seconds(1), now + Duration::minutes(10));
-            sleep_or_refresh(next, &refresh, &ours).await;
-            continue;
-        };
         let used = ledger.used(now);
-        let Some(budget) = budget_interval(&cfg, used, now) else {
+        if used >= usable(&cfg) {
             let month = month_key(now);
             if out_warned.as_deref() != Some(month.as_str()) {
                 out_warned = Some(month);
@@ -1443,9 +1774,34 @@ pub async fn run_with(
             forced = false;
             tokio::time::sleep(std::time::Duration::from_secs(600)).await;
             continue;
+        }
+        let Some(plan) = pace(&cfg, used, now, last_fetch, &slots(&ms), forced) else {
+            // 现在没有要拉的比赛：睡到最近一场开始拉（最多 10 分钟醒一次看看）
+            forced = false;
+            let next = slots(&ms)
+                .iter()
+                .filter(|s| s.start > now)
+                .map(|s| s.poll_from)
+                .min()
+                .unwrap_or(now + Duration::minutes(10))
+                .clamp(now + Duration::seconds(1), now + Duration::minutes(10));
+            sleep_or_refresh(next, &refresh, &ours).await;
+            continue;
         };
-        let interval = if forced { budget } else { desired.max(budget) };
-        let due = retry_at.unwrap_or_else(|| last_fetch.map_or(now, |t| t + interval));
+        if last_interval != Some(plan.interval) {
+            last_interval = Some(plan.interval);
+            info!(
+                spare = plan.spare,
+                near_start = plan.near_start,
+                "OddsPapi 现在每 {}拉一次（本月已用 {used}/{} 次，富余约 {:.0} 次）",
+                human(plan.interval),
+                cfg.monthly_requests,
+                plan.spare.max(0.0)
+            );
+        }
+        let interval = plan.interval;
+        // 失败后按退避重试（不用等满间隔），但额度不够时也得等
+        let due = retry_at.map_or(plan.at, |r| r.max(plan.ready));
         if due > now {
             if sleep_or_refresh(due, &refresh, &ours).await {
                 forced = true;
@@ -1459,6 +1815,7 @@ pub async fn run_with(
             ledger: &mut ledger,
             no_outcomes: &mut no_outcomes,
             requests: 0,
+            limit: usable(&cfg),
         };
         let result = poll_once(&mut sess, &mut ms, &ev_tx, now).await;
         let requests = sess.requests;
@@ -1469,13 +1826,10 @@ pub async fn run_with(
                 fail_streak = 0;
                 rate_backoff = Duration::seconds(30);
                 let used = ledger.used(Utc::now());
-                let next = budget_interval(&cfg, used, Utc::now())
-                    .map(|b| desired.max(b))
-                    .unwrap_or(desired);
                 info!(
                     "OddsPapi 已刷新 {n} 场（这轮 {requests} 次请求，本月已用 {used}/{}），下次约 {}后",
                     cfg.monthly_requests,
-                    human(next)
+                    human(interval)
                 );
             }
             Err(ApiError::BadKey(code)) => {
@@ -1488,6 +1842,11 @@ pub async fn run_with(
             Err(ApiError::Forbidden(code)) => {
                 error!("OddsPapi 拒绝访问（{code}）：套餐可能不含这个接口或这些公司，1 小时后再试");
                 paused_until = Some(Utc::now() + Duration::hours(1));
+            }
+            Err(ApiError::Budget) => {
+                // 一轮里的请求把可用次数用完了：回到循环顶上按“已用完”处理
+                last_fetch = Some(now);
+                retry_at = None;
             }
             Err(ApiError::RateLimited(wait)) => {
                 let wait = wait.max(rate_backoff);
@@ -1563,6 +1922,8 @@ pub async fn check(
         ledger: &mut ledger,
         no_outcomes: &mut no_outcomes,
         requests: 0,
+        // 核对时可以用保留的那部分（保留就是为了这个）
+        limit: cfg.monthly_requests,
     };
     let result = check_inner(&mut sess, markets, now, &mut report).await;
     report.requests = sess.requests;
@@ -1772,6 +2133,9 @@ mod tests {
         assert_eq!(sport_id_for("lol"), Some(18));
         assert_eq!(sport_id_for("valorant"), Some(61));
         assert_eq!(sport_id_for("nba"), Some(11));
+        assert_eq!(sport_id_for("basketball_nba"), Some(11));
+        assert_eq!(sport_id_for("icehockey_nhl"), Some(15));
+        assert_eq!(sport_id_for("soccer_epl"), Some(10));
         assert_eq!(sport_id_for("curling"), None);
         assert!(is_esport(17) && is_esport(61) && is_esport(83));
         assert!(!is_esport(11) && !is_esport(10));
@@ -1837,10 +2201,18 @@ mod tests {
         let q = r[0].quote.as_ref().unwrap();
         assert_eq!(q.odds, vec![4.35, 1.243]);
         assert_eq!(q.as_of, now, "报价时间用拉取时间");
+        // 变价时间优先用公司自己的（pinnacle 给了 bookmakerChangedAt，比 OddsPapi 看到早 261 毫秒）
         assert_eq!(
             q.changed_at,
+            Utc.timestamp_millis_opt(1_792_445_529_003).single()
+        );
+        // “最后一次看到”用 OddsPapi 的时间
+        assert_eq!(
+            q.confirmed_at,
             Utc.timestamp_millis_opt(1_792_445_529_264).single()
         );
+        assert_eq!(r[0].delay_ms, Some(261));
+        assert_eq!(r[0].limit, None, "142 那一边没给限额");
         assert_eq!(q.source, SOURCE);
         // 列表接口里没有 odds / bookmakers 字段，或者是 null，也要能解析
         let bare = json!([{"fixtureId": "id1", "odds": null, "bookmakers": null},
@@ -2083,27 +2455,171 @@ mod tests {
         let r = quotes_for(&fx, &ids, false, &books(&["pinnacle"]), now);
         let q = r[0].quote.as_ref().unwrap();
         assert_eq!(q.odds, vec![3.6, 2.1, 3.4], "[A, B, 平]，球员盘不算");
-        assert_eq!(q.changed_at, None, "未来的变价时间不可信");
+        // 未来的变价时间不可信：那一条不算，用其余的
+        let past = Utc.timestamp_millis_opt(1_797_000_000_000).single();
+        assert_eq!(q.changed_at, past);
+        assert_eq!(q.confirmed_at, past);
     }
 
     #[test]
-    fn budget_spreads_the_monthly_requests_and_stops_at_the_reserve() {
+    fn row_times_prefer_the_bookmakers_own_clock_when_plausible() {
+        let now = t("2026-12-16T10:00:00Z");
+        let ms = |s: &str| t(s).timestamp_millis();
+        let odd = |t1: &str, t0: Option<&str>, limit: Option<f64>| Odd {
+            changed_at: Some(ms(t1)),
+            bookmaker_changed_at: t0.map(ms),
+            limit,
+            ..Default::default()
+        };
+        // 两边在 09:00 一起变价（公司时间 08:59:58），之后 09:30 只是一边的限额变了
+        let a = odd(
+            "2026-12-16T09:00:00Z",
+            Some("2026-12-16T08:59:58Z"),
+            Some(500.0),
+        );
+        let b = odd("2026-12-16T09:30:00Z", None, Some(800.0));
+        let rt = row_times(&[&a, &b], now);
+        assert_eq!(rt.changed, Some(t("2026-12-16T08:59:58Z")));
+        assert_eq!(rt.observed, Some(t("2026-12-16T09:30:00Z")));
+        assert_eq!(rt.delay_ms, Some(2000));
+        // 公司时间比 OddsPapi 晚（时钟不对）或早太多：不信，用 OddsPapi 的
+        let late = odd("2026-12-16T09:00:00Z", Some("2026-12-16T09:00:05Z"), None);
+        let early = odd("2026-12-16T09:00:00Z", Some("2026-12-16T08:40:00Z"), None);
+        for o in [&late, &early] {
+            let rt = row_times(&[o], now);
+            assert_eq!(rt.changed, Some(t("2026-12-16T09:00:00Z")));
+            assert_eq!(rt.delay_ms, None);
+        }
+        // 未来的时间不要
+        let future = odd("2026-12-16T11:00:00Z", None, None);
+        let rt = row_times(&[&future], now);
+        assert_eq!((rt.changed, rt.observed), (None, None));
+    }
+
+    fn slot(start: &str) -> Slot {
+        let start = t(start);
+        Slot {
+            start,
+            poll_from: start - Duration::hours(36) - Duration::minutes(30),
+        }
+    }
+
+    #[test]
+    fn one_match_needs_about_144_requests_with_the_default_tiers() {
+        let cfg = OddsPapiConfig::default();
+        // 电竞：开赛前 36 小时开始报价、再早半小时开始拉：34.5 小时每 20 分钟 + 最后 2 小时每 3 分钟
+        let n = per_match_requests(&cfg.tiers, Duration::hours(36));
+        assert!((n - (34.5 * 3.0 + 40.0)).abs() < 1e-9, "{n}");
+        // 报价开放比所有档位都早：档位外的时间不拉
+        let n = per_match_requests(&cfg.tiers, Duration::hours(60));
+        assert!((n - (46.0 * 3.0 + 40.0)).abs() < 1e-9, "{n}");
+    }
+
+    #[test]
+    fn tokens_accrue_over_the_month_and_unused_ones_carry_over() {
+        let cfg = OddsPapiConfig::default();
+        assert_eq!(usable(&cfg), 240);
+        assert_eq!(burst(&cfg), 24.0, "月初先给十分之一");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(close(tokens(&cfg, 0, t("2026-12-01T00:00:00Z")), 24.0));
+        // 月中：一半额度 + 月初那份，减掉用了的
+        assert!(close(
+            tokens(&cfg, 6, t("2026-12-16T12:00:00Z")),
+            120.0 + 24.0 - 6.0
+        ));
+        // 不会超过整月的可用额度
+        assert!(close(tokens(&cfg, 0, t("2026-12-31T23:59:59Z")), 240.0));
+        assert!(tokens(&cfg, 240, t("2026-12-31T23:59:59Z")) < 1.0);
+    }
+
+    /// 免费版月中：前半个月几乎没用，攒下的额度够这场比赛按档位拉（以前按剩余时间均摊只能 3 小时一次）
+    #[test]
+    fn saved_requests_let_a_match_poll_at_its_tiers() {
+        let cfg = OddsPapiConfig::default();
+        let now = t("2026-12-16T12:00:00Z");
+        let slots = [slot("2026-12-17T18:00:00Z")];
+        let p = pace(&cfg, 6, now, None, &slots, false).unwrap();
+        assert_eq!(p.interval, Duration::minutes(20));
+        assert_eq!(p.at, now);
+        assert!(!p.near_start);
+        // 开赛前 2 小时那段（40 次）已经先留出来了
+        assert!(p.spare > 100.0 && p.spare < 110.0, "{}", p.spare);
+        // 进入开赛前 2 小时：每 3 分钟
+        let near = t("2026-12-17T17:00:00Z");
+        let p = pace(
+            &cfg,
+            90,
+            near,
+            Some(near - Duration::minutes(20)),
+            &slots,
+            false,
+        )
+        .unwrap();
+        assert!(p.near_start);
+        assert_eq!(p.interval, Duration::minutes(3));
+        assert_eq!(p.at, near);
+    }
+
+    /// 月初没攒下什么：先保开赛前那段，远期等额度攒够才拉；开赛前那段不够就把剩下的次数摊开
+    #[test]
+    fn a_tight_budget_keeps_the_last_hours_before_start() {
         let cfg = OddsPapiConfig::default();
         let now = t("2026-12-01T00:00:00Z");
-        // 31 天、240 次可用：约每 3.1 小时一次
-        let b = budget_interval(&cfg, 0, now).unwrap();
-        assert_eq!(
-            b,
-            Duration::seconds((31.0f64 * 86400.0 / 240.0).ceil() as i64)
-        );
-        assert!(budget_interval(&cfg, 239, now).is_some());
+        let slots = [slot("2026-12-02T06:00:00Z")];
+        let p = pace(&cfg, 0, now, None, &slots, false).unwrap();
+        assert!(p.spare < 1.0, "{}", p.spare);
+        assert!(p.at > now + Duration::hours(20), "{}", p.at);
+        // 开赛前 2 小时：攒了 33 次左右，要 40 次 → 间隔拉长到 3.6 分钟左右，整段都有得拉
+        let near = t("2026-12-02T04:00:00Z");
+        let p = pace(&cfg, 0, near, None, &slots, false).unwrap();
+        assert!(p.near_start);
         assert!(
-            budget_interval(&cfg, 240, now).is_none(),
-            "保留的 10 次不用"
+            p.interval > Duration::minutes(3) && p.interval < Duration::minutes(4),
+            "{:?}",
+            p.interval
         );
-        // 月底只剩几分钟：不低于最小间隔
-        let late = t("2026-12-31T23:59:00Z");
-        assert_eq!(budget_interval(&cfg, 0, late).unwrap(), cfg.min_interval);
+    }
+
+    #[test]
+    fn a_later_match_keeps_its_share_while_an_earlier_one_polls() {
+        let cfg = OddsPapiConfig {
+            monthly_requests: 400,
+            ..OddsPapiConfig::default()
+        };
+        let now = t("2026-12-10T00:00:00Z");
+        // 两场：今天下午一场，后天晚上一场。第二场开赛前那段的次数要留着
+        let slots = [slot("2026-12-10T14:00:00Z"), slot("2026-12-12T20:00:00Z")];
+        let one = pace(&cfg, 0, now, None, &slots[..1], false).unwrap();
+        let both = pace(&cfg, 0, now, None, &slots, false).unwrap();
+        assert!(both.spare < one.spare, "{} vs {}", both.spare, one.spare);
+    }
+
+    #[test]
+    fn plenty_of_budget_polls_at_the_tiers_and_forced_refresh_waits_only_the_minimum() {
+        let cfg = OddsPapiConfig {
+            monthly_requests: 10_000,
+            ..OddsPapiConfig::default()
+        };
+        let now = t("2026-12-10T00:00:00Z");
+        let slots = [slot("2026-12-10T20:00:00Z")];
+        let last = now - Duration::minutes(5);
+        let p = pace(&cfg, 100, now, Some(last), &slots, false).unwrap();
+        assert_eq!(p.interval, Duration::minutes(20));
+        assert_eq!(p.at, last + Duration::minutes(20));
+        // 参考市场先动了：过了最小间隔就拉
+        let p = pace(&cfg, 100, now, Some(last), &slots, true).unwrap();
+        assert_eq!(p.interval, cfg.min_interval);
+        assert_eq!(p.at, now);
+    }
+
+    #[test]
+    fn nothing_is_polled_before_quoting_opens_or_after_the_start() {
+        let cfg = OddsPapiConfig::default();
+        let s = slot("2026-12-10T20:00:00Z");
+        // 开赛前 40 小时：报价开放前半小时以外，不拉（以前按 48 小时的档位提前 12 小时就开始花额度）
+        assert!(pace(&cfg, 0, t("2026-12-09T04:00:00Z"), None, &[s], false).is_none());
+        assert!(pace(&cfg, 0, t("2026-12-09T08:00:00Z"), None, &[s], false).is_some());
+        assert!(pace(&cfg, 0, t("2026-12-10T20:00:00Z"), None, &[s], false).is_none());
         let tiers = &cfg.tiers;
         let start = t("2026-12-10T12:00:00Z");
         assert_eq!(
@@ -2190,6 +2706,68 @@ mod tests {
         c.count_request(jan);
         assert_eq!(Cache::load(&path).unwrap().used, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 两个进程（运行中的程序和 check --fetch）同时记账：一次都不能少记
+    #[test]
+    fn concurrent_counting_loses_nothing() {
+        let dir = std::env::temp_dir().join(format!("oddspapi-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oddspapi.json");
+        let _ = std::fs::remove_file(&path);
+        let now = t("2026-12-20T00:00:00Z");
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut l = Ledger::new(Some(path));
+                    for _ in 0..50 {
+                        l.count_request(now);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(Cache::load(&path).unwrap().used, 200);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 一轮里要发好几个请求时，每个请求发出前都核对额度：到上限就停，不会用穿保留的次数
+    #[tokio::test]
+    async fn every_request_is_checked_against_the_limit() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cfg = cfg_for(mock(handler, log.clone()).await);
+        let client = Client::new(&cfg, "k").unwrap();
+        let mut ledger = Ledger::new(None);
+        let mut no = HashMap::new();
+        let mut sess = Session {
+            client: &client,
+            cfg: &cfg,
+            ledger: &mut ledger,
+            no_outcomes: &mut no,
+            requests: 0,
+            limit: 2,
+        };
+        assert!(sess.outcomes(17, false).await.unwrap().is_ok());
+        let now = Utc::now();
+        assert!(
+            sess.fixtures(17, now, now + Duration::hours(1))
+                .await
+                .is_ok()
+        );
+        let r = sess.odds(&["id17abc".to_string()]).await;
+        assert!(matches!(r, Err(ApiError::Budget)), "{r:?}");
+        assert_eq!(sess.requests, 2);
+        assert_eq!(log.lock().unwrap().len(), 2, "第三个请求没有发出去");
     }
 
     #[test]
@@ -2335,6 +2913,7 @@ mod tests {
                 fixture_id: None,
             },
             start,
+            open_before: Duration::hours(36),
         };
         let run_once = |cfg: OddsPapiConfig, path: PathBuf| {
             let market = market.clone();
@@ -2429,6 +3008,7 @@ mod tests {
                 fixture_id: None,
             },
             start: start_in(3),
+            open_before: Duration::hours(36),
         };
         let task = tokio::spawn(run_with(
             cfg,
@@ -2464,6 +3044,7 @@ mod tests {
                 fixture_id: None,
             },
             start: start_in(3),
+            open_before: Duration::hours(36),
         };
         let task = tokio::spawn(run_with(
             cfg,
@@ -2501,6 +3082,7 @@ mod tests {
                 fixture_id: None,
             },
             start: start_in(h),
+            open_before: Duration::hours(36),
         }
     }
 
@@ -2614,6 +3196,67 @@ mod tests {
         );
     }
 
+    static REISSUE_START: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+    /// 比赛被取消后换了新 id：同一轮就拉新比赛的赔率，不用等下一轮
+    #[tokio::test]
+    async fn a_reissued_fixture_is_fetched_in_the_same_round() {
+        fn h(path: &str) -> (u16, String) {
+            let start = REISSUE_START.load(std::sync::atomic::Ordering::SeqCst);
+            if path.starts_with("/en/markets") {
+                return (200, markets_json());
+            }
+            if path.starts_with("/en/fixtures?") {
+                let mut f = fixture("id17old", &[]);
+                f["startTime"] = json!(start);
+                return (200, json!([f]).to_string());
+            }
+            if path.starts_with("/en/fixtures/odds/main?fixtureIds=id17old&") {
+                let mut f = fixture("id17old", &[]);
+                f["startTime"] = json!(start);
+                f["status"]["statusId"] = json!(3);
+                f["reissuedFixtureId"] = json!("id17new");
+                return (200, json!([f]).to_string());
+            }
+            if path.starts_with("/en/fixtures/odds/main?fixtureIds=id17new&") {
+                let mut f = fixture("id17new", &[("pinnacle", 1.8, 2.05, false)]);
+                f["startTime"] = json!(start);
+                return (200, json!([f]).to_string());
+            }
+            (404, "{}".into())
+        }
+        let market = market_in(3);
+        REISSUE_START.store(
+            market.start.timestamp(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cfg = cfg_for(mock(h, log.clone()).await);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::new(&cfg, "k").unwrap();
+        let task = tokio::spawn(run_with(
+            cfg,
+            client,
+            vec![market],
+            tx,
+            RefreshSignal::default(),
+            None,
+        ));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        let quotes = loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(Event::Odds { quotes, .. })) => break quotes,
+                Ok(Some(_)) => {}
+                other => panic!("3 秒内没有拿到新比赛的赔率：{other:?}"),
+            }
+        };
+        task.abort();
+        assert_eq!(quotes[0].odds, vec![1.8, 2.05]);
+        let reqs = log.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4, "目录、找比赛、旧比赛、新比赛：{reqs:?}");
+        assert!(reqs[3].contains("fixtureIds=id17new"), "{reqs:?}");
+    }
+
     #[test]
     fn old_fixtures_are_pruned_from_the_cache() {
         let now = t("2026-12-20T00:00:00Z");
@@ -2655,6 +3298,7 @@ mod tests {
                 fixture_id: None,
             },
             start: start_in(3),
+            open_before: Duration::hours(36),
         };
         let task = tokio::spawn(run_with(
             cfg,

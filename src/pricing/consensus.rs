@@ -30,9 +30,25 @@ pub struct BookQuote {
     pub as_of: DateTime<Utc>,
     /// 数据来源（"odds_api" / "manual"），用于来源失效时只清掉该来源的报价。
     pub source: String,
-    /// 数据源给出的最近一次变价时间（OddsPapi 的 `changedAt`）。只给数据源监控判断“谁先动”用，
-    /// 不参与定价：价格几个小时没变很正常，不代表报价过期（过期看 `as_of`）。
+    /// 这家公司上一次变价的时间（OddsPapi：优先用公司自己的时间 `bookmakerChangedAt`）。
+    /// 只给数据源监控判断“谁先动”用，不参与定价：价格几个小时没变很正常，不代表报价过期
+    /// （过期看 `as_of`）。
     pub changed_at: Option<DateTime<Utc>>,
+    /// 数据源最后一次**确实看到**这家公司这个盘口的时间（OddsPapi：最后一次观察到这个盘口有
+    /// 变化，价格、限额、开关都算，即 `changedAt`）。None = 就是 `as_of`（The Odds API 的
+    /// `last_update`、手动录入的时间本来就是“确认看到”的时间）。
+    ///
+    /// 漂移基准的定期重置（`drift_rebase_after`）按它算：OddsPapi 的 `as_of` 是拉取时间，
+    /// 只要没被标成断线就一直前进；它的采集悄悄停了的话，旧价每次都被当成“刚确认过”，
+    /// 15 分钟后漂移保护就被解除了。
+    pub confirmed_at: Option<DateTime<Utc>>,
+}
+
+impl BookQuote {
+    /// 数据源最后一次确认看到这条报价的时间（见 `confirmed_at`），不晚于 `as_of`。
+    pub fn confirmed(&self) -> DateTime<Utc> {
+        self.confirmed_at.map_or(self.as_of, |c| c.min(self.as_of))
+    }
 }
 
 /// 三路盘里平局时，我们挂单的二元市场怎么结算。
@@ -180,6 +196,9 @@ pub struct FairValue {
     pub dispersion: f64,
     /// 参与定价的报价里最新的 as-of。
     pub as_of: DateTime<Utc>,
+    /// 同 `as_of`，但按“数据源最后一次确认看到”的时间算（[`BookQuote::confirmed`]）。
+    /// 漂移基准的定期重置用它。
+    pub confirmed_at: DateTime<Utc>,
     /// 参与定价的报价的赔率指纹：赔率没变时指纹不变（`last_update` 前进不算变化）。
     pub fingerprint: u64,
     pub books: Vec<BookFair>,
@@ -425,22 +444,29 @@ pub fn consensus(
     // 有效时间：占比不小的报价里最旧的那个；并且不晚于“按权重从旧到新累计到四分之一”的那条。
     // 后一条管的是没有哪家占比够大的情况（十几家软庄各占百分之几）：以前这时退回到最新的一条，
     // 大半报价早就不更新了，锚看起来却是新鲜的
-    let mut by_age: Vec<(DateTime<Utc>, f64)> = priced.iter().map(|(q, w)| (q.as_of, *w)).collect();
-    by_age.sort_by_key(|(t, _)| *t);
-    let mut acc = 0.0;
-    let quantile = by_age
-        .iter()
-        .find(|(_, w)| {
-            acc += w;
-            acc >= priced_weight * STALE_WEIGHT_QUANTILE - 1e-12
-        })
-        .map(|(t, _)| *t)?;
-    let as_of = priced
-        .iter()
-        .filter(|(_, w)| *w >= priced_weight * SIGNIFICANT_WEIGHT_SHARE)
-        .map(|(q, _)| q.as_of)
-        .min()
-        .map_or(quantile, |t| t.min(quantile));
+    let effective = |time: &dyn Fn(&BookQuote) -> DateTime<Utc>| -> Option<DateTime<Utc>> {
+        let mut by_age: Vec<(DateTime<Utc>, f64)> =
+            priced.iter().map(|(q, w)| (time(q), *w)).collect();
+        by_age.sort_by_key(|(t, _)| *t);
+        let mut acc = 0.0;
+        let quantile = by_age
+            .iter()
+            .find(|(_, w)| {
+                acc += w;
+                acc >= priced_weight * STALE_WEIGHT_QUANTILE - 1e-12
+            })
+            .map(|(t, _)| *t)?;
+        Some(
+            priced
+                .iter()
+                .filter(|(_, w)| *w >= priced_weight * SIGNIFICANT_WEIGHT_SHARE)
+                .map(|(q, _)| time(q))
+                .min()
+                .map_or(quantile, |t| t.min(quantile)),
+        )
+    };
+    let as_of = effective(&|q| q.as_of)?;
+    let confirmed_at = effective(&|q| q.confirmed())?;
     // 指纹按组名算：同组换了一个站点当代表、赔率没变，不算“锚变了”
     let fingerprint = fingerprint_of(
         priced
@@ -454,6 +480,7 @@ pub fn consensus(
         n_used,
         dispersion,
         as_of,
+        confirmed_at,
         fingerprint,
         books,
     })
@@ -561,6 +588,7 @@ mod tests {
             as_of: now - Duration::seconds(age_secs),
             source: "test".into(),
             changed_at: None,
+            confirmed_at: None,
         }
     }
 
@@ -666,6 +694,7 @@ mod tests {
             as_of: now,
             source: "test".into(),
             changed_at: None,
+            confirmed_at: None,
         };
         assert!(consensus(std::slice::from_ref(&three), &cfg, now, None).is_none());
         let d = devig(&three.odds, DevigMethod::Power).unwrap().probs;

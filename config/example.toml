@@ -74,6 +74,7 @@ poly_max_adjust = 0.02         # 修正上限
 poly_min_depth = 100           # Poly 中间价 ±3¢ 内，较薄一侧的挂单金额（买单按价格、卖单按 1−价格）< 100 USDT 时不信任其信号
 poly_max_spread = 0.04
 drift_cancel = 0.03            # 任一参考市场自锚定后移动 ≥ 3¢ → 全撤，等赔率刷新
+refresh_drift = 0.015          # 移动 ≥ 1.5¢（还没到撤单线）：照常报价，但请求提前刷新赔率（同一个锚下每多走 1.5¢ 才再请求）；0 = 不提前刷新
 basis_jump = 0.025             # 新锚与参考市场的偏差相对均值突变 ≥ 2.5¢ → 冷却
 basis_halt = 0.10              # 所有参考市场都和锚相差 ≥ 10¢、持续 30 秒 → 熔断（映射/规则错配或 A/B 搞反）；只有部分偏离 → 忽略那几个
 basis_ewma_alpha = 0.3
@@ -148,7 +149,7 @@ enabled = false
 api_key_env = "ODDSPAPI_API_KEY"   # key 放环境变量，通过 X-API-Key 请求头发送，不会出现在 URL/日志里
 base_url = "https://v5.oddspapi.io"
 bookmakers = ["pinnacle", "1xbet", "bet365", "stake", "thunderpick.io"]   # 用哪几家（slug）。不能放 polymarket / kalshi（已经是参考市场）
-monthly_requests = 250         # 套餐每月请求次数（免费版 250）。程序自己计数，记在缓存文件里，重启不清零
+monthly_requests = 250         # 套餐每月请求次数（免费版 250，大约够 1–2 场电竞）。程序自己计数，记在缓存文件里，重启不清零；额度随时间攒，没用完的留到后面，开赛前 2 小时优先
 reserve_requests = 10          # 留给 check --fetch，不用于常规轮询
 # cache_file = "/data/oddspapi.json"   # 不写 = 状态文件所在目录下的 oddspapi.json
 min_interval = "60s"
@@ -156,7 +157,7 @@ match_window = "3h"            # 不写 fixture_id 时按队名找比赛允许�
 misses_before_lost = 2         # 连续几次找不到这场比赛就判定这个来源失效
 # 电竞比赛（sport = cs2 / dota2 / lol / valorant …）自动接；传统体育要在比赛里写 [markets.oddspapi] sport_id
 
-[[oddspapi.tiers]]             # 一次请求拉所有比赛，按最近一场的档位；额度不够时按剩余次数均摊到月底，会更慢
+[[oddspapi.tiers]]             # 一次请求拉所有比赛，按最近一场的档位；比赛开放报价前半小时才开始拉；额度不够时拉长间隔
 within = "2h"
 every = "3m"
 

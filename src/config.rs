@@ -1375,39 +1375,51 @@ impl AppConfig {
                     .into(),
             );
         }
+        // The Odds API 按“地区”计费：每个地区、或者每 10 家公司算一次
+        if self.odds_api.enabled {
+            let o = &self.odds_api;
+            let (cost, why) = if o.bookmakers.is_empty() {
+                let n = o
+                    .regions
+                    .split(',')
+                    .filter(|r| !r.trim().is_empty())
+                    .count();
+                (n.max(1), format!("regions = \"{}\"", o.regions))
+            } else {
+                (
+                    o.bookmakers.len().div_ceil(10),
+                    format!("bookmakers 有 {} 家", o.bookmakers.len()),
+                )
+            };
+            if cost > 1 {
+                w.push(format!(
+                    "odds_api：每拉一次要扣 {cost} 次额度（{why}）。The Odds API 按地区计费，每个地区、或者每 10 家公司算一次；用 bookmakers 列出要的公司（10 家以内，可以跨地区）每次只扣 1 次"
+                ));
+            }
+        }
         if !self.oddspapi.enabled && self.active_markets().any(|m| m.oddspapi.is_some()) {
             w.push(
                 "有市场配了 [markets.oddspapi]，但 [oddspapi] enabled = false：不会拉 OddsPapi 赔率"
                     .into(),
             );
         }
-        // OddsPapi 的额度够不够让赔率一直新鲜（报价要求赔率不超过 max_anchor_age_normal_secs）
-        if self
+        // OddsPapi 的额度够不够这些比赛按档位拉（同时进行的几场共用请求，这里按各场单独算，偏保守）
+        let papi: Vec<&MarketConfig> = self
             .active_markets()
-            .any(|m| self.oddspapi_target(m).is_some())
-        {
+            .filter(|m| self.oddspapi_target(m).is_some())
+            .collect();
+        if !papi.is_empty() {
             let op = &self.oddspapi;
-            let usable = op
-                .monthly_requests
-                .saturating_sub(op.reserve_requests)
-                .max(1) as f64;
-            let month_secs = 30.0 * 86400.0;
-            let even = month_secs / usable;
-            let need = self.quoter.max_anchor_age_normal_secs;
-            if even > need {
-                let human = |s: f64| {
-                    if s >= 3600.0 {
-                        format!("{:.1} 小时", s / 3600.0)
-                    } else {
-                        format!("{:.0} 分钟", s / 60.0)
-                    }
-                };
+            let usable = f64::from(op.monthly_requests.saturating_sub(op.reserve_requests));
+            let need: f64 = papi
+                .iter()
+                .filter_map(|m| self.schedule_for(m).ok())
+                .map(|s| crate::feeds::oddspapi::per_match_requests(&op.tiers, s.open_before))
+                .sum();
+            if need > usable {
                 w.push(format!(
-                    "oddspapi.monthly_requests = {}：平均约每 {}才能拉一次赔率，比报价允许的赔率最长年龄（{}）还久，大部分时间不会挂单。要全天保持赔率新鲜，每月至少约 {:.0} 次请求（开赛前 2 小时内还要每几分钟拉一次）",
-                    op.monthly_requests,
-                    human(even),
-                    human(need),
-                    (month_secs / (need * 0.8)).ceil()
+                    "OddsPapi：配置里的 {} 场比赛按档位一共要拉约 {need:.0} 次，超过每月可用的 {usable:.0} 次（monthly_requests − reserve_requests）。额度会优先留给开赛前 2 小时，离开赛远的时候拉得更慢，赔率超过 30 分钟就不挂单",
+                    papi.len()
                 ));
             }
         }
@@ -1521,6 +1533,7 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
         q.poly_min_depth,
         q.poly_max_spread,
         q.drift_cancel,
+        q.refresh_drift,
         q.basis_jump,
         q.basis_halt,
         q.basis_ewma_alpha,
@@ -1578,6 +1591,9 @@ pub fn validate_quoter(q: &QuoterConfig) -> Result<()> {
     }
     if !(q.drift_cancel > 0.0 && q.basis_jump > 0.0 && q.basis_halt > q.basis_jump) {
         bail!("quoter: 需要 drift_cancel > 0 且 basis_halt > basis_jump > 0");
+    }
+    if !(0.0..=q.drift_cancel).contains(&q.refresh_drift) {
+        bail!("quoter: refresh_drift 必须在 [0, drift_cancel] 之间（0 = 不提前刷新）");
     }
     if !(q.max_net_shares > 0.0 && q.base_size > 0.0 && q.size_step > 0.0 && q.min_size >= 0.0) {
         bail!("quoter: max_net_shares / base_size / size_step 必须为正");
@@ -2029,17 +2045,48 @@ outcome_b = "Celtics"
             custom.oddspapi_cache_path(Some(Path::new("/data/state.json"))),
             Path::new("/x/op.json")
         );
-        // 免费版的额度：提醒大部分时间不会挂单
-        let lint = cfg.lint();
+        // 免费版（每月可用 240 次）够一场电竞（约 144 次），不够两场
+        assert!(!cfg.lint().iter().any(|w| w.contains("OddsPapi：配置里")));
+        let two = format!(
+            "{SAMPLE}\n[[markets]]\nid = \"cs2-b\"\nsport = \"cs2\"\nschedule = \"esports\"\nstart_time = \"2026-12-05T20:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\n\n[oddspapi]\nenabled = true\n"
+        );
+        let lint = AppConfig::parse(&two).unwrap().lint();
         assert!(
-            lint.iter().any(|w| w.contains("monthly_requests = 250")),
+            lint.iter()
+                .any(|w| w.contains("2 场比赛") && w.contains("287")),
             "{lint:?}"
         );
-        let paid = AppConfig::parse(&format!(
-            "{SAMPLE}\n[oddspapi]\nenabled = true\nmonthly_requests = 5000\n"
-        ))
-        .unwrap();
-        assert!(!paid.lint().iter().any(|w| w.contains("monthly_requests")));
+        let paid = two.replace(
+            "enabled = true\n",
+            "enabled = true\nmonthly_requests = 5000\n",
+        );
+        let lint = AppConfig::parse(&paid).unwrap().lint();
+        assert!(
+            !lint.iter().any(|w| w.contains("OddsPapi：配置里")),
+            "{lint:?}"
+        );
+    }
+
+    #[test]
+    fn odds_api_region_cost_is_linted() {
+        let lint = |extra: &str| {
+            AppConfig::parse(&format!("{SAMPLE}\n[odds_api]\nenabled = true\n{extra}\n"))
+                .unwrap()
+                .lint()
+        };
+        let costly = |w: &Vec<String>| w.iter().any(|x| x.contains("odds_api：每拉一次要扣"));
+        assert!(!costly(&lint("")), "默认只有 eu 一个地区");
+        assert!(costly(&lint("regions = \"eu,uk,us\"")));
+        let ten: Vec<String> = (0..10).map(|i| format!("\"b{i}\"")).collect();
+        assert!(!costly(&lint(&format!(
+            "regions = \"eu,uk,us\"\nbookmakers = [{}]",
+            ten.join(",")
+        ))));
+        let eleven: Vec<String> = (0..11).map(|i| format!("\"b{i}\"")).collect();
+        assert!(costly(&lint(&format!(
+            "bookmakers = [{}]",
+            eleven.join(",")
+        ))));
     }
 
     #[test]

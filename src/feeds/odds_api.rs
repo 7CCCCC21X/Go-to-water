@@ -108,6 +108,10 @@ pub fn find_event<'a>(
     }
 }
 
+/// 交易所（Betfair、Matchbook……）的买价和卖价差得比这还多（按隐含概率，最宽的那个结果），
+/// 说明盘口太薄，价格不代表市场，这家不用。官方：交易所的 h2h 结果自动附带卖价（`h2h_lay`），不另收额度。
+pub const MAX_EXCHANGE_SPREAD: f64 = 0.04;
+
 /// 把一场比赛转成按 [A, B, (平)] 排好的各家报价。
 /// - 没有盘口级 `last_update` 的报价视为不可信，丢弃；
 /// - `as_of` = 盘口级 `last_update`（不早于 6 小时、不晚于现在）；
@@ -142,15 +146,43 @@ pub fn quotes_for(event: &OddsEvent, names: &[String], now: DateTime<Utc>) -> Ve
                     .map(|o| o.price)
             })
             .collect();
-        if let Some(odds) = odds {
-            out.push(BookQuote {
-                bookmaker: bm.key.to_lowercase(),
-                odds,
-                as_of: updated.min(now),
-                source: SOURCE.into(),
-                changed_at: None,
-            });
+        let Some(odds) = odds else { continue };
+        // 交易所：用同时返回的卖价检查盘口厚不厚。定价仍用买价（和其他公司一样去水）：
+        // 两边的中间价加起来可能略低于 1，会被当成“负抽水”丢掉
+        if let Some(lay) = bm.markets.iter().find(|mk| mk.key == "h2h_lay") {
+            let lays: Option<Vec<f64>> = want
+                .iter()
+                .map(|w| {
+                    lay.outcomes
+                        .iter()
+                        .find(|o| normalize_name(&o.name) == *w)
+                        .map(|o| o.price)
+                })
+                .collect();
+            if let Some(lays) = lays {
+                let spread = odds
+                    .iter()
+                    .zip(&lays)
+                    .map(|(b, l)| 1.0 / b - 1.0 / l)
+                    .fold(0.0, f64::max);
+                let crossed = odds
+                    .iter()
+                    .zip(&lays)
+                    .any(|(b, l)| !(l.is_finite() && *l > 1.0 && *l >= *b));
+                if crossed || spread > MAX_EXCHANGE_SPREAD {
+                    debug!(bookmaker = %bm.key, spread, crossed, "交易所盘口太薄（买卖价差太大）或卖价不对，这家不用");
+                    continue;
+                }
+            }
         }
+        out.push(BookQuote {
+            bookmaker: bm.key.to_lowercase(),
+            odds,
+            as_of: updated.min(now),
+            source: SOURCE.into(),
+            changed_at: None,
+            confirmed_at: None,
+        });
     }
     out
 }
@@ -747,6 +779,40 @@ mod tests {
             event_id: event_id.map(String::from),
             names: vec!["Los Angeles Lakers".into(), "Boston Celtics".into()],
         }
+    }
+
+    /// 交易所：官方说 h2h 结果自动附带卖价（h2h_lay）。买卖价差大（盘口薄）的不用，正常的照用买价
+    #[test]
+    fn thin_exchange_books_are_dropped_using_the_lay_odds() {
+        let text = r#"[{"id":"e1","sport_key":"basketball_nba","commence_time":"2026-12-06T00:30:00Z",
+           "home_team":"Los Angeles Lakers","away_team":"Boston Celtics",
+           "bookmakers":[
+             {"key":"betfair_ex_eu","title":"Betfair","last_update":"2026-12-05T20:00:00Z",
+              "markets":[
+                {"key":"h2h","last_update":"2026-12-05T20:00:00Z",
+                 "outcomes":[{"name":"Boston Celtics","price":1.80},{"name":"Los Angeles Lakers","price":2.18}]},
+                {"key":"h2h_lay","last_update":"2026-12-05T20:00:00Z",
+                 "outcomes":[{"name":"Boston Celtics","price":1.82},{"name":"Los Angeles Lakers","price":2.22}]}]},
+             {"key":"betfair_ex_uk","title":"Betfair UK","last_update":"2026-12-05T20:00:00Z",
+              "markets":[
+                {"key":"h2h","last_update":"2026-12-05T20:00:00Z",
+                 "outcomes":[{"name":"Boston Celtics","price":1.70},{"name":"Los Angeles Lakers","price":2.00}]},
+                {"key":"h2h_lay","last_update":"2026-12-05T20:00:00Z",
+                 "outcomes":[{"name":"Boston Celtics","price":1.95},{"name":"Los Angeles Lakers","price":2.40}]}]},
+             {"key":"matchbook","title":"Matchbook","last_update":"2026-12-05T20:00:00Z",
+              "markets":[
+                {"key":"h2h","last_update":"2026-12-05T20:00:00Z",
+                 "outcomes":[{"name":"Boston Celtics","price":1.80},{"name":"Los Angeles Lakers","price":2.18}]},
+                {"key":"h2h_lay","last_update":"2026-12-05T20:00:00Z",
+                 "outcomes":[{"name":"Boston Celtics","price":1.75},{"name":"Los Angeles Lakers","price":2.25}]}]}
+           ]}]"#;
+        let events: Vec<OddsEvent> = serde_json::from_str(text).unwrap();
+        let now: DateTime<Utc> = "2026-12-05T20:01:00Z".parse().unwrap();
+        let q = quotes_for(&events[0], &mcfg(None).names, now);
+        let books: Vec<&str> = q.iter().map(|q| q.bookmaker.as_str()).collect();
+        // EU 站点价差 < 1¢：照用买价；UK 站点 Celtics 买卖差 7.5¢：太薄；Matchbook 卖价低于买价：数据不对
+        assert_eq!(books, ["betfair_ex_eu"]);
+        assert_eq!(q[0].odds, vec![2.18, 1.80], "定价仍用买价，顺序 [A, B]");
     }
 
     #[test]

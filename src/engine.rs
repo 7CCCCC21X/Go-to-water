@@ -159,6 +159,9 @@ pub struct MarketState {
     anchor_fp: Option<u64>,
     /// 漂移基准时刻：赔率最近一次真正变化（或定期重新定基）的时间。
     anchor_ref_time: Option<DateTime<Utc>>,
+    /// 上一次请求提前刷新赔率：(锚序号, 当时参考市场的最大移动, 时间)。去重用：同一个锚下，
+    /// 参考市场要再多走 `refresh_drift` 才再请求；撤单等赔率的状态下每 5 分钟最多再请求一次
+    refresh_req: Option<(u64, f64, DateTime<Utc>)>,
     /// 参考市场（Polymarket、Kalshi）各自的状态。
     pub refs: BTreeMap<RefSource, RefState>,
     /// 这场比赛会接 Kalshi：全局开关开着、而且这场填了有效的 ticker / event（看板显示用）
@@ -302,6 +305,8 @@ const FAIR_REFRESH_SECS: i64 = 10;
 const POSITION_MATCH_TOL: f64 = 1e-3;
 /// 买入成交后这么久内，链上 USDT 读数只能让余额变少（节点可能还没同步到这笔成交）。
 const USDT_FILL_GRACE_SECS: i64 = 60;
+/// 撤单等赔率刷新时（锚过期、参考市场大幅移动），同一个锚下多久再请求一次刷新。
+const REFRESH_REPEAT_SECS: i64 = 300;
 
 impl MarketState {
     /// 开赛时间：配置值与所有数据源中最早的一个（保守，宁可早撤）。
@@ -771,6 +776,7 @@ impl Engine {
                     anchor_seq: 0,
                     anchor_fp: None,
                     anchor_ref_time: None,
+                    refresh_req: None,
                     kalshi_on: cfg.references_for(m).contains(&RefSource::Kalshi),
                     refs: RefSource::ALL
                         .into_iter()
@@ -1506,9 +1512,11 @@ impl Engine {
         match consensus(&quotes, &self.consensus_cfg, now, m.cfg.draw_rule) {
             Some(fv) => {
                 let changed = m.anchor_fp != Some(fv.fingerprint);
+                // 定期重置要数据源真的又看到过这个价（confirmed_at），不能只看拉取时间：轮询来的
+                // 报价（OddsPapi）每次拉取 as_of 都前进，采集悄悄停了也一样，旧价会被当成刚确认过
                 let rebase = !changed
                     && m.anchor_ref_time
-                        .is_some_and(|t| fv.as_of - t >= rebase_after);
+                        .is_some_and(|t| fv.confirmed_at - t >= rebase_after);
                 if changed || rebase || m.anchor_ref_time.is_none() {
                     m.anchor_seq += 1;
                     m.anchor_fp = Some(fv.fingerprint);
@@ -1976,13 +1984,33 @@ impl Engine {
             Decision::Quote(p) => Some(p.fair),
             Decision::CancelAll { .. } => None,
         };
-        if let Decision::CancelAll {
-            refresh_anchor: true,
-            ..
-        } = &decision
-        {
-            for r in &self.refresh {
-                r.request(&m.id);
+        // 请求提前刷新赔率：撤单等赔率（锚过期、参考市场大幅移动），或者参考市场已经先动了
+        // refresh_drift（照常报价，但马上去看博彩公司动没动）。去重：以前撤单期间每次评估都请求，
+        // 轮询赔率的来源会一直按最短间隔拉，额度很快用完；有人来回推参考市场也一样
+        let waiting = matches!(
+            &decision,
+            Decision::CancelAll {
+                refresh_anchor: true,
+                ..
+            }
+        );
+        let drift = m.quoter.last_drift();
+        let step = m.quoter.cfg.refresh_drift;
+        let moved = step > 0.0 && drift >= step;
+        if (waiting || moved) && !self.refresh.is_empty() {
+            let due = match m.refresh_req {
+                Some((seq, level, at)) if seq == m.anchor_seq => {
+                    (step > 0.0 && drift >= level + step)
+                        || (waiting && now - at >= Duration::seconds(REFRESH_REPEAT_SECS))
+                }
+                _ => true,
+            };
+            if due {
+                m.refresh_req = Some((m.anchor_seq, drift, now));
+                debug!(market = %m.id, drift, waiting, "请求提前刷新赔率");
+                for r in &self.refresh {
+                    r.request(&m.id);
+                }
             }
         }
 
@@ -2787,6 +2815,7 @@ settlement_verified = true
             as_of,
             source: "odds_api".into(),
             changed_at: None,
+            confirmed_at: None,
         }
     }
 
@@ -3955,6 +3984,7 @@ token_b = "222"
         let future = BookQuote {
             source: crate::feeds::manual::SOURCE.into(),
             changed_at: None,
+            confirmed_at: None,
             ..quote("pinnacle", 1.95, 1.95, t0 + Duration::hours(8))
         };
         h.send(
@@ -3972,6 +4002,7 @@ token_b = "222"
             quotes: vec![BookQuote {
                 source: crate::feeds::manual::SOURCE.into(),
                 changed_at: None,
+                confirmed_at: None,
                 ..quote("pinnacle", a, b, at)
             }],
         };
@@ -4259,6 +4290,78 @@ token_b = "222"
         h.send(odds(t3, 1.80, 2.13), t3);
         h.send(reference(t3, 0.53, 0.55, 1000.0), t3);
         h.send(Event::Tick, t3 + Duration::seconds(61));
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+    }
+
+    /// OddsPapi 风格的报价：拉取时间是 `now`，数据源最后一次看到这个盘口有变化是 `seen`。
+    fn polled_odds(now: DateTime<Utc>, seen: DateTime<Utc>, a: f64, b: f64) -> Event {
+        let q = |book: &str, a: f64, b: f64| BookQuote {
+            bookmaker: book.into(),
+            odds: vec![a, b],
+            as_of: now,
+            source: crate::feeds::oddspapi::SOURCE.into(),
+            changed_at: Some(seen),
+            confirmed_at: Some(seen),
+        };
+        Event::Odds {
+            market: "m".into(),
+            source: crate::feeds::oddspapi::SOURCE.into(),
+            quotes: vec![q("pinnacle", a, b), q("betfair-ex", a + 0.01, b + 0.02)],
+        }
+    }
+
+    /// 参考市场大幅移动后，赔率每分钟原样到达，持续 20 分钟。返回最后的时间。
+    fn hold_unchanged(
+        h: &mut Harness,
+        from: DateTime<Utc>,
+        odds_at: impl Fn(DateTime<Utc>) -> Event,
+    ) -> DateTime<Utc> {
+        let mut t = from;
+        for _ in 0..20 {
+            t += Duration::minutes(1);
+            h.send(odds_at(t), t);
+            h.send(reference(t, 0.53, 0.55, 1000.0), t);
+            h.send(Event::Tick, t);
+        }
+        t
+    }
+
+    /// 审查意见：OddsPapi 的报价时间是拉取时间，它的采集悄悄停了（没标断线）时旧价每次都显得
+    /// 刚确认过。漂移基准的定期重置（drift_rebase_after，15 分钟）必须按数据源真的又看到这个
+    /// 盘口的时间算，否则参考市场因为突发消息走开 15 分钟后，我们就按卡住的旧价恢复挂单
+    #[test]
+    fn a_silently_stalled_polled_feed_does_not_lift_drift_protection() {
+        let t0 = start() - Duration::hours(5);
+        let seen = t0 - Duration::minutes(10);
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(polled_odds(t0, seen, 1.95, 1.95), t0);
+        assert!(h.quotes().0.is_some());
+        // 突发消息：参考市场涨 4¢ → 撤单
+        let t1 = t0 + Duration::seconds(30);
+        h.send(reference(t1, 0.53, 0.55, 1000.0), t1);
+        assert_eq!(h.quotes(), (None, None));
+        // 之后 20 分钟，每次拉取都是同样的价格、OddsPapi 也没再看到任何变化：一直不挂
+        hold_unchanged(&mut h, t1, |t| polled_odds(t, seen, 1.95, 1.95));
+        assert_eq!(h.quotes(), (None, None), "{:?}", h.market().last_decision);
+
+        // 对照：OddsPapi 一直在看到这个盘口的变化（例如限额在调整），价格就是没变——
+        // 公司确实在维护这个价，15 分钟后按规则重新以它为基准
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(polled_odds(t0, seen, 1.95, 1.95), t0);
+        h.send(reference(t1, 0.53, 0.55, 1000.0), t1);
+        let end = hold_unchanged(&mut h, t1, |t| polled_odds(t, t, 1.95, 1.95));
+        h.send(Event::Tick, end + Duration::seconds(61));
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+
+        // 对照：The Odds API 的 last_update 本来就是“又看到这个价”的时间，行为不变
+        let mut h = Harness::new(CFG, t0);
+        h.send(reference(t0, 0.49, 0.51, 1000.0), t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        h.send(reference(t1, 0.53, 0.55, 1000.0), t1);
+        let end = hold_unchanged(&mut h, t1, |t| odds(t, 1.95, 1.95));
+        h.send(Event::Tick, end + Duration::seconds(61));
         assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
     }
 
@@ -5190,6 +5293,7 @@ token_b = "444"
                 quotes: vec![BookQuote {
                     source: crate::feeds::manual::SOURCE.into(),
                     changed_at: None,
+                    confirmed_at: None,
                     ..quote("pinnacle", 1.85, 2.0, t1)
                 }],
             },
@@ -5751,6 +5855,68 @@ token_b = "444"
             .find(|s| s.source == "pinnacle")
             .expect("pinnacle");
         assert_eq!(pin.median_lag_secs, Some(5.0), "{:?}", view.sources);
+    }
+
+    /// 参考市场先动了 1.6¢（还没到 3¢ 撤单线）：照常报价，但马上请求刷新赔率，只请求一次；
+    /// 再多走 1.5¢ 才再请求；撤单等赔率时每 5 分钟最多再请求一次；赔率变了（新锚）重新算
+    #[test]
+    fn reference_moves_request_an_early_odds_refresh_without_spamming() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(30), 0.49, 0.51);
+        h.refresh.take();
+        // 小于 1.5¢ 的移动：不请求
+        let mut t = t0 + Duration::seconds(35);
+        h.send(reference(t, 0.495, 0.515, 1000.0), t);
+        assert!(h.refresh.take().is_empty());
+        // +1.6¢：照常报价，请求一次
+        t += Duration::seconds(5);
+        h.send(reference(t, 0.506, 0.526, 1000.0), t);
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+        assert!(
+            h.refresh.take().contains("m"),
+            "参考市场先动了，应请求刷新赔率"
+        );
+        // 停在这里：不再请求
+        for _ in 0..10 {
+            t += Duration::seconds(5);
+            h.send(reference(t, 0.506, 0.526, 1000.0), t);
+            h.send(Event::Tick, t);
+        }
+        assert!(h.refresh.take().is_empty(), "同一个位置不重复请求");
+        // 走到 +3.2¢：撤单，再请求一次
+        t += Duration::seconds(5);
+        h.send(reference(t, 0.522, 0.542, 1000.0), t);
+        assert_eq!(h.quotes(), (None, None));
+        assert!(h.refresh.take().contains("m"));
+        // 撤单等赔率：4 分钟内不再请求，5 分钟后再请求一次
+        let wait_from = t;
+        while t < wait_from + Duration::minutes(4) {
+            t += Duration::seconds(10);
+            h.send(reference(t, 0.522, 0.542, 1000.0), t);
+            h.send(Event::Tick, t);
+        }
+        assert!(
+            h.refresh.take().is_empty(),
+            "撤单期间每次评估都请求会一直按最短间隔拉"
+        );
+        while t < wait_from + Duration::minutes(5) + Duration::seconds(10) {
+            t += Duration::seconds(10);
+            h.send(reference(t, 0.522, 0.542, 1000.0), t);
+            h.send(Event::Tick, t);
+        }
+        assert!(h.refresh.take().contains("m"));
+        // 赔率跟上（新锚）：从头算，参考市场相对新锚没动就不请求
+        t += Duration::seconds(10);
+        h.send(odds(t, 1.85, 2.08), t);
+        for _ in 0..8 {
+            t += Duration::seconds(5);
+            h.send(reference(t, 0.522, 0.542, 1000.0), t);
+            h.send(Event::Tick, t);
+        }
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+        assert!(h.refresh.take().is_empty());
     }
 
     /// 参考盘口每 5 秒一帧、定时器每 5 秒一次，持续到 `to`。

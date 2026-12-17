@@ -15,8 +15,9 @@ state*.json
 *.taking
 *.tmp
 *.seen.json
-# OddsPapi 的请求计数和缓存
+# OddsPapi 的请求计数和缓存（以及它的锁文件）
 oddspapi.json
+oddspapi.json.lock
 .env
 .env.*
 *.log

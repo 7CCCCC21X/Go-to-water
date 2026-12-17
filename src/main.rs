@@ -292,6 +292,7 @@ fn parse_books(books: &[String], now: chrono::DateTime<Utc>) -> Result<Vec<BookQ
             as_of: now,
             source: "cli".into(),
             changed_at: None,
+            confirmed_at: None,
         });
     }
     Ok(quotes)
@@ -427,6 +428,7 @@ fn quote_fair(
                 n_used: 1,
                 dispersion: parse_dispersion(dispersion)?,
                 as_of: now,
+                confirmed_at: now,
                 fingerprint: 0,
                 books: vec![],
             },
@@ -935,19 +937,29 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
     // —— OddsPapi 额度 ——
     if cfg.oddspapi.enabled {
         let cache_path = cfg.oddspapi_cache_path(state_file.as_deref());
-        let used = match oddspapi::Cache::load(&cache_path) {
-            Ok(c) => c.used_in(&oddspapi::month_key(now)).to_string(),
-            Err(e) => format!("?（{e}）"),
+        let (used, spare) = match oddspapi::Cache::load(&cache_path) {
+            Ok(c) => {
+                let used = c.used_in(&oddspapi::month_key(now));
+                (
+                    used.to_string(),
+                    format!("{:.0}", oddspapi::tokens(&cfg.oddspapi, used, now).max(0.0)),
+                )
+            }
+            Err(e) => (format!("?（{e}）"), "?".into()),
         };
         let n = cfg
             .active_markets()
             .filter(|m| cfg.oddspapi_target(m).is_some())
             .count();
         println!(
-            "\nOddsPapi：接 {n} 场；公司 {}；本月已用 {used}/{} 次请求（保留 {} 次）；计数文件 {}",
+            "\nOddsPapi：接 {n} 场；公司 {}；本月已用 {used}/{} 次请求（保留 {} 次），现在可用约 {spare} 次（没用完的留到后面）；按档位每场电竞约 {:.0} 次；计数文件 {}",
             cfg.oddspapi.bookmakers.join("、"),
             cfg.oddspapi.monthly_requests,
             cfg.oddspapi.reserve_requests,
+            oddspapi::per_match_requests(
+                &cfg.oddspapi.tiers,
+                prematch_mm::strategy::schedule::ScheduleConfig::esports_default().open_before
+            ),
             cache_path.display()
         );
     }
@@ -1336,6 +1348,7 @@ async fn check_fetch_oddspapi(
                 id: m.id.clone(),
                 target: cfg.oddspapi_target(m)?,
                 start: m.start_time,
+                open_before: cfg.schedule_for(m).ok()?.open_before,
             })
         })
         .collect();
@@ -1401,7 +1414,7 @@ async fn check_fetch_oddspapi(
                                 .map(|p| (p, d.margin))
                         });
                     println!(
-                        "  ✓ {}：{}{}{}",
+                        "  ✓ {}：{}{}{}{}{}",
                         b.bookmaker,
                         q.odds
                             .iter()
@@ -1412,6 +1425,12 @@ async fn check_fetch_oddspapi(
                             " → A 去水 {:.1}%（抽水 {:.1}%）",
                             p * 100.0,
                             margin * 100.0
+                        )),
+                        // 限额低（开盘初期常见）说明这个价还没经过多少资金检验
+                        b.limit.map_or(String::new(), |l| format!("；限额 {l:.0}")),
+                        b.delay_ms.map_or(String::new(), |d| format!(
+                            "；OddsPapi 比公司晚 {:.1} 秒看到变价",
+                            d as f64 / 1000.0
                         )),
                         if b.rotated {
                             "（这家主客队和 OddsPapi 相反，已对调）"
@@ -2266,6 +2285,7 @@ async fn cmd_run(
                     id: m.id.clone(),
                     target: cfg.oddspapi_target(m)?,
                     start: m.start_time,
+                    open_before: cfg.schedule_for(m).ok()?.open_before,
                 })
             })
             .collect();

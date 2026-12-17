@@ -84,6 +84,10 @@ pub struct QuoterConfig {
     pub poly_min_depth: f64,
     pub poly_max_spread: f64,
     pub drift_cancel: f64,
+    /// 任一参考市场自锚定后移动这么多（还没到 `drift_cancel`）：照常报价，但请求提前刷新赔率
+    /// （参考市场先动，马上去看博彩公司动没动）。0 = 不提前刷新。同一个锚下，参考市场每再多走
+    /// 这么多才再请求一次，被人来回推不会一直刷
+    pub refresh_drift: f64,
     pub basis_jump: f64,
     pub basis_halt: f64,
     pub basis_ewma_alpha: f64,
@@ -152,6 +156,7 @@ impl Default for QuoterConfig {
             poly_min_depth: 100.0,
             poly_max_spread: 0.04,
             drift_cancel: 0.03,
+            refresh_drift: 0.015,
             basis_jump: 0.025,
             basis_halt: 0.10,
             basis_ewma_alpha: 0.3,
@@ -317,6 +322,8 @@ pub struct Quoter {
     /// 熔断要连续确认 30 秒；没有这个标记的话，参考市场在确认前消失（断线、盘口变薄），
     /// 我们就会带着一个可能配反了的锚恢复报价。
     basis_suspect: Option<String>,
+    /// 上一次评估时，参考市场自锚定以来移动最多的那个移动了多少（概率，绝对值）。
+    last_drift: f64,
 }
 
 /// 连续看到某个异常的记录。
@@ -422,7 +429,13 @@ impl Quoter {
             flip_seen: None,
             basis_seen: None,
             basis_suspect: None,
+            last_drift: 0.0,
         }
+    }
+
+    /// 上一次评估时参考市场自锚定以来最大的移动（绝对值；没有可用的参考市场时为 0）。
+    pub fn last_drift(&self) -> f64 {
+        self.last_drift
     }
 
     pub fn halted(&self) -> Option<&str> {
@@ -468,6 +481,7 @@ impl Quoter {
     }
 
     pub fn decide(&mut self, x: &QuoteInputs) -> Decision {
+        self.last_drift = 0.0;
         if let Some(r) = &self.halted {
             return Decision::halt(r.clone());
         }
@@ -535,6 +549,7 @@ impl Quoter {
                 }
             })
             .collect();
+        self.last_drift = refs.iter().map(|r| r.raw_drift.abs()).fold(0.0, f64::max);
         if refs.is_empty() {
             self.basis_seen = None;
             if let Some(why) = &self.basis_suspect {
@@ -1119,6 +1134,7 @@ mod tests {
             n_used: 2,
             dispersion: 0.005,
             as_of: now() - Duration::seconds(age_secs),
+            confirmed_at: now() - Duration::seconds(age_secs),
             fingerprint: 0,
             books: vec![],
         }

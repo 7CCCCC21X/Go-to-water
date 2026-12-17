@@ -242,6 +242,7 @@ pub fn parse(
             as_of,
             source: SOURCE.into(),
             changed_at: None,
+            confirmed_at: None,
         });
     }
     out.keys = items
