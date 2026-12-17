@@ -534,6 +534,20 @@ pub struct MarketOddsPapi {
     /// 三个名字 = 三路盘（常规时间胜平负），需要市场的 draw_rule。
     #[serde(default)]
     pub names: Vec<String>,
+    /// 用哪个盘口：`winner`（默认，整场胜负）或 `to_qualify`（足球淘汰赛“谁晋级”，含加时和点球）。
+    #[serde(default)]
+    pub market: PapiMarket,
+}
+
+/// OddsPapi 上用哪个盘口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PapiMarket {
+    /// 整场胜负：两路 `moneyline`（含加时），三路 `1x2`（常规时间）
+    #[default]
+    Winner,
+    /// 足球淘汰赛谁晋级（`toqualify`，含加时和点球）：只有两路
+    ToQualify,
 }
 
 /// 一场比赛实际怎么接 OddsPapi（全局开关开着、项目确定）。见 [`AppConfig::oddspapi_target`]。
@@ -543,6 +557,7 @@ pub struct OddsPapiTarget {
     /// [A, B] 或 [A, B, 平局]
     pub names: Vec<String>,
     pub fixture_id: Option<String>,
+    pub market: PapiMarket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +624,9 @@ pub struct MarketConfig {
     pub enabled: Option<bool>,
     #[serde(default)]
     pub quoter: Option<toml::Table>,
+    /// 这场的赔率共识参数覆盖（写法同 [consensus]），优先于 [consensus_by_sport]。
+    #[serde(default)]
+    pub consensus: Option<toml::Table>,
     #[serde(default)]
     pub blackouts: Vec<Blackout>,
     #[serde(default)]
@@ -673,6 +691,10 @@ pub struct AppConfig {
     pub engine: EngineConfig,
     pub risk: RiskConfig,
     pub consensus: ConsensusConfig,
+    /// 按项目覆盖 [consensus]：键是 `esports`（所有电竞）、项目大类（`soccer`、`basketball`、
+    /// `icehockey`……）或者市场的 sport 原文（例如 `cs2`、`soccer_epl`）。依次叠加：
+    /// 全局 < esports < 大类 < sport 原文 < 这场自己的 `consensus = {...}`。写了的字段整个替换。
+    pub consensus_by_sport: BTreeMap<String, toml::Table>,
     pub quoter: QuoterConfig,
     pub toxicity: ToxicityConfig,
     pub reconcile: ReconcileConfig,
@@ -734,7 +756,7 @@ impl AppConfig {
         if !self.oddspapi.enabled {
             return None;
         }
-        let (sport_id, names, fixture_id) = match &m.oddspapi {
+        let (sport_id, names, fixture_id, market) = match &m.oddspapi {
             Some(o) => (
                 o.sport_id.or_else(|| sport_id_for(&m.sport))?,
                 o.names.clone(),
@@ -743,10 +765,11 @@ impl AppConfig {
                     .map(str::trim)
                     .filter(|f| !is_placeholder(f))
                     .map(String::from),
+                o.market,
             ),
             None => {
                 let id = sport_id_for(&m.sport).filter(|id| is_esport(*id))?;
-                (id, vec![], None)
+                (id, vec![], None, PapiMarket::Winner)
             }
         };
         let names = if names.is_empty() {
@@ -758,6 +781,7 @@ impl AppConfig {
             sport_id,
             names,
             fixture_id,
+            market,
         })
     }
 
@@ -847,6 +871,9 @@ impl AppConfig {
         cfg.schedules
             .entry("traditional".into())
             .or_insert_with(ScheduleConfig::traditional_default);
+        cfg.schedules
+            .entry("soccer".into())
+            .or_insert_with(ScheduleConfig::soccer_default);
         cfg.validate()?;
         Ok(cfg)
     }
@@ -876,6 +903,21 @@ impl AppConfig {
                 merge(&self.quoter, over).with_context(|| format!("市场 {} 的 quoter 覆盖项", m.id))
             }
         }
+    }
+
+    /// 这场比赛用的赔率共识参数：全局 [consensus]，叠加 [consensus_by_sport] 里匹配的项
+    /// （见 [`sport_keys`]），再叠加这场自己的 `consensus = {...}`。
+    pub fn consensus_for(&self, m: &MarketConfig) -> Result<ConsensusConfig> {
+        let mut c = self.consensus.clone();
+        for key in sport_keys(&m.sport) {
+            if let Some(over) = self.consensus_by_sport.get(&key) {
+                c = merge(&c, over).with_context(|| format!("consensus_by_sport.{key}"))?;
+            }
+        }
+        if let Some(over) = &m.consensus {
+            c = merge(&c, over).with_context(|| format!("市场 {} 的 consensus 覆盖项", m.id))?;
+        }
+        Ok(c)
     }
 
     pub fn schedule_for(&self, m: &MarketConfig) -> Result<&ScheduleConfig> {
@@ -930,29 +972,15 @@ impl AppConfig {
         }
         finite_range("risk.collateral_reserve", r.collateral_reserve, 0.0, 0.99)?;
 
-        let c = &self.consensus;
-        if !(c.max_margin.is_finite() && c.min_margin.is_finite() && c.max_margin > c.min_margin) {
-            bail!("consensus.max_margin 必须大于 min_margin");
+        validate_consensus(&self.consensus).context("consensus")?;
+        for key in self.consensus_by_sport.keys() {
+            let c = merge(&self.consensus, &self.consensus_by_sport[key])
+                .with_context(|| format!("consensus_by_sport.{key}"))?;
+            validate_consensus(&c).with_context(|| format!("consensus_by_sport.{key}"))?;
         }
-        if !(c.half_life_secs > 0.0 && c.max_age_secs > 0.0 && c.outlier_threshold > 0.0) {
-            bail!("consensus.half_life_secs / max_age_secs / outlier_threshold 必须为正");
-        }
-        // 无穷大 / 极大的秒数换算成时间时程序会崩溃（以前没拦）
-        let week = 7.0 * 86_400.0;
-        finite_range("consensus.half_life_secs", c.half_life_secs, 0.0, week)?;
-        finite_range("consensus.max_age_secs", c.max_age_secs, 0.0, week)?;
-        finite_range("consensus.outlier_threshold", c.outlier_threshold, 0.0, 1.0)?;
-        finite_range(
-            "consensus.single_source_dispersion",
-            c.single_source_dispersion,
-            0.0,
-            0.5,
-        )?;
-        if c.weights.values().any(|w| !w.is_finite() || *w < 0.0)
-            || !c.default_weight.is_finite()
-            || c.default_weight < 0.0
-        {
-            bail!("consensus 权重必须是非负数");
+        for m in &self.markets {
+            let c = self.consensus_for(m)?;
+            validate_consensus(&c).with_context(|| format!("市场 {} 的赔率共识参数", m.id))?;
         }
 
         let t = &self.toxicity;
@@ -1242,6 +1270,38 @@ impl AppConfig {
                     ),
                 }
             }
+            if let Some(op) = &m.oddspapi
+                && op.market == PapiMarket::ToQualify
+                && op.names.len() == 3
+            {
+                bail!(
+                    "市场 {}: oddspapi.market = \"to_qualify\"（谁晋级）只有两路，names 不能写平局",
+                    m.id
+                );
+            }
+            // 平局市场（问的是“会不会打平”）：赔率必须是三路，名字要写清两队和平局
+            if m.draw_rule == Some(DrawRule::Draw) {
+                if m.odds_api.as_ref().is_some_and(|o| o.names.len() != 3) {
+                    bail!(
+                        "市场 {}: 平局市场（draw_rule = \"draw\"）要三路赔率：odds_api.names 写 [队1, 队2, 平局]",
+                        m.id
+                    );
+                }
+                if let Some(t) = self.oddspapi_target(m)
+                    && t.names.len() != 3
+                {
+                    bail!(
+                        "市场 {}: 平局市场（draw_rule = \"draw\"）接 OddsPapi 要在 [markets.oddspapi] 写 names = [队1, 队2, 平局]",
+                        m.id
+                    );
+                }
+                if self.kalshi.enabled && m.kalshi.is_some() {
+                    bail!(
+                        "市场 {}: 平局市场（draw_rule = \"draw\"）不支持 Kalshi 参考，去掉 [markets.kalshi]",
+                        m.id
+                    );
+                }
+            }
             if let Some(op) = &m.oddspapi {
                 match op.names.len() {
                     0 | 2 => {}
@@ -1475,6 +1535,64 @@ impl AppConfig {
         }
         w
     }
+}
+
+/// 赔率共识参数的范围检查（全局和各项覆盖之后的结果都要过）。
+fn validate_consensus(c: &ConsensusConfig) -> Result<()> {
+    if !(c.max_margin.is_finite() && c.min_margin.is_finite() && c.max_margin > c.min_margin) {
+        bail!("max_margin 必须大于 min_margin");
+    }
+    if !(c.half_life_secs > 0.0 && c.max_age_secs > 0.0 && c.outlier_threshold > 0.0) {
+        bail!("half_life_secs / max_age_secs / outlier_threshold 必须为正");
+    }
+    // 无穷大 / 极大的秒数换算成时间时程序会崩溃（以前没拦）
+    let week = 7.0 * 86_400.0;
+    finite_range("half_life_secs", c.half_life_secs, 0.0, week)?;
+    finite_range("max_age_secs", c.max_age_secs, 0.0, week)?;
+    finite_range("outlier_threshold", c.outlier_threshold, 0.0, 1.0)?;
+    finite_range(
+        "single_source_dispersion",
+        c.single_source_dispersion,
+        0.0,
+        0.5,
+    )?;
+    if c.weights.values().any(|w| !w.is_finite() || *w < 0.0)
+        || !c.default_weight.is_finite()
+        || c.default_weight < 0.0
+    {
+        bail!("权重必须是非负数");
+    }
+    Ok(())
+}
+
+/// 一场比赛的 sport 能匹配 [consensus_by_sport] 里的哪些键，从宽到窄：
+/// `esports`（电竞项目）→ 项目大类（`soccer`、`basketball`……）→ sport 原文（小写）。
+pub fn sport_keys(sport: &str) -> Vec<String> {
+    use crate::feeds::oddspapi::{is_esport, sport_id_for};
+    let mut keys = Vec::new();
+    let id = sport_id_for(sport);
+    if id.is_some_and(is_esport) {
+        keys.push("esports".to_string());
+    }
+    let family = match id {
+        Some(10) => Some("soccer"),
+        Some(11) => Some("basketball"),
+        Some(12) => Some("tennis"),
+        Some(13) => Some("baseball"),
+        Some(14) => Some("americanfootball"),
+        Some(15) => Some("icehockey"),
+        Some(20) => Some("mma"),
+        Some(21) => Some("boxing"),
+        _ => None,
+    };
+    if let Some(f) = family {
+        keys.push(f.to_string());
+    }
+    let exact = sport.trim().to_lowercase();
+    if !keys.contains(&exact) {
+        keys.push(exact);
+    }
+    keys
 }
 
 /// 地址必须是 https / wss，或者是本机（测试用的本地服务）。
@@ -2087,6 +2205,95 @@ outcome_b = "Celtics"
             "bookmakers = [{}]",
             eleven.join(",")
         ))));
+    }
+
+    /// 电竞、足球各用一套锚和权重：全局 < esports / 大类 < sport 原文 < 这场自己的覆盖
+    #[test]
+    fn consensus_can_differ_by_sport_and_market() {
+        assert_eq!(sport_keys("cs2"), ["esports", "cs2"]);
+        assert_eq!(sport_keys("soccer_epl"), ["soccer", "soccer_epl"]);
+        assert_eq!(sport_keys("Soccer"), ["soccer"]);
+        assert_eq!(sport_keys("curling"), ["curling"]);
+        let text = format!(
+            "{SAMPLE}\n[consensus_by_sport.esports]\nanchors = [\"pinnacle\"]\nmax_margin = 0.12\n\n[consensus_by_sport.cs2]\nmax_margin = 0.09\n\n[consensus_by_sport.basketball]\nanchors = [\"pinnacle\", \"betfair-ex\"]\nmethod = \"shin\"\n"
+        );
+        let cfg = AppConfig::parse(&text).unwrap();
+        let cs2 = cfg.consensus_for(&cfg.markets[0]).unwrap();
+        assert_eq!(cs2.anchors, ["pinnacle"], "esports 那层");
+        assert_eq!(
+            cs2.max_margin, 0.09,
+            "sport 原文那层更后，覆盖 esports 的 0.12"
+        );
+        let nba = cfg.consensus_for(&cfg.markets[1]).unwrap();
+        assert_eq!(nba.anchors, ["pinnacle", "betfair-ex"]);
+        assert_eq!(nba.method, crate::pricing::devig::DevigMethod::Shin);
+        assert_eq!(nba.max_margin, ConsensusConfig::default().max_margin);
+        // 这场自己的覆盖最后
+        let own = text.replacen(
+            "quoter = { base_size = 20, max_net_shares = 100 }",
+            "quoter = { base_size = 20, max_net_shares = 100 }\nconsensus = { anchors = [\"betfair-ex\"] }",
+            1,
+        );
+        let cfg = AppConfig::parse(&own).unwrap();
+        assert_eq!(
+            cfg.consensus_for(&cfg.markets[0]).unwrap().anchors,
+            ["betfair-ex"]
+        );
+        // 拼错字段、超出范围：启动前就报错
+        let typo = format!("{SAMPLE}\n[consensus_by_sport.soccer]\nanchor = [\"pinnacle\"]\n");
+        assert!(AppConfig::parse(&typo).is_err());
+        let bad = format!("{SAMPLE}\n[consensus_by_sport.esports]\nmax_margin = -1\n");
+        let e = AppConfig::parse(&bad).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("consensus_by_sport.esports"),
+            "{e:#}"
+        );
+    }
+
+    /// 足球的平局市场和晋级盘：名字要写清楚，不然拿不到正确的赔率
+    #[test]
+    fn soccer_draw_and_qualify_markets_are_validated() {
+        let soccer = |extra: &str| {
+            format!(
+                "{SAMPLE}\n[[markets]]\nid = \"draw\"\nsport = \"soccer_epl\"\nschedule = \"traditional\"\nstart_time = \"2030-01-01T12:00:00Z\"\noutcome_a = \"Yes\"\noutcome_b = \"No\"\ndraw_rule = \"draw\"\n{extra}\n\n[oddspapi]\nenabled = true\n"
+            )
+        };
+        let ok = soccer("[markets.oddspapi]\nnames = [\"Arsenal\", \"Chelsea\", \"Draw\"]");
+        let cfg = AppConfig::parse(&ok).unwrap();
+        let t = cfg.oddspapi_target(&cfg.markets[2]).unwrap();
+        assert_eq!(t.sport_id, 10);
+        assert_eq!(t.names.len(), 3);
+        // 平局市场只写两个名字（或者不写，用 Yes / No）：拿不到平局的概率
+        let e = AppConfig::parse(&soccer("[markets.oddspapi]\n")).unwrap_err();
+        assert!(format!("{e:#}").contains("平局市场"), "{e:#}");
+        let e = AppConfig::parse(&soccer(
+            "[markets.odds_api]\nsport_key = \"soccer_epl\"\nnames = [\"Arsenal\", \"Chelsea\"]",
+        ))
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("odds_api.names"), "{e:#}");
+        // Kalshi 只认两队的市场，平局市场不能用它做参考
+        let k = format!(
+            "{}\n[kalshi]\nenabled = true\n",
+            ok.replace(
+                "[markets.oddspapi]",
+                "[markets.kalshi]\nevent = \"KXEPLGAME-X\"\n\n[markets.oddspapi]"
+            )
+        );
+        assert!(AppConfig::parse(&k).is_err());
+        // 晋级盘只有两路
+        let q = ok.replace(
+            "names = [\"Arsenal\", \"Chelsea\", \"Draw\"]",
+            "names = [\"Arsenal\", \"Chelsea\", \"Draw\"]\nmarket = \"to_qualify\"",
+        );
+        assert!(AppConfig::parse(&q).is_err());
+        let q = format!(
+            "{SAMPLE}\n[[markets]]\nid = \"q\"\nsport = \"soccer\"\nschedule = \"traditional\"\nstart_time = \"2030-01-01T12:00:00Z\"\noutcome_a = \"Arsenal\"\noutcome_b = \"Chelsea\"\n\n[markets.oddspapi]\nmarket = \"to_qualify\"\n\n[oddspapi]\nenabled = true\n"
+        );
+        let cfg = AppConfig::parse(&q).unwrap();
+        assert_eq!(
+            cfg.oddspapi_target(&cfg.markets[2]).unwrap().market,
+            PapiMarket::ToQualify
+        );
     }
 
     #[test]

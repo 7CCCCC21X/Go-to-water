@@ -53,6 +53,20 @@ pub struct ScheduleConfig {
     /// 开赛前多久全撤（截止）。
     #[serde(with = "dur")]
     pub cutoff_before: Duration,
+    /// 相对开赛时间的新闻窗口（例如足球首发名单），这段时间不挂单。开赛时间变了跟着变。
+    #[serde(default)]
+    pub blackouts: Vec<RelativeBlackout>,
+}
+
+/// 开赛前 `from` 到开赛前 `to` 之间不挂单（`from` > `to`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelativeBlackout {
+    #[serde(with = "dur")]
+    pub from: Duration,
+    #[serde(with = "dur")]
+    pub to: Duration,
+    pub reason: String,
 }
 
 impl ScheduleConfig {
@@ -63,6 +77,7 @@ impl ScheduleConfig {
             caution_before: Duration::hours(2),
             reduce_only_before: Duration::minutes(45),
             cutoff_before: Duration::minutes(20),
+            blackouts: vec![],
         }
     }
 
@@ -73,7 +88,38 @@ impl ScheduleConfig {
             caution_before: Duration::minutes(90),
             reduce_only_before: Duration::minutes(45),
             cutoff_before: Duration::minutes(15),
+            blackouts: vec![],
         }
+    }
+
+    /// 足球默认：首发名单通常在开赛前 60–75 分钟公布，开赛前 80 到 55 分钟不挂单（名单一出赔率
+    /// 可能跳好几美分，知道得早的人会来扫单）。名单公布后信息最透明，按谨慎阶段（价差放宽、
+    /// 数量减半）继续挂，开赛前 15 分钟只减仓、5 分钟全撤。
+    pub fn soccer_default() -> Self {
+        Self {
+            open_before: Duration::hours(24),
+            caution_before: Duration::minutes(90),
+            reduce_only_before: Duration::minutes(15),
+            cutoff_before: Duration::minutes(5),
+            blackouts: vec![RelativeBlackout {
+                from: Duration::minutes(80),
+                to: Duration::minutes(55),
+                reason: "首发名单公布".into(),
+            }],
+        }
+    }
+
+    /// 这场比赛所有的新闻窗口：配置里写死时间的，加上时间表里相对开赛时间的（按现在的开赛时间算）。
+    pub fn blackouts_for(&self, start: DateTime<Utc>, fixed: &[Blackout]) -> Vec<Blackout> {
+        fixed
+            .iter()
+            .cloned()
+            .chain(self.blackouts.iter().map(|r| Blackout {
+                start: start - r.from,
+                end: start - r.to,
+                reason: r.reason.clone(),
+            }))
+            .collect()
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -81,11 +127,20 @@ impl ScheduleConfig {
             && self.caution_before > self.reduce_only_before
             && self.reduce_only_before > self.cutoff_before
             && self.cutoff_before >= Duration::zero();
-        if ok {
-            Ok(())
-        } else {
-            Err("需要 open_before > caution_before > reduce_only_before > cutoff_before ≥ 0".into())
+        if !ok {
+            return Err(
+                "需要 open_before > caution_before > reduce_only_before > cutoff_before ≥ 0".into(),
+            );
         }
+        for b in &self.blackouts {
+            if !(b.from > b.to && b.to >= Duration::zero()) {
+                return Err(format!(
+                    "blackouts「{}」：需要 from > to ≥ 0（开赛前 from 到开赛前 to 之间不挂单）",
+                    b.reason
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn phase(&self, start: DateTime<Utc>, now: DateTime<Utc>) -> Phase {
@@ -318,6 +373,34 @@ mod tests {
             max_allowed_expiry(&cfg, start(), &b, after),
             cfg.cutoff_at(start())
         );
+    }
+
+    /// 足球默认时间表：首发名单窗口（开赛前 80 到 55 分钟）不挂单，跟着开赛时间走；
+    /// 窗口开始前挂出的单要在窗口开始前过期
+    #[test]
+    fn soccer_lineup_window_follows_the_start_time() {
+        let s = ScheduleConfig::soccer_default();
+        assert!(s.validate().is_ok());
+        let start: DateTime<Utc> = "2026-12-20T20:00:00Z".parse().unwrap();
+        let b = s.blackouts_for(start, &[]);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].start, start - Duration::minutes(80));
+        assert_eq!(b[0].end, start - Duration::minutes(55));
+        assert!(active_blackout(&b, start - Duration::minutes(70)).is_some());
+        assert!(active_blackout(&b, start - Duration::minutes(50)).is_none());
+        // 开赛推迟半小时：窗口一起推迟
+        let later = s.blackouts_for(start + Duration::minutes(30), &[]);
+        assert!(active_blackout(&later, start - Duration::minutes(70)).is_none());
+        // 窗口开始前挂的单：最晚在窗口开始时过期
+        let now = start - Duration::minutes(90);
+        assert_eq!(
+            max_allowed_expiry(&s, start, &b, now),
+            start - Duration::minutes(80)
+        );
+        // 写反了（from 比 to 小）：报错
+        let mut bad = s.clone();
+        bad.blackouts[0].from = Duration::minutes(50);
+        assert!(bad.validate().is_err());
     }
 
     #[test]

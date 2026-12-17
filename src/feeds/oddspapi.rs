@@ -28,7 +28,7 @@
 //! 万一对调的理解有误，和别家一比就会被剔除，或者两家差太多直接不报价。
 
 use super::{RefreshSignal, normalize_name};
-use crate::config::{OddsPapiConfig, OddsPapiTarget, PollTier};
+use crate::config::{OddsPapiConfig, OddsPapiTarget, PapiMarket, PollTier};
 use crate::engine::Event;
 use crate::pricing::consensus::BookQuote;
 use crate::types::MarketId;
@@ -72,7 +72,7 @@ pub fn sport_id_for(sport: &str) -> Option<u32> {
         "icehockey" | "hockey" | "nhl" => 15,
         "mma" | "ufc" => 20,
         "boxing" => 21,
-        "soccer" => 10,
+        "soccer" | "football" => 10,
         // The Odds API 的写法（basketball_nba、icehockey_nhl……）：按前缀认项目
         _ => {
             return [
@@ -304,6 +304,7 @@ pub fn pick_outcomes(
     defs: &[MarketDef],
     sport_id: u32,
     three_way: bool,
+    market: PapiMarket,
 ) -> Result<OutcomeIds, String> {
     let find = |ty: &str, period: &str| -> Vec<&MarketDef> {
         defs.iter()
@@ -320,7 +321,24 @@ pub fn pick_outcomes(
             })
             .collect()
     };
-    let (label, hits) = if three_way {
+    let (label, hits) = if market == PapiMarket::ToQualify {
+        if three_way {
+            return Err("谁晋级（toqualify）只有两路".into());
+        }
+        // 晋级盘只按盘口类型找（官方 2026-10-05 起叫 toqualify，以前误标成 moneyline）
+        let hits: Vec<&MarketDef> = defs
+            .iter()
+            .filter(|d| {
+                d.market_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("toqualify"))
+                    && d.handicap.unwrap_or(0.0).abs() < 1e-9
+                    && d.player_prop != Some(true)
+                    && d.sport_id.is_none_or(|s| s == i64::from(sport_id))
+            })
+            .collect();
+        ("toqualify", hits)
+    } else if three_way {
         let regular = find("1x2", "fulltime");
         if regular.is_empty() {
             ("1x2 / result", find("1x2", "result"))
@@ -676,8 +694,11 @@ pub fn month_key(now: DateTime<Utc>) -> String {
     format!("{:04}-{:02}", now.year(), now.month())
 }
 
-pub fn outcomes_key(sport_id: u32, three_way: bool) -> String {
-    format!("{sport_id}:{}", if three_way { 3 } else { 2 })
+pub fn outcomes_key(sport_id: u32, three_way: bool, market: PapiMarket) -> String {
+    match market {
+        PapiMarket::ToQualify => format!("{sport_id}:q"),
+        PapiMarket::Winner => format!("{sport_id}:{}", if three_way { 3 } else { 2 }),
+    }
 }
 
 /// 找比赛用的条件：项目、两队名字、配置里的开赛时间。
@@ -1191,8 +1212,9 @@ impl Session<'_> {
         &mut self,
         sport_id: u32,
         three_way: bool,
+        market: PapiMarket,
     ) -> Result<Result<OutcomeIds, String>, ApiError> {
-        let key = outcomes_key(sport_id, three_way);
+        let key = outcomes_key(sport_id, three_way, market);
         if let Some(ids) = self.ledger.cache().outcomes.get(&key) {
             return Ok(Ok(*ids));
         }
@@ -1203,17 +1225,21 @@ impl Session<'_> {
             .get("/markets", &[("sportId", sport_id.to_string())])
             .await?;
         let defs = parse_markets(&text).map_err(ApiError::Other)?;
-        // 同一份目录里两路、三路都能找就都存下来，省一次请求
+        // 同一份目录里两路、三路、晋级能找到的都存下来，省请求
         let mut found = Vec::new();
-        for tw in [false, true] {
-            if let Ok(ids) = pick_outcomes(&defs, sport_id, tw) {
-                found.push((outcomes_key(sport_id, tw), ids));
+        for (tw, mk) in [
+            (false, PapiMarket::Winner),
+            (true, PapiMarket::Winner),
+            (false, PapiMarket::ToQualify),
+        ] {
+            if let Ok(ids) = pick_outcomes(&defs, sport_id, tw, mk) {
+                found.push((outcomes_key(sport_id, tw, mk), ids));
             }
         }
         if !found.is_empty() {
             self.ledger.update(|c| c.outcomes.extend(found));
         }
-        match pick_outcomes(&defs, sport_id, three_way) {
+        match pick_outcomes(&defs, sport_id, three_way, market) {
             Ok(ids) => Ok(Ok(ids)),
             Err(e) => {
                 self.no_outcomes.insert(key, e.clone());
@@ -1429,7 +1455,7 @@ async fn poll_once(
     let mut ids_of: HashMap<usize, OutcomeIds> = HashMap::new();
     for &i in &active {
         let (sport, tw) = (ms[i].m.target.sport_id, ms[i].three_way());
-        match sess.outcomes(sport, tw).await? {
+        match sess.outcomes(sport, tw, ms[i].m.target.market).await? {
             Ok(ids) => {
                 ids_of.insert(i, ids);
             }
@@ -1955,7 +1981,11 @@ async fn check_inner(
             continue;
         }
         match sess
-            .outcomes(m.target.sport_id, m.target.names.len() == 3)
+            .outcomes(
+                m.target.sport_id,
+                m.target.names.len() == 3,
+                m.target.market,
+            )
             .await?
         {
             Ok(ids) => {
@@ -2241,7 +2271,7 @@ mod tests {
         .to_string();
         let defs = parse_markets(&text).unwrap();
         assert_eq!(
-            pick_outcomes(&defs, 11, false).unwrap(),
+            pick_outcomes(&defs, 11, false, PapiMarket::Winner).unwrap(),
             OutcomeIds {
                 one: 111,
                 two: 112,
@@ -2249,7 +2279,7 @@ mod tests {
             }
         );
         assert_eq!(
-            pick_outcomes(&defs, 11, true).unwrap(),
+            pick_outcomes(&defs, 11, true, PapiMarket::Winner).unwrap(),
             OutcomeIds {
                 one: 113,
                 two: 115,
@@ -2260,7 +2290,15 @@ mod tests {
         let weird = json!([{"marketId": 171, "sportId": 17, "period": "result", "marketType": "moneyline",
             "outcomes": [{"outcomeId": 171, "outcomeName": "Home"}, {"outcomeId": 172, "outcomeName": "Away"}]}])
         .to_string();
-        assert!(pick_outcomes(&parse_markets(&weird).unwrap(), 17, false).is_err());
+        assert!(
+            pick_outcomes(
+                &parse_markets(&weird).unwrap(),
+                17,
+                false,
+                PapiMarket::Winner
+            )
+            .is_err()
+        );
         // 两个候选：不知道用哪个
         let two = json!([
             {"marketId": 171, "period": "result", "marketType": "moneyline",
@@ -2269,9 +2307,48 @@ mod tests {
              "outcomes": [{"outcomeId": 181, "outcomeName": "1"}, {"outcomeId": 182, "outcomeName": "2"}]}
         ])
         .to_string();
-        assert!(pick_outcomes(&parse_markets(&two).unwrap(), 17, false).is_err());
+        assert!(
+            pick_outcomes(&parse_markets(&two).unwrap(), 17, false, PapiMarket::Winner).is_err()
+        );
         // 别的项目的盘口不算
-        assert!(pick_outcomes(&defs, 17, false).is_err());
+        assert!(pick_outcomes(&defs, 17, false, PapiMarket::Winner).is_err());
+    }
+
+    /// 足球淘汰赛“谁晋级”：只在写了 market = "to_qualify" 时用 toqualify 盘口（含加时和点球），
+    /// 和整场胜负分开缓存
+    #[test]
+    fn to_qualify_is_picked_only_when_asked_for() {
+        let text = json!([
+            {"marketId": 101, "sportId": 10, "handicap": 0.0, "period": "fulltime", "marketType": "1x2",
+             "outcomes": [{"outcomeId": 101, "outcomeName": "1"}, {"outcomeId": 102, "outcomeName": "X"},
+                          {"outcomeId": 103, "outcomeName": "2"}]},
+            {"marketId": 10728, "sportId": 10, "handicap": 0.0, "period": "result", "marketType": "toqualify",
+             "outcomes": [{"outcomeId": 10728, "outcomeName": "1"}, {"outcomeId": 10729, "outcomeName": "2"}]}
+        ])
+        .to_string();
+        let defs = parse_markets(&text).unwrap();
+        assert_eq!(
+            pick_outcomes(&defs, 10, false, PapiMarket::ToQualify).unwrap(),
+            OutcomeIds {
+                one: 10728,
+                two: 10729,
+                draw: None
+            }
+        );
+        assert!(pick_outcomes(&defs, 10, true, PapiMarket::ToQualify).is_err());
+        // 足球没有两路的整场胜负：不能拿晋级盘顶替
+        assert!(pick_outcomes(&defs, 10, false, PapiMarket::Winner).is_err());
+        assert_eq!(
+            pick_outcomes(&defs, 10, true, PapiMarket::Winner)
+                .unwrap()
+                .draw,
+            Some(102)
+        );
+        assert_ne!(
+            outcomes_key(10, false, PapiMarket::ToQualify),
+            outcomes_key(10, false, PapiMarket::Winner)
+        );
+        assert_eq!(sport_id_for("football"), Some(10));
     }
 
     #[test]
@@ -2682,7 +2759,8 @@ mod tests {
             l.count_request(dec);
             l.count_request(dec);
             l.update(|c| {
-                c.outcomes.insert(outcomes_key(17, false), IDS);
+                c.outcomes
+                    .insert(outcomes_key(17, false, PapiMarket::Winner), IDS);
             });
         }
         // 重启后接着算；另一个进程（check --fetch）记的也算进来：a 读过文件之后 b 又记了一次，
@@ -2757,7 +2835,12 @@ mod tests {
             requests: 0,
             limit: 2,
         };
-        assert!(sess.outcomes(17, false).await.unwrap().is_ok());
+        assert!(
+            sess.outcomes(17, false, PapiMarket::Winner)
+                .await
+                .unwrap()
+                .is_ok()
+        );
         let now = Utc::now();
         assert!(
             sess.fixtures(17, now, now + Duration::hours(1))
@@ -2776,6 +2859,7 @@ mod tests {
             sport_id: 17,
             names: vec!["Heroic".into(), "PURE".into()],
             fixture_id: None,
+            market: PapiMarket::Winner,
         };
         let s = t("2026-12-16T12:00:00Z");
         let k = fixture_key(&target, s);
@@ -2911,6 +2995,7 @@ mod tests {
                 sport_id: 17,
                 names: vec!["PURE".into(), "Heroic".into()],
                 fixture_id: None,
+                market: PapiMarket::Winner,
             },
             start,
             open_before: Duration::hours(36),
@@ -3006,6 +3091,7 @@ mod tests {
                 sport_id: 17,
                 names: vec!["Heroic".into(), "PURE".into()],
                 fixture_id: None,
+                market: PapiMarket::Winner,
             },
             start: start_in(3),
             open_before: Duration::hours(36),
@@ -3042,6 +3128,7 @@ mod tests {
                 sport_id: 17,
                 names: vec!["Heroic".into(), "PURE".into()],
                 fixture_id: None,
+                market: PapiMarket::Winner,
             },
             start: start_in(3),
             open_before: Duration::hours(36),
@@ -3080,6 +3167,7 @@ mod tests {
                 sport_id: 17,
                 names: vec!["Heroic".into(), "PURE".into()],
                 fixture_id: None,
+                market: PapiMarket::Winner,
             },
             start: start_in(h),
             open_before: Duration::hours(36),
@@ -3296,6 +3384,7 @@ mod tests {
                 sport_id: 17,
                 names: vec!["Heroic".into(), "PURE".into()],
                 fixture_id: None,
+                market: PapiMarket::Winner,
             },
             start: start_in(3),
             open_before: Duration::hours(36),

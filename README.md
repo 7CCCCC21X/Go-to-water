@@ -102,10 +102,10 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 
 | 字段 | 说明 |
 |---|---|
-| `id`、`sport`、`schedule`、`start_time`（UTC） | `schedule` 用 `esports` 或 `traditional`（决定开赛前何时收窄、何时只减仓、何时全撤） |
+| `id`、`sport`、`schedule`、`start_time`（UTC） | `schedule` 用 `esports`、`soccer` 或 `traditional`（决定开赛前何时收窄、何时只减仓、何时全撤） |
 | `outcome_a`、`outcome_b` | A / B 两队。价格一律是 A 胜的概率 |
 | `settlement_verified = true` | 只有确认 Predict、Polymarket、博彩公司三边的结算规则一致（整场胜负、弃赛、改期）后才改；否则这场不会挂单 |
-| `draw_rule` | 赔率有平局（三路）时必填：`not_a` / `split` / `void` |
+| `draw_rule` | 赔率有平局（三路）时必填：`not_a`（平局算 A 没赢）/ `split` / `void` / `draw`（这场问的就是“会不会打平”） |
 | `[markets.predict]` `market_id`、`token_a`、`token_b` | 来自 `GET /v1/markets/{id}` 的 `outcomes[].onChainId`；实盘启动时会再核对一遍，对不上直接拒绝启动 |
 | `[markets.polymarket]` `slug`（或 `token_a`） | 同一场比赛的 Polymarket 市场，作实时参考价 |
 | 赔率来源（至少一个） | 传统体育：`[markets.odds_api]` 的 `sport_key` + `names`（或 `event_id`），并开 `[odds_api] enabled = true`、设 `ODDS_API_KEY`；电竞：开 `[oddspapi] enabled = true`、设 `ODDSPAPI_API_KEY`，电竞比赛自动接（见下文）；也可以用手动赔率文件 `/data/odds.toml` |
@@ -146,6 +146,29 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 docker build -t prematch-mm .
 docker run --rm -p 8080:8080 -v "$PWD/data:/data" -e PREMATCH_CONFIG_TOML="$(cat config.toml)" -e DASHBOARD_PASSWORD=换成你的长密码 prematch-mm
 ```
+
+## 足球
+
+和电竞一起做时，下面这些是专门为足球准备的（都可以按需改）。
+
+- **时间表 `schedule = "soccer"`**：内置，不用写。
+  - 开赛前 24 小时开挂，90 分钟进入谨慎（价差放宽、数量减半），15 分钟只减仓，5 分钟全撤。
+  - 开赛前 80 到 55 分钟不挂单：首发名单通常在开赛前 60–75 分钟公布，名单一出赔率可能跳好几美分，知道得早的人会来扫单。
+  - 这个窗口相对开赛时间，开赛改期跟着变；窗口开始前挂出的单，签名的过期时间会早于窗口开始。
+  - 名单公布后信息最透明，按谨慎阶段继续挂。
+  - 要改就在配置里整段写出 `[schedules.soccer]`，`blackouts = [{ from = "80m", to = "55m", reason = "首发名单公布" }]` 也能用在别的时间表上（例如电竞的选图）。
+- **主胜、平局、客胜三个市场**：Predict / Polymarket 上一场足球通常是三个独立的“是 / 否”市场，三个都可以做，共用同一份赔率（OddsPapi 一次请求、The Odds API 一次拉取）。
+  - **主胜**：`outcome_a` = 主队，`draw_rule = "not_a"`，赔率名字 `[主队, 客队, 平局]`。
+  - **客胜**：`outcome_a` = 客队，`draw_rule = "not_a"`，赔率名字 `[客队, 主队, 平局]`。
+  - **平局**：`outcome_a` = 平局的那个结果（例如 Yes），`draw_rule = "draw"`，赔率名字 `[主队, 客队, 平局]`，价格 = 三路赔率里平局的概率。
+  - 赔率名字写在 `[markets.oddspapi] names` 或 `[markets.odds_api] names`。平局市场必须写三个名字（启动前检查）；手动赔率要按顺序写 `odds = [主队, 客队, 平]`。
+  - 平局市场不能用 Kalshi 做参考（只认两队的市场）。
+- **淘汰赛“谁晋级”**：`[markets.oddspapi] market = "to_qualify"`，用 OddsPapi 的晋级盘（含加时和点球，官方 2026-10-05 起叫 `toqualify`）。只有两路。不写就是整场胜负：足球没有两路的整场胜负盘，不会拿晋级盘顶替。
+- **按项目设锚**：`[consensus_by_sport.soccer]`、`[consensus_by_sport.esports]` 分别设 `anchors`、`weights`、`method`、`max_margin`……（写了的字段整个替换）。
+  - 键是 `esports`（所有电竞）、项目大类（`soccer`、`basketball`……）或市场的 sport 原文（`cs2`、`soccer_epl`……）。
+  - 顺序：全局 `[consensus]` < `esports` < 大类 < sport 原文 < 比赛里的 `consensus = {...}`。
+  - 例子见 `config/example.toml`：足球用 Pinnacle、Betfair、皇冠（`singbet`）、利记（`sbobet`）当锚；电竞只用 Pinnacle（电竞的 Betfair 盘口很薄）。
+- **项目写法**：`sport = "soccer"`、`"football"` 或 The Odds API 的 `soccer_epl` 这类都认得。接 OddsPapi 要写 `[markets.oddspapi]`（传统体育不自动接）。
 
 ## 电竞赔率自动拉取（OddsPapi）
 
@@ -366,7 +389,7 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | Polymarket WS / Gamma | 照官方 Rust SDK（`polymarket_client_sdk_v2` 0.9.2）源码 |
 | Kalshi | 对照官方文档 docs.kalshi.com，并用真实接口核对（2026-12-08）：事件 / 市场结构、`orderbook_fp` 只给两边买单、未知 ticker 404 / 空簿、批量订单簿、限流；实际跑一场 CS2 比赛，两队市场合并后的盘口和参考价进入引擎和看板。2026-12-09 改完轮询后再用三场 Dota 2 比赛实跑：状态复查连续进行的 80 秒里，三场的 Kalshi 数据始终只有 0–2 秒的延迟 |
 | 防操纵 | 单元测试：尘埃单不改变参考价和报价、挂一下就撤的诱导单不会成为漂移基准（关掉确认窗口时会，作对照）、拉抬只抬卖价不抬买价、一个参考市场被推开时被忽略、两边都偏离要持续 30 秒才熔断、成交消息不影响盘口 |
-| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 410 个 |
+| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 418 个 |
 | 比赛等级 / discover | 2026-12-07 用 Polymarket Gamma 真实数据核对：电竞事件都带 `eventMetadata.leagueTier`（未来 48 小时 66 场全有），按 slug 查市场的返回里也有；实盘程序跑两场真实比赛，1 级参与、4 级按 `max_tier = 3` 被排除；`discover --toml` 生成的配置能通过校验 |
 | 网页看板 | 单元测试（密码校验、每个路径都要密码、安全头、HTTP 端到端、快照内容、告警合并）；浏览器实测桌面 / 手机 / 深色三种布局、严格 CSP 下无报错、停掉程序后显示“连接中断” |
 | 容器镜像 | 本地 Docker 构建并运行：配置来自 `PREMATCH_CONFIG_TOML`、赔率文件在挂载的 `/data`、运行中更新赔率生效、JSON 日志、程序为 PID 1、SIGTERM 全撤后退出码 0 |
@@ -392,6 +415,6 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 ## 运行测试
 
 ```bash
-cargo test                                   # 410 个单元 / 集成测试
+cargo test                                   # 418 个单元 / 集成测试
 cargo clippy --all-targets -- -D warnings
 ```

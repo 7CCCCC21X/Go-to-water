@@ -102,6 +102,9 @@ pub fn pick(
     name_b: &str,
     draw_rule: Option<DrawRule>,
 ) -> Result<(KMarket, Option<KMarket>)> {
+    if draw_rule == Some(DrawRule::Draw) {
+        bail!("平局市场（draw_rule = \"draw\"）不支持 Kalshi 参考：这里只认两队的市场");
+    }
     let teams: Vec<&KMarket> = markets.iter().filter(|m| !is_tie(m)).collect();
     let has_tie = teams.len() != markets.len();
     let names = || {
@@ -812,6 +815,8 @@ mod tests {
         });
         assert!(pick(&three, "Virtus.pro", "WBT Academy", None).is_err());
         let (a, b) = pick(&three, "Virtus.pro", "WBT Academy", Some(DrawRule::NotA)).unwrap();
+        // 平局市场（问的是会不会打平）：Kalshi 这里只认两队的市场，不能当参考
+        assert!(pick(&three, "Virtus.pro", "WBT Academy", Some(DrawRule::Draw)).is_err());
         assert!(a.ticker.ends_with("-VP") && b.is_none());
         // B 队名字对不上：报错并提示用 outcome_b_name（不能默认“另一个就是 B”——可能是 A 的另一场比赛）
         let err = pick(&ms, "Virtus.pro", "Winline Academy", None)

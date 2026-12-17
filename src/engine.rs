@@ -148,6 +148,8 @@ pub struct MarketState {
     pub id: MarketId,
     pub cfg: MarketConfig,
     pub schedule: ScheduleConfig,
+    /// 这场的赔率共识参数（全局 [consensus] 叠加按项目、按市场的覆盖）
+    consensus: ConsensusConfig,
     pub quoter: Quoter,
     pub tox: Toxicity,
     pub position: Position,
@@ -504,7 +506,6 @@ impl MarketState {
 pub struct Engine {
     pub markets: BTreeMap<MarketId, MarketState>,
     engine_cfg: EngineConfig,
-    consensus_cfg: ConsensusConfig,
     tox_cfg: ToxicityConfig,
     risk_cfg: RiskConfig,
     reconcile_cfg: ReconcileConfig,
@@ -767,6 +768,7 @@ impl Engine {
                     id: m.id.clone(),
                     cfg: m.clone(),
                     schedule: cfg.schedule_for(m)?.clone(),
+                    consensus: cfg.consensus_for(m)?,
                     quoter: Quoter::new(cfg.quoter_for(m)?),
                     tox: Toxicity::default(),
                     position,
@@ -808,7 +810,6 @@ impl Engine {
         Ok(Self {
             markets,
             engine_cfg: cfg.engine.clone(),
-            consensus_cfg: cfg.consensus.clone(),
             tox_cfg: cfg.toxicity.clone(),
             risk_cfg: cfg.risk.clone(),
             reconcile_cfg: cfg.reconcile.clone(),
@@ -1509,7 +1510,7 @@ impl Engine {
             return;
         };
         let quotes: Vec<BookQuote> = m.quotes.values().cloned().collect();
-        match consensus(&quotes, &self.consensus_cfg, now, m.cfg.draw_rule) {
+        match consensus(&quotes, &m.consensus, now, m.cfg.draw_rule) {
             Some(fv) => {
                 let changed = m.anchor_fp != Some(fv.fingerprint);
                 // 定期重置要数据源真的又看到过这个价（confirmed_at），不能只看拉取时间：轮询来的
@@ -1854,6 +1855,8 @@ impl Engine {
             return;
         };
         let start = m.effective_start();
+        // 新闻窗口：这场配置里写死时间的 + 时间表里相对开赛时间的（例如足球首发名单）
+        let blackouts = m.schedule.blackouts_for(start, &m.cfg.blackouts);
         let phase = m.schedule.phase(start, now);
         let fresh_book = m
             .venue_book
@@ -1965,7 +1968,7 @@ impl Engine {
             let inputs = QuoteInputs {
                 now,
                 phase,
-                blackout: active_blackout(&m.cfg.blackouts, now).map(|b| b.reason.clone()),
+                blackout: active_blackout(&blackouts, now).map(|b| b.reason.clone()),
                 fair: m.fair.clone(),
                 anchor_seq: m.anchor_seq,
                 refs,
@@ -2019,7 +2022,7 @@ impl Engine {
             Decision::CancelAll { .. } => None,
         };
         let tick = m.quoter.cfg.tick;
-        let max_expiry = max_allowed_expiry(&m.schedule, start, &m.cfg.blackouts, now);
+        let max_expiry = max_allowed_expiry(&m.schedule, start, &blackouts, now);
         let actions = reconcile(&m.orders, plan, tick, &self.reconcile_cfg, now, max_expiry);
         for a in actions {
             match a {
@@ -2044,7 +2047,7 @@ impl Engine {
                     let Some(expires_at) = order_expiry(
                         &m.schedule,
                         start,
-                        &m.cfg.blackouts,
+                        &blackouts,
                         now,
                         self.engine_cfg.order_ttl,
                         self.engine_cfg.min_order_ttl,
@@ -4362,6 +4365,60 @@ token_b = "222"
         h.send(reference(t1, 0.53, 0.55, 1000.0), t1);
         let end = hold_unchanged(&mut h, t1, |t| odds(t, 1.95, 1.95));
         h.send(Event::Tick, end + Duration::seconds(61));
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+    }
+
+    /// 同样的赔率，电竞那场只用 Pinnacle 定价（Betfair 只做校验），足球那场两家都是锚
+    #[test]
+    fn each_market_prices_with_its_own_sport_consensus() {
+        let cfg = format!(
+            "{CFG}\n[[markets]]\nid = \"s\"\nsport = \"soccer_epl\"\nschedule = \"esports\"\nstart_time = \"2030-01-01T12:00:00Z\"\noutcome_a = \"A\"\noutcome_b = \"B\"\nsettlement_verified = true\n\n[consensus_by_sport.esports]\nanchors = [\"pinnacle\"]\n\n[consensus_by_sport.soccer]\nanchors = [\"pinnacle\", \"betfair-ex\"]\n"
+        );
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(&cfg, t0);
+        for id in ["m", "s"] {
+            let q = |book: &str, a: f64, b: f64| BookQuote {
+                bookmaker: book.into(),
+                odds: vec![a, b],
+                as_of: t0,
+                source: "odds_api".into(),
+                changed_at: None,
+                confirmed_at: None,
+            };
+            h.send(
+                Event::Odds {
+                    market: id.into(),
+                    source: "odds_api".into(),
+                    quotes: vec![q("pinnacle", 1.95, 1.95), q("betfair-ex", 1.84, 2.08)],
+                },
+                t0,
+            );
+        }
+        let p = |id: &str| h.engine.markets[id].fair.as_ref().unwrap().p;
+        assert!((p("m") - 0.5).abs() < 1e-9, "电竞只用 Pinnacle：{}", p("m"));
+        assert!(p("s") > 0.51, "足球两家都是锚：{}", p("s"));
+    }
+
+    /// 足球时间表：首发名单窗口里不挂单（之前挂的撤掉），窗口过后接着挂
+    #[test]
+    fn the_soccer_lineup_window_pauses_quoting() {
+        let cfg = CFG.replace("schedule = \"esports\"", "schedule = \"soccer\"");
+        let t0 = start() - Duration::minutes(100);
+        let mut h = Harness::new(&cfg, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
+        // 开赛前 70 分钟：名单窗口里
+        let t1 = start() - Duration::minutes(70);
+        h.send(odds(t1, 1.95, 1.95), t1);
+        assert_eq!(h.quotes(), (None, None), "{:?}", h.market().last_decision);
+        assert!(
+            format!("{:?}", h.market().last_decision).contains("首发名单"),
+            "{:?}",
+            h.market().last_decision
+        );
+        // 开赛前 50 分钟：窗口过了，赔率是新的，接着挂
+        let t2 = start() - Duration::minutes(50);
+        h.send(odds(t2, 1.95, 1.95), t2);
         assert!(h.quotes().0.is_some(), "{:?}", h.market().last_decision);
     }
 

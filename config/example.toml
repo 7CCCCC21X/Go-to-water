@@ -48,6 +48,15 @@ betfair_ex_eu = 4.0
 betfair_ex_uk = 4.0
 "betfair-ex" = 4.0
 
+# 按项目覆盖 [consensus]（写了的字段整个替换）。键：esports（所有电竞）、项目大类（soccer、basketball……）
+# 或市场的 sport 原文（cs2、soccer_epl……）。顺序：全局 < esports < 大类 < sport 原文 < 比赛里的 consensus = {...}
+# [consensus_by_sport.esports]           # 电竞的 Betfair 盘口很薄，只用 Pinnacle 当锚
+# anchors = ["pinnacle"]
+# [consensus_by_sport.soccer]            # 足球：交易所和亚洲盘都深
+# anchors = ["pinnacle", "betfair-ex", "betfair_ex_eu", "betfair_ex_uk", "singbet", "sbobet"]
+# weights = { pinnacle = 5.0, "betfair-ex" = 4.0, betfair_ex_eu = 4.0, betfair_ex_uk = 4.0, singbet = 3.0, sbobet = 3.0 }
+# groups = { betfair_ex_eu = "betfair_ex", betfair_ex_uk = "betfair_ex", "betfair-ex" = "betfair_ex" }
+
 [quoter]
 tick = 0.01                    # Predict 价格最多 3 位有效数字；确认市场支持 0.001 再改小
 min_price = 0.03
@@ -120,6 +129,15 @@ open_before = "24h"
 caution_before = "90m"
 reduce_only_before = "45m"
 cutoff_before = "15m"          # 伤病名单最终确认在开赛前 30~60 分钟，配合 blackouts 使用
+
+# [schedules.soccer] 是内置的（不写也有）：开赛前 24 小时开挂、90 分钟进入谨慎、15 分钟只减仓、5 分钟截止，
+# 开赛前 80 到 55 分钟（首发名单公布）不挂单。要改就整段写出来，例如：
+# [schedules.soccer]
+# open_before = "24h"
+# caution_before = "90m"
+# reduce_only_before = "15m"
+# cutoff_before = "5m"
+# blackouts = [{ from = "80m", to = "55m", reason = "首发名单公布" }]   # 相对开赛时间，开赛改期会跟着变
 
 [odds_api]                     # 传统体育（NBA）用 The Odds API
 enabled = false
@@ -229,7 +247,7 @@ outcome_a = "MOUZ"
 outcome_b = "THE ONE"
 # 三地（Predict / Poly / 博彩）都是“整场 BO3 胜负”，且弃赛、改期、换人规则一致后才改为 true
 settlement_verified = false
-# draw_rule = "not_a"          # 赔率有平局（三路）时必填：not_a / split / void
+# draw_rule = "not_a"          # 赔率有平局（三路）时必填：not_a（平局算 A 没赢）/ split / void / draw（这场问的就是“会不会打平”）
 # ignore_tier_rules = true     # 这场不受 [selection] 的等级规则限制
 quoter = { base_size = 30, max_net_shares = 150 }
 

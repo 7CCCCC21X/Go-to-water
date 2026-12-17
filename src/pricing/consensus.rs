@@ -61,6 +61,10 @@ pub enum DrawRule {
     Split,
     /// 平局时市场作废、按成本退款：P(A token) = P(A) / (P(A) + P(B))
     Void,
+    /// 这个市场本身问的就是“会不会打平”：A = 平局，B = 不是平局。P(A token) = P(平)。
+    /// 赔率要三路，写成 [队1, 队2, 平]（两队谁先谁后都行）。足球一场比赛的主胜、平局、客胜
+    /// 三个市场可以共用同一份赔率
+    Draw,
 }
 
 /// 去水后的多路概率 → A token 的公允概率。三路盘没有平局规则时返回 None。
@@ -71,6 +75,7 @@ pub fn binary_prob(probs: &[f64], rule: Option<DrawRule>) -> Option<f64> {
         (2, None | Some(DrawRule::Void)) => Some(probs[0]),
         (3, Some(DrawRule::NotA)) => Some(probs[0]),
         (3, Some(DrawRule::Split)) => Some(probs[0] + probs[2] / 2.0),
+        (3, Some(DrawRule::Draw)) => Some(probs[2]),
         (3, Some(DrawRule::Void)) => {
             let s = probs[0] + probs[1];
             (s > 0.0).then(|| probs[0] / s)
@@ -323,6 +328,9 @@ pub fn consensus(
                         bf.note = Some(
                             match (d.probs.len(), draw_rule) {
                                 (3, None) => "三路赔率需要在市场配置里指定 draw_rule",
+                                (2, Some(DrawRule::Draw)) => {
+                                    "这是平局市场，要三路赔率（[队1, 队2, 平]）"
+                                }
                                 (2, Some(_)) => {
                                     "这个市场平局单独结算（draw_rule），两路赔率里没有平局的概率，不能用来定价"
                                 }
@@ -681,6 +689,46 @@ mod tests {
         assert_eq!(
             odds_fingerprint([q("pinnacle", 1.9, 1.95, 300, now)].iter()),
             0xa94c_e110_b62f_2a7d
+        );
+    }
+
+    /// 平局市场：A = 平局，价格 = 三路赔率里平局的概率；两路赔率没有平局的概率，不能用
+    #[test]
+    fn the_draw_market_is_priced_from_the_draw_probability() {
+        assert_eq!(
+            binary_prob(&[0.5, 0.25, 0.25], Some(DrawRule::Draw)),
+            Some(0.25)
+        );
+        assert_eq!(binary_prob(&[0.6, 0.4], Some(DrawRule::Draw)), None);
+        let now = Utc::now();
+        let three = BookQuote {
+            bookmaker: "pinnacle".into(),
+            odds: vec![2.0, 4.0, 4.0],
+            as_of: now,
+            source: "test".into(),
+            changed_at: None,
+            confirmed_at: None,
+        };
+        let fv = consensus(
+            std::slice::from_ref(&three),
+            &ConsensusConfig::default(),
+            now,
+            Some(DrawRule::Draw),
+        )
+        .unwrap();
+        assert!((fv.p - 0.25).abs() < 1e-9, "{}", fv.p);
+        let two = BookQuote {
+            odds: vec![1.9, 1.9],
+            ..three
+        };
+        assert!(
+            consensus(
+                &[two],
+                &ConsensusConfig::default(),
+                now,
+                Some(DrawRule::Draw)
+            )
+            .is_none()
         );
     }
 

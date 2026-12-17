@@ -524,8 +524,11 @@ fn cmd_quote(args: QuoteArgs, schedule: String, config: Option<PathBuf>) -> Resu
             match schedule.as_str() {
                 "esports" => ScheduleConfig::esports_default(),
                 "traditional" => ScheduleConfig::traditional_default(),
+                "soccer" => ScheduleConfig::soccer_default(),
                 other => {
-                    bail!("未知时间表 '{other}'（不带 --config 时只有 esports / traditional）")
+                    bail!(
+                        "未知时间表 '{other}'（不带 --config 时只有 esports / traditional / soccer）"
+                    )
                 }
             },
         ),
@@ -908,8 +911,15 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
                         for n in notes {
                             println!("  · {n}");
                         }
-                        let max_age = chrono::Duration::seconds(cfg.consensus.max_age_secs as i64);
                         for (id, qs) in &map {
+                            // 每场的共识参数可能按项目覆盖过（例如足球、电竞的报价年龄上限不同）
+                            let max_age_secs = cfg
+                                .markets
+                                .iter()
+                                .find(|m| &m.id == id)
+                                .and_then(|m| cfg.consensus_for(m).ok())
+                                .map_or(cfg.consensus.max_age_secs, |c| c.max_age_secs);
+                            let max_age = chrono::Duration::seconds(max_age_secs as i64);
                             let newest = qs.iter().map(|q| q.as_of).max().unwrap_or(now);
                             println!(
                                 "  ✓ {id}：{} 条（{}），最新读数距今 {}",
@@ -1407,7 +1417,10 @@ async fn check_fetch_oddspapi(
             match (&b.quote, &b.note) {
                 (Some(q), _) => {
                     usable += 1;
-                    let fair = prematch_mm::pricing::devig::devig(&q.odds, cfg.consensus.method)
+                    let method = cfg
+                        .consensus_for(m)
+                        .map_or(cfg.consensus.method, |c| c.method);
+                    let fair = prematch_mm::pricing::devig::devig(&q.odds, method)
                         .ok()
                         .and_then(|d| {
                             prematch_mm::pricing::consensus::binary_prob(&d.probs, m.draw_rule)
