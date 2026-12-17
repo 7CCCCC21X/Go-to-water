@@ -39,6 +39,8 @@ pub struct SavedMarket {
     pub anchor_ref_value: Option<f64>,
     /// 锚定时刻各参考市场的确认价（"polymarket" / "kalshi" → 价格）
     pub anchor_ref_values: BTreeMap<String, f64>,
+    /// 看板上改过的时间安排（覆盖配置，直到在看板上恢复）
+    pub schedule_override: Option<crate::strategy::schedule::ScheduleConfig>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

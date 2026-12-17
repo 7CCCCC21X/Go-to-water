@@ -11,8 +11,8 @@ use crate::config::{
     AppConfig, EngineConfig, MarketConfig, Mode, SelectionConfig, quoter_with_overrides,
 };
 use crate::dashboard::{
-    BookView, EngineView, FillView, LevelView, MarketView, OrderView, PositionView, RefView,
-    VenueView, exec_label, finite, side_label, status_label,
+    BookView, ControlAction, EngineView, FillView, LevelView, MarketView, OrderView, PositionView,
+    RefView, ScheduleView, VenueView, clean_text, exec_label, finite, side_label, status_label,
 };
 use crate::feeds::RefreshSignal;
 use crate::monitor::SourceMonitor;
@@ -148,6 +148,10 @@ pub struct MarketState {
     pub id: MarketId,
     pub cfg: MarketConfig,
     pub schedule: ScheduleConfig,
+    /// 配置里的时间安排（看板上改过之后，点“恢复”回到它）
+    config_schedule: ScheduleConfig,
+    /// 时间安排是看板上改的（覆盖配置，写进状态文件）
+    schedule_overridden: bool,
     /// 这场的赔率共识参数（全局 [consensus] 叠加按项目、按市场的覆盖）
     consensus: ConsensusConfig,
     pub quoter: Quoter,
@@ -768,6 +772,8 @@ impl Engine {
                     id: m.id.clone(),
                     cfg: m.clone(),
                     schedule: cfg.schedule_for(m)?.clone(),
+                    config_schedule: cfg.schedule_for(m)?.clone(),
+                    schedule_overridden: false,
                     consensus: cfg.consensus_for(m)?,
                     quoter: Quoter::new(cfg.quoter_for(m)?),
                     tox: Toxicity::default(),
@@ -867,6 +873,18 @@ impl Engine {
             if let Some(why) = &sm.suspect {
                 warn!(market = %id, "重启前锚存疑：{why}。参考市场恢复并和锚对得上之前不挂单；确认没问题可以运行 prematch-mm unhalt {id}");
                 m.quoter.restore_suspect(why.clone());
+            }
+            if let Some(s) = &sm.schedule_override {
+                match s.validate() {
+                    Ok(()) => {
+                        info!(market = %id, "这场用看板上改过的时间安排（配置里的不生效），要用配置的在看板上点“恢复配置”");
+                        m.schedule = s.clone();
+                        m.schedule_overridden = true;
+                    }
+                    Err(e) => {
+                        warn!(market = %id, "状态文件里看板改过的时间安排不对（{e}），改用配置里的")
+                    }
+                }
             }
             if let (Some(fp), Some(t)) = (sm.anchor_fp, sm.anchor_ref_time) {
                 // 漂移基准：新进程拿到同一组赔率（指纹相同）时沿用，重启前的漂移不会被抹掉
@@ -1003,6 +1021,7 @@ impl Engine {
                     anchor_ref_time: m.anchor_ref_time.filter(|_| has_ref),
                     anchor_ref_value,
                     anchor_ref_values,
+                    schedule_override: m.schedule_overridden.then(|| m.schedule.clone()),
                 },
             );
         }
@@ -2357,6 +2376,12 @@ impl Engine {
                     },
                     committed: m.committed(),
                     mark_pnl: mark_price.map(|p| m.position.mark(p)),
+                    schedule: ScheduleView::of(
+                        &m.cfg.schedule,
+                        &m.schedule,
+                        &m.cfg.blackouts,
+                        m.schedule_overridden,
+                    ),
                 }
             })
             .collect();
@@ -2410,7 +2435,94 @@ impl Engine {
         );
     }
 
-    /// 人工暂停一场（`prematch-mm halt`）：熔断并落盘，之后要 unhalt 才恢复。
+    /// 看板发来的操作。返回给人看的结果（成功）或原因（没做）。
+    pub fn control(&mut self, action: ControlAction, now: DateTime<Utc>) -> Result<String, String> {
+        let known = |e: &Self, id: &str| {
+            e.markets
+                .contains_key(id)
+                .then_some(())
+                .ok_or_else(|| format!("没有这场比赛：{id}（不在配置里或没启用）"))
+        };
+        match action {
+            ControlAction::SetSchedule { market, schedule } => {
+                known(self, &market)?;
+                let new = schedule.to_schedule()?;
+                let m = self.markets.get_mut(&market).expect("上面查过");
+                let old = m.schedule.clone();
+                m.schedule = new.clone();
+                m.schedule_overridden = new != m.config_schedule;
+                let mm = |d: Duration| d.num_minutes();
+                warn!(
+                    market = %market,
+                    "看板修改了时间安排：开始挂单 {}→{}、谨慎 {}→{}、只减仓 {}→{}、截止 {}→{} 分钟（开赛前），停挂窗口 {} 个",
+                    mm(old.open_before),
+                    mm(new.open_before),
+                    mm(old.caution_before),
+                    mm(new.caution_before),
+                    mm(old.reduce_only_before),
+                    mm(new.reduce_only_before),
+                    mm(old.cutoff_before),
+                    mm(new.cutoff_before),
+                    new.blackouts.len()
+                );
+                self.persist(now);
+                // 马上生效：截止提前了的话，签名过期时间晚于新截止时刻的挂单这一轮就撤
+                self.evaluate_all(now);
+                Ok(format!(
+                    "已保存：开赛前 {} 分钟截止撤单（重启也保持）",
+                    mm(new.cutoff_before)
+                ))
+            }
+            ControlAction::ResetSchedule { market } => {
+                known(self, &market)?;
+                let m = self.markets.get_mut(&market).expect("上面查过");
+                m.schedule = m.config_schedule.clone();
+                m.schedule_overridden = false;
+                warn!(market = %market, "看板恢复了配置里的时间安排");
+                self.persist(now);
+                self.evaluate_all(now);
+                Ok("已恢复配置里的时间安排".into())
+            }
+            ControlAction::Halt { market, reason } => {
+                let all = market.eq_ignore_ascii_case("all");
+                if !all {
+                    known(self, &market)?;
+                }
+                let reason = clean_text(&reason, 100);
+                let reason = if reason.is_empty() {
+                    "看板手动暂停".to_string()
+                } else {
+                    format!("看板：{reason}")
+                };
+                self.manual_halt(&market, &reason, now);
+                Ok(if all {
+                    "已暂停全部比赛，挂单正在撤销".into()
+                } else {
+                    "已暂停，挂单正在撤销".into()
+                })
+            }
+            ControlAction::Unhalt { market } => {
+                known(self, &market)?;
+                let m = &self.markets[&market];
+                if m.quoter.halted().is_none()
+                    && m.quoter.suspect().is_none()
+                    && m.unknown_floor == 0.0
+                {
+                    return Ok("这场没有暂停，不用恢复".into());
+                }
+                if m.unknown_floor > 0.0 {
+                    return Err(
+                        "持仓未核实，不能在线恢复：重新部署一次（启动时会从链上重新同步持仓），核对没问题后再恢复"
+                            .into(),
+                    );
+                }
+                self.unhalt(&market, now);
+                Ok("已恢复，满足条件就会重新挂单".into())
+            }
+        }
+    }
+
+    /// 人工暂停一场（`prematch-mm halt` 或看板）：熔断并落盘，之后要 unhalt 才恢复。
     pub fn manual_halt(&mut self, id: &str, reason: &str, now: DateTime<Utc>) {
         let ids: Vec<MarketId> = if id.eq_ignore_ascii_case("all") {
             self.markets.keys().cloned().collect()
@@ -5479,6 +5591,160 @@ token_b = "444"
         );
         let (_, saved) = StateStore::open(path.clone(), "live").unwrap();
         assert!(saved.markets["m"].halted.is_some(), "暂停要落盘");
+    }
+
+    fn edit(open: f64, caution: f64, reduce: f64, cutoff: f64) -> crate::dashboard::ScheduleEdit {
+        crate::dashboard::ScheduleEdit {
+            open_before_mins: open,
+            caution_before_mins: caution,
+            reduce_only_before_mins: reduce,
+            cutoff_before_mins: cutoff,
+            blackouts: vec![],
+        }
+    }
+
+    /// 看板改时间安排：马上生效（截止提前到现在之前 → 撤单），写进状态文件，重启后还在；
+    /// 恢复配置后回到原来的
+    #[test]
+    fn dashboard_schedule_edits_apply_at_once_and_survive_restart() {
+        let path = tmp_state("sched");
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        with_store(&mut l.e, &path, "live", t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        l.accept_all(t0);
+        assert!(l.m().orders.iter().any(|o| o.is_active()));
+        l.cmds();
+        // 不合理的：顺序不对 / 截止 0 分钟 / 没有这场
+        let bad = l.e.control(
+            ControlAction::SetSchedule {
+                market: "m".into(),
+                schedule: edit(60.0, 120.0, 45.0, 20.0),
+            },
+            t0,
+        );
+        assert!(bad.unwrap_err().contains("顺序"));
+        assert!(
+            l.e.control(
+                ControlAction::SetSchedule {
+                    market: "m".into(),
+                    schedule: edit(600.0, 120.0, 45.0, 0.0)
+                },
+                t0
+            )
+            .is_err()
+        );
+        assert!(
+            l.e.control(ControlAction::ResetSchedule { market: "x".into() }, t0)
+                .is_err()
+        );
+        assert_eq!(l.m().schedule.cutoff_before, Duration::minutes(20), "没改");
+        // 截止改成开赛前 6 小时（现在是开赛前 5 小时）：马上撤单
+        let ok = l.e.control(
+            ControlAction::SetSchedule {
+                market: "m".into(),
+                schedule: edit(36.0 * 60.0, 8.0 * 60.0, 7.0 * 60.0, 6.0 * 60.0),
+            },
+            t0,
+        );
+        assert!(ok.unwrap().contains("360"), "回执里有新的截止时间");
+        assert!(
+            l.cmds()
+                .iter()
+                .any(|c| matches!(c, VenueCommand::Cancel { .. })),
+            "截止提前到现在之前，要撤单"
+        );
+        let view = l.e.snapshot(t0);
+        assert!(view.markets[0].schedule.overridden);
+        assert_eq!(view.markets[0].schedule.cutoff_before_mins, 360.0);
+        // 重启：状态文件里的时间安排还在
+        let mut l2 = Live::new(CFG_LIVE, t0);
+        with_store(&mut l2.e, &path, "live", t0);
+        assert_eq!(l2.m().schedule.cutoff_before, Duration::hours(6));
+        // 恢复配置
+        assert!(
+            l2.e.control(ControlAction::ResetSchedule { market: "m".into() }, t0)
+                .is_ok()
+        );
+        assert_eq!(l2.m().schedule.cutoff_before, Duration::minutes(20));
+        assert!(!l2.e.snapshot(t0).markets[0].schedule.overridden);
+        let (_, saved) = StateStore::open(path.clone(), "live").unwrap();
+        assert!(saved.markets["m"].schedule_override.is_none());
+        // 状态文件里看板改的时间安排坏了（截止比开始挂单还早）：不用它，用配置里的
+        let (mut store, mut saved) = StateStore::open(path.clone(), "live").unwrap();
+        let mut broken = l2.m().schedule.clone();
+        broken.cutoff_before = Duration::hours(40);
+        saved.markets.get_mut("m").unwrap().schedule_override = Some(broken);
+        store.save(&saved, t0).unwrap();
+        let mut l3 = Live::new(CFG_LIVE, t0);
+        with_store(&mut l3.e, &path, "live", t0);
+        assert_eq!(l3.m().schedule.cutoff_before, Duration::minutes(20));
+        assert!(!l3.e.snapshot(t0).markets[0].schedule.overridden);
+    }
+
+    /// 看板暂停 / 恢复：暂停撤单并落盘；恢复后重新挂单；持仓未核实的不能在线恢复
+    #[test]
+    fn dashboard_pause_and_resume() {
+        let path = tmp_state("pause");
+        let t0 = start() - Duration::hours(5);
+        let mut l = Live::new(CFG_LIVE, t0);
+        with_store(&mut l.e, &path, "live", t0);
+        l.e.handle(odds(t0, 1.95, 1.95), t0);
+        l.accept_all(t0);
+        l.cmds();
+        let unknown = l.e.control(
+            ControlAction::Halt {
+                market: "x".into(),
+                reason: String::new(),
+            },
+            t0,
+        );
+        assert!(unknown.unwrap_err().contains("没有这场比赛"));
+        let r = l.e.control(
+            ControlAction::Halt {
+                market: "m".into(),
+                reason: "看一下\u{7}结算规则".into(),
+            },
+            t0,
+        );
+        assert!(r.is_ok());
+        assert!(
+            l.m()
+                .quoter
+                .halted()
+                .is_some_and(|h| h.contains("看板：看一下结算规则")),
+            "原因去掉控制字符：{:?}",
+            l.m().quoter.halted()
+        );
+        assert!(
+            l.cmds()
+                .iter()
+                .any(|c| matches!(c, VenueCommand::Cancel { .. }))
+        );
+        let (_, saved) = StateStore::open(path.clone(), "live").unwrap();
+        assert!(saved.markets["m"].halted.is_some());
+        let t1 = t0 + Duration::seconds(30);
+        assert!(
+            l.e.control(ControlAction::Unhalt { market: "m".into() }, t1)
+                .unwrap()
+                .contains("已恢复")
+        );
+        assert!(l.m().quoter.halted().is_none());
+        // 持仓未核实
+        l.e.markets.get_mut("m").unwrap().unknown_floor = 10.0;
+        l.e.control(
+            ControlAction::Halt {
+                market: "all".into(),
+                reason: String::new(),
+            },
+            t1,
+        )
+        .unwrap();
+        let e =
+            l.e.control(ControlAction::Unhalt { market: "m".into() }, t1)
+                .unwrap_err();
+        assert!(e.contains("持仓未核实"), "{e}");
+        assert!(l.m().quoter.halted().is_some());
     }
 
     // ───── 防操纵（参考市场）─────

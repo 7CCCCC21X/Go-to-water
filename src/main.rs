@@ -2389,6 +2389,7 @@ async fn cmd_run(
     let commit: Option<String> = std::env::var("RAILWAY_GIT_COMMIT_SHA")
         .ok()
         .map(|s| s.chars().take(7).collect());
+    let dash_controls = dash_cfg.as_ref().is_some_and(|d| d.controls);
     let snapshot_of = |engine: &Engine| {
         let now = Utc::now();
         dashboard::Snapshot {
@@ -2397,20 +2398,30 @@ async fn cmd_run(
             version: env!("CARGO_PKG_VERSION"),
             commit: commit.clone(),
             mode,
+            controls: dash_controls,
             engine: engine.snapshot(now),
             alerts: alerts.recent(50),
         }
     };
-    let publisher = match &dash_cfg {
+    let (publisher, mut ctl_rx) = match &dash_cfg {
         Some(d) => {
-            let p = dashboard::start(d).await?;
+            let (p, ctl) = dashboard::start(d).await?;
             p.publish(&snapshot_of(&engine));
-            info!(addr = %d.addr, "网页看板已启动（需要密码，用户名随意）");
-            Some(p)
+            info!(
+                addr = %d.addr,
+                controls = d.controls,
+                "网页看板已启动（需要密码，用户名随意）{}",
+                if d.controls {
+                    "；可以在看板上改时间安排、暂停 / 恢复（不想要就设 DASHBOARD_READONLY=true）"
+                } else {
+                    "；只读"
+                }
+            );
+            (Some(p), ctl)
         }
         None => {
             info!("网页看板未启用：设置环境变量 DASHBOARD_PASSWORD（至少 12 个字符）即可启用");
-            None
+            (None, None)
         }
     };
     let mut dash_tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -2501,6 +2512,20 @@ async fn cmd_run(
                 }
             }
             Some(ev) = ev_rx.recv() => process(&mut engine, ev, &mut paper, &mut cmd_rx),
+            Some(req) = async {
+                match ctl_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let r = engine.control(req.action, Utc::now());
+                let _ = req.reply.send(r);
+                // 撤单 / 下单马上交给交易所（模拟盘）；看板马上看到结果
+                process(&mut engine, Event::Tick, &mut paper, &mut cmd_rx);
+                if let Some(p) = &publisher {
+                    p.publish(&snapshot_of(&engine));
+                }
+            }
         }
     }
 
