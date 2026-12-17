@@ -504,7 +504,8 @@ pub struct Engine {
     risk_cfg: RiskConfig,
     reconcile_cfg: ReconcileConfig,
     venue_tx: UnboundedSender<VenueCommand>,
-    refresh: Option<RefreshSignal>,
+    /// 赔率源的“请尽快刷新”信号（每个轮询赔率的来源一个）
+    refresh: Vec<RefreshSignal>,
     next_client_id: u64,
     /// 退出中：之后的每次评估都只撤不挂（否则撤单回执触发的重新评估会再挂新单）。
     shutting_down: bool,
@@ -739,7 +740,7 @@ impl Engine {
     pub fn new(
         cfg: &AppConfig,
         venue_tx: UnboundedSender<VenueCommand>,
-        refresh: Option<RefreshSignal>,
+        refresh: Vec<RefreshSignal>,
         now: DateTime<Utc>,
     ) -> Result<Self> {
         let mut markets = BTreeMap::new();
@@ -1116,22 +1117,34 @@ impl Engine {
                     }
                 }
                 self.recompute_fair(&market, now);
-                // 数据源监控：每家公司去水后的价格，按它自己的读数时间记
+                // 数据源监控：每家公司去水后的价格，按它自己的读数时间记。数据源给了变价时间
+                // （OddsPapi 的 changedAt）就用变价时间：轮询来的报价按拉取时间记的话，所有公司
+                // 都像是在拉取那一刻同时变的，分不出谁先动
                 if self.monitor.enabled() {
-                    let books: Vec<(String, f64, f64)> = self
+                    let books: Vec<(String, f64, DateTime<Utc>)> = self
                         .markets
                         .get(&market)
-                        .and_then(|m| m.fair.as_ref())
-                        .map(|f| {
+                        .and_then(|m| Some((m, m.fair.as_ref()?)))
+                        .map(|(m, f)| {
                             f.books
                                 .iter()
                                 .filter(|b| b.p.is_finite())
-                                .map(|b| (b.bookmaker.clone(), b.p, b.age_secs))
+                                .map(|b| {
+                                    let read = now
+                                        - Duration::milliseconds(
+                                            (b.age_secs.max(0.0) * 1000.0) as i64,
+                                        );
+                                    let changed = m
+                                        .quotes
+                                        .get(&b.bookmaker)
+                                        .and_then(|q| q.changed_at)
+                                        .map_or(read, |c| c.min(read));
+                                    (b.bookmaker.clone(), b.p, changed)
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
-                    for (book, p, age) in books {
-                        let t = now - Duration::milliseconds((age.max(0.0) * 1000.0) as i64);
+                    for (book, p, t) in books {
                         self.monitor.observe(&market, &book, t, p, now);
                     }
                 }
@@ -1967,9 +1980,10 @@ impl Engine {
             refresh_anchor: true,
             ..
         } = &decision
-            && let Some(r) = &self.refresh
         {
-            r.request(&m.id);
+            for r in &self.refresh {
+                r.request(&m.id);
+            }
         }
 
         let plan = match &decision {
@@ -2715,7 +2729,7 @@ settlement_verified = true
             let (tx, cmd_rx) = mpsc::unbounded_channel();
             let refresh = RefreshSignal::default();
             Self {
-                engine: Engine::new(&cfg, tx, Some(refresh.clone()), now).unwrap(),
+                engine: Engine::new(&cfg, tx, vec![refresh.clone()], now).unwrap(),
                 venue: PaperVenue::new(0.0),
                 cmd_rx,
                 refresh,
@@ -2772,6 +2786,7 @@ settlement_verified = true
             odds: vec![a, b],
             as_of,
             source: "odds_api".into(),
+            changed_at: None,
         }
     }
 
@@ -3013,7 +3028,7 @@ token_b = "222"
             let cfg = AppConfig::parse(cfg).unwrap();
             let (tx, rx) = mpsc::unbounded_channel();
             Self {
-                e: Engine::new(&cfg, tx, None, now).unwrap(),
+                e: Engine::new(&cfg, tx, vec![], now).unwrap(),
                 rx,
             }
         }
@@ -3939,6 +3954,7 @@ token_b = "222"
         let mut h = Harness::new(CFG, t0);
         let future = BookQuote {
             source: crate::feeds::manual::SOURCE.into(),
+            changed_at: None,
             ..quote("pinnacle", 1.95, 1.95, t0 + Duration::hours(8))
         };
         h.send(
@@ -3955,6 +3971,7 @@ token_b = "222"
             source: crate::feeds::manual::SOURCE.into(),
             quotes: vec![BookQuote {
                 source: crate::feeds::manual::SOURCE.into(),
+                changed_at: None,
                 ..quote("pinnacle", a, b, at)
             }],
         };
@@ -4516,7 +4533,7 @@ token_b = "222"
         let t0 = start() - Duration::hours(5);
         let cfg = AppConfig::parse(CFG).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut e = Engine::new(&cfg, tx, None, t0).unwrap();
+        let mut e = Engine::new(&cfg, tx, vec![], t0).unwrap();
         e.handle(odds(t0, 1.95, 1.95), t0);
         let id = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|c| match c {
@@ -4547,7 +4564,7 @@ token_b = "222"
         let t0 = start() - Duration::hours(5);
         let cfg = AppConfig::parse(CFG).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut e = Engine::new(&cfg, tx, None, t0).unwrap();
+        let mut e = Engine::new(&cfg, tx, vec![], t0).unwrap();
         e.handle(odds(t0, 1.95, 1.95), t0);
         let places: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|c| match c {
@@ -4614,7 +4631,7 @@ token_b = "222"
         let t0 = start() - Duration::hours(5);
         let cfg = AppConfig::parse(CFG).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut e = Engine::new(&cfg, tx, None, t0).unwrap();
+        let mut e = Engine::new(&cfg, tx, vec![], t0).unwrap();
         e.handle(odds(t0, 1.95, 1.95), t0);
         let bid_id = std::iter::from_fn(|| rx.try_recv().ok())
             .find_map(|c| match c {
@@ -4668,7 +4685,7 @@ token_b = "222"
         let t0 = start() - Duration::hours(5);
         let cfg = AppConfig::parse(CFG).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut e = Engine::new(&cfg, tx, None, t0).unwrap();
+        let mut e = Engine::new(&cfg, tx, vec![], t0).unwrap();
         e.handle(odds(t0, 1.95, 1.95), t0);
         let ids: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|c| match c {
@@ -4732,7 +4749,7 @@ token_b = "222"
         let t0 = start() - Duration::hours(5);
         let cfg = AppConfig::parse(CFG).unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut e = Engine::new(&cfg, tx, None, t0).unwrap();
+        let mut e = Engine::new(&cfg, tx, vec![], t0).unwrap();
         e.handle(odds(t0, 1.95, 1.95), t0);
         let placed: Vec<VenueCommand> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(placed.len(), 2);
@@ -5172,6 +5189,7 @@ token_b = "444"
                 source: crate::feeds::manual::SOURCE.into(),
                 quotes: vec![BookQuote {
                     source: crate::feeds::manual::SOURCE.into(),
+                    changed_at: None,
                     ..quote("pinnacle", 1.85, 2.0, t1)
                 }],
             },
@@ -5700,6 +5718,39 @@ token_b = "444"
         let predict = view.sources.iter().find(|s| s.source == "predict").unwrap();
         assert_eq!(predict.median_lag_secs, Some(40.0), "{predict:?}");
         assert!(view.source_joint_moves >= 1);
+    }
+
+    /// 轮询来的报价（OddsPapi）：拉取时间比变价晚了 25 秒，监控按数据源给的变价时间
+    /// （changedAt）算谁先动，不按拉取时间。否则定时拉取的公司永远显得比推送的市场慢一个拉取间隔
+    #[test]
+    fn the_source_monitor_uses_the_bookmaker_change_time_when_given() {
+        let t0 = start() - Duration::hours(5);
+        let mut h = Harness::new(CFG, t0);
+        h.send(odds(t0, 1.95, 1.95), t0);
+        idle_with_reference(&mut h, t0, t0 + Duration::seconds(20), 0.49, 0.51);
+        // Polymarket 先涨到 0.53
+        let t1 = t0 + Duration::seconds(60);
+        idle_with_reference(&mut h, t1, t1 + Duration::seconds(20), 0.52, 0.54);
+        // Pinnacle 在 t1 + 5 秒变价，30 秒后才被拉到
+        let t2 = t1 + Duration::seconds(30);
+        let mut q = quote("pinnacle", 1.82, 2.08, t2);
+        q.source = crate::feeds::oddspapi::SOURCE.into();
+        q.changed_at = Some(t1 + Duration::seconds(5));
+        h.send(
+            Event::Odds {
+                market: "m".into(),
+                source: crate::feeds::oddspapi::SOURCE.into(),
+                quotes: vec![q],
+            },
+            t2,
+        );
+        let view = h.engine.snapshot(t2 + Duration::seconds(5));
+        let pin = view
+            .sources
+            .iter()
+            .find(|s| s.source == "pinnacle")
+            .expect("pinnacle");
+        assert_eq!(pin.median_lag_secs, Some(5.0), "{:?}", view.sources);
     }
 
     /// 参考盘口每 5 秒一帧、定时器每 5 秒一次，持续到 `to`。

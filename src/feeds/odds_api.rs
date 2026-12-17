@@ -148,6 +148,7 @@ pub fn quotes_for(event: &OddsEvent, names: &[String], now: DateTime<Utc>) -> Ve
                 odds,
                 as_of: updated.min(now),
                 source: SOURCE.into(),
+                changed_at: None,
             });
         }
     }

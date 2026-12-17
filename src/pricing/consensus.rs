@@ -30,6 +30,9 @@ pub struct BookQuote {
     pub as_of: DateTime<Utc>,
     /// 数据来源（"odds_api" / "manual"），用于来源失效时只清掉该来源的报价。
     pub source: String,
+    /// 数据源给出的最近一次变价时间（OddsPapi 的 `changedAt`）。只给数据源监控判断“谁先动”用，
+    /// 不参与定价：价格几个小时没变很正常，不代表报价过期（过期看 `as_of`）。
+    pub changed_at: Option<DateTime<Utc>>,
 }
 
 /// 三路盘里平局时，我们挂单的二元市场怎么结算。
@@ -107,6 +110,8 @@ impl Default for ConsensusConfig {
         weights.insert("pinnacle".to_string(), 5.0);
         weights.insert("betfair_ex_eu".to_string(), 4.0);
         weights.insert("betfair_ex_uk".to_string(), 4.0);
+        // OddsPapi 里 Betfair 交易所的 slug
+        weights.insert("betfair-ex".to_string(), 4.0);
         Self {
             method: DevigMethod::Power,
             max_margin: 0.10,
@@ -117,14 +122,17 @@ impl Default for ConsensusConfig {
                 "pinnacle".into(),
                 "betfair_ex_eu".into(),
                 "betfair_ex_uk".into(),
+                "betfair-ex".into(),
             ],
             weights,
             default_weight: 1.0,
             outlier_threshold: 0.04,
             single_source_dispersion: 0.01,
+            // 同一个交易所在 The Odds API（分欧洲、英国两个站点）和 OddsPapi 里的名字
             groups: [
                 ("betfair_ex_eu", "betfair_ex"),
                 ("betfair_ex_uk", "betfair_ex"),
+                ("betfair-ex", "betfair_ex"),
             ]
             .into_iter()
             .map(|(k, g)| (k.to_string(), g.to_string()))
@@ -552,6 +560,7 @@ mod tests {
             odds: vec![a, b],
             as_of: now - Duration::seconds(age_secs),
             source: "test".into(),
+            changed_at: None,
         }
     }
 
@@ -656,6 +665,7 @@ mod tests {
             odds: vec![2.50, 3.40, 2.90],
             as_of: now,
             source: "test".into(),
+            changed_at: None,
         };
         assert!(consensus(std::slice::from_ref(&three), &cfg, now, None).is_none());
         let d = devig(&three.odds, DevigMethod::Power).unwrap().probs;

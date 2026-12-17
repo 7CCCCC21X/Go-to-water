@@ -25,7 +25,7 @@ use clap::{Parser, Subcommand};
 use prematch_mm::config::{AppConfig, Mode, PaperFillSource};
 use prematch_mm::dashboard;
 use prematch_mm::engine::{Engine, Event};
-use prematch_mm::feeds::{RefreshSignal, kalshi, manual, odds_api, polymarket};
+use prematch_mm::feeds::{RefreshSignal, kalshi, manual, odds_api, oddspapi, polymarket};
 use prematch_mm::logging;
 use prematch_mm::pricing::book::RefSource;
 use prematch_mm::pricing::consensus::{BookQuote, ConsensusConfig, FairValue, consensus};
@@ -291,6 +291,7 @@ fn parse_books(books: &[String], now: chrono::DateTime<Utc>) -> Result<Vec<BookQ
             odds,
             as_of: now,
             source: "cli".into(),
+            changed_at: None,
         });
     }
     Ok(quotes)
@@ -816,6 +817,12 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
             cfg.odds_api.api_key_env
         ));
     }
+    if show(&cfg.oddspapi.api_key_env, cfg.oddspapi.enabled) {
+        issues.push(format!(
+            "oddspapi 已启用，但没设环境变量 {}（在 oddspapi.io 注册后拿到的 API key）",
+            cfg.oddspapi.api_key_env
+        ));
+    }
     show("DASHBOARD_PASSWORD", false);
     let state_file = configured_state_file(&cfg);
     println!(
@@ -925,6 +932,26 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
         }
     }
 
+    // —— OddsPapi 额度 ——
+    if cfg.oddspapi.enabled {
+        let cache_path = cfg.oddspapi_cache_path(state_file.as_deref());
+        let used = match oddspapi::Cache::load(&cache_path) {
+            Ok(c) => c.used_in(&oddspapi::month_key(now)).to_string(),
+            Err(e) => format!("?（{e}）"),
+        };
+        let n = cfg
+            .active_markets()
+            .filter(|m| cfg.oddspapi_target(m).is_some())
+            .count();
+        println!(
+            "\nOddsPapi：接 {n} 场；公司 {}；本月已用 {used}/{} 次请求（保留 {} 次）；计数文件 {}",
+            cfg.oddspapi.bookmakers.join("、"),
+            cfg.oddspapi.monthly_requests,
+            cfg.oddspapi.reserve_requests,
+            cache_path.display()
+        );
+    }
+
     // —— 比赛 ——
     println!(
         "\n比赛（{} 场，启用 {} 场）",
@@ -938,6 +965,9 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
         let mut sources: Vec<String> = Vec::new();
         if cfg.odds_api.enabled && m.odds_api.is_some() {
             sources.push("odds_api".into());
+        }
+        if let Some(t) = cfg.oddspapi_target(m) {
+            sources.push(format!("oddspapi(项目 {})", t.sport_id));
         }
         if cfg.manual_odds.enabled
             && let Some(qs) = manual_quotes.get(&m.id)
@@ -990,13 +1020,13 @@ async fn cmd_check(path: Option<PathBuf>, strict: bool, fetch: bool) -> Result<(
         }
         let has_odds = sources
             .iter()
-            .any(|x| x == "odds_api" || x.starts_with("手动赔率"));
+            .any(|x| x == "odds_api" || x.starts_with("oddspapi") || x.starts_with("手动赔率"));
         let lint_said = issues
             .iter()
             .any(|w| w.starts_with(&format!("{}: 没有赔率来源", m.id)));
         if !has_odds && !lint_said {
             issues.push(format!(
-                "{}：没有可用的赔率来源（odds_api 没开 / 手动赔率文件里没有这场），这场不会挂单",
+                "{}：没有可用的赔率来源（odds_api 没开、没接 OddsPapi、手动赔率文件里没有这场），这场不会挂单",
                 m.id
             ));
         }
@@ -1285,6 +1315,123 @@ async fn check_fetch(cfg: &AppConfig, now: chrono::DateTime<Utc>, issues: &mut V
                     }
                 },
             }
+        }
+    }
+
+    if cfg.oddspapi.enabled {
+        check_fetch_oddspapi(cfg, now, issues).await;
+    }
+}
+
+/// `check --fetch` 的 OddsPapi 部分：找比赛、拉一次赔率，逐家显示能不能用。会花请求额度。
+async fn check_fetch_oddspapi(
+    cfg: &AppConfig,
+    now: chrono::DateTime<Utc>,
+    issues: &mut Vec<String>,
+) {
+    let markets: Vec<oddspapi::OddsPapiMarket> = cfg
+        .active_markets()
+        .filter_map(|m| {
+            Some(oddspapi::OddsPapiMarket {
+                id: m.id.clone(),
+                target: cfg.oddspapi_target(m)?,
+                start: m.start_time,
+            })
+        })
+        .collect();
+    println!("\nOddsPapi（拉一次赔率，会花几次请求额度）");
+    if markets.is_empty() {
+        println!("  没有要接的比赛");
+        return;
+    }
+    let client = match oddspapi::Client::from_env(&cfg.oddspapi) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("  {e}：跳过");
+            return;
+        }
+    };
+    let cache = cfg.oddspapi_cache_path(configured_state_file(cfg).as_deref());
+    let report = oddspapi::check(&cfg.oddspapi, &client, &markets, Some(cache), now).await;
+    println!(
+        "  这次用了 {} 次请求；本月已用 {}/{} 次",
+        report.requests, report.used_after, cfg.oddspapi.monthly_requests
+    );
+    if let Some(e) = &report.error {
+        println!("  ✗ {e}");
+        issues.push(format!("OddsPapi：{e}"));
+    }
+    for r in &report.markets {
+        let Some(m) = cfg.markets.iter().find(|m| m.id == r.market) else {
+            continue;
+        };
+        println!("- {}（{} vs {}）", m.id, m.outcome_a, m.outcome_b);
+        if let Some(f) = &r.fixture {
+            println!(
+                "  比赛 {}：{}，{}，开赛 {}；A（{}）= participant{}",
+                f.id,
+                f.names,
+                f.league.as_deref().unwrap_or("?"),
+                f.start.map_or("?".into(), |t| format!(
+                    "{} UTC（北京 {}）",
+                    t.format("%m-%d %H:%M"),
+                    beijing(t)
+                )),
+                m.outcome_a,
+                if f.a_is_p1 { 1 } else { 2 }
+            );
+            if let Some(t) = f.start
+                && (t - m.start_time).abs() > cfg.engine.start_time_tolerance
+            {
+                println!(
+                    "  ⚠ 开赛时间和配置差 {} 分钟（运行时按最早的时间截止）",
+                    (t - m.start_time).num_minutes().abs()
+                );
+            }
+        }
+        let mut usable = 0;
+        for b in &r.books {
+            match (&b.quote, &b.note) {
+                (Some(q), _) => {
+                    usable += 1;
+                    let fair = prematch_mm::pricing::devig::devig(&q.odds, cfg.consensus.method)
+                        .ok()
+                        .and_then(|d| {
+                            prematch_mm::pricing::consensus::binary_prob(&d.probs, m.draw_rule)
+                                .map(|p| (p, d.margin))
+                        });
+                    println!(
+                        "  ✓ {}：{}{}{}",
+                        b.bookmaker,
+                        q.odds
+                            .iter()
+                            .map(|o| format!("{o:.3}"))
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                        fair.map_or(String::new(), |(p, margin)| format!(
+                            " → A 去水 {:.1}%（抽水 {:.1}%）",
+                            p * 100.0,
+                            margin * 100.0
+                        )),
+                        if b.rotated {
+                            "（这家主客队和 OddsPapi 相反，已对调）"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+                (None, Some(n)) => println!("  · {}：{n}", b.bookmaker),
+                (None, None) => {}
+            }
+        }
+        if let Some(p) = &r.problem {
+            println!("  ✗ {p}");
+            issues.push(format!("{}：OddsPapi {p}", m.id));
+            for c in &r.nearby {
+                println!("      候选：{c}");
+            }
+        } else if r.fixture.is_some() && usable == 0 {
+            println!("  ⚠ 现在没有一家能用（停盘、断线、套餐不含这些公司，或者还没开盘）");
         }
     }
 }
@@ -2089,7 +2236,9 @@ async fn cmd_run(
         ));
     }
 
-    let refresh = if cfg.odds_api.enabled {
+    // 轮询赔率的来源各有一个“请尽快刷新”信号（参考市场大幅漂移时引擎会请求）
+    let mut refresh: Vec<RefreshSignal> = Vec::new();
+    if cfg.odds_api.enabled {
         let signal = RefreshSignal::default();
         let markets: Vec<odds_api::OddsApiMarket> = cfg
             .active_markets()
@@ -2107,10 +2256,36 @@ async fn cmd_run(
             ev_tx.clone(),
             signal.clone(),
         ));
-        Some(signal)
-    } else {
-        None
-    };
+        refresh.push(signal);
+    }
+    if cfg.oddspapi.enabled {
+        let markets: Vec<oddspapi::OddsPapiMarket> = cfg
+            .active_markets()
+            .filter_map(|m| {
+                Some(oddspapi::OddsPapiMarket {
+                    id: m.id.clone(),
+                    target: cfg.oddspapi_target(m)?,
+                    start: m.start_time,
+                })
+            })
+            .collect();
+        if markets.is_empty() {
+            info!(
+                "OddsPapi 已开启，但没有要接的比赛（电竞比赛自动接，其他要写 [markets.oddspapi]）"
+            );
+        } else {
+            let signal = RefreshSignal::default();
+            let cache = cfg.oddspapi_cache_path(configured_state_file(&cfg).as_deref());
+            tokio::spawn(oddspapi::run(
+                cfg.oddspapi.clone(),
+                markets,
+                ev_tx.clone(),
+                signal.clone(),
+                Some(cache),
+            ));
+            refresh.push(signal);
+        }
+    }
     if cfg.manual_odds.enabled {
         let every = cfg
             .manual_odds

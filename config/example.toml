@@ -36,16 +36,17 @@ max_margin = 0.10              # 抽水超过 10% 的公司丢弃
 min_margin = -0.002            # 负抽水（倒挂）丢弃：通常是一边价格过期
 max_age_secs = 21600
 half_life_secs = 600           # 新鲜度权重半衰期
-anchors = ["pinnacle", "betfair_ex_eu", "betfair_ex_uk"]   # 锐庄锚：有锚时只用锚定价
+anchors = ["pinnacle", "betfair_ex_eu", "betfair_ex_uk", "betfair-ex"]   # 锐庄锚：有锚时只用锚定价（betfair-ex 是 OddsPapi 里的写法）
 default_weight = 1.0
 outlier_threshold = 0.04       # 偏离公允价 4¢ 以上的公司视为滞后/异常；两个锚互相偏离这么多（没有多数）就不报价
 single_source_dispersion = 0.01
-groups = { betfair_ex_eu = "betfair_ex", betfair_ex_uk = "betfair_ex" }   # 同一交易所的不同站点只算一家（取最新的一条）
+groups = { betfair_ex_eu = "betfair_ex", betfair_ex_uk = "betfair_ex", "betfair-ex" = "betfair_ex" }   # 同一交易所的不同站点、不同数据源里的名字只算一家（取最新的一条）
 
 [consensus.weights]
 pinnacle = 5.0
 betfair_ex_eu = 4.0
 betfair_ex_uk = 4.0
+"betfair-ex" = 4.0
 
 [quoter]
 tick = 0.01                    # Predict 价格最多 3 位有效数字；确认市场支持 0.001 再改小
@@ -142,7 +143,28 @@ every = "10m"
 within = "48h"
 every = "30m"
 
-[manual_odds]                  # 电竞没有 API 时：从比价网站读数写进文件，保存即生效
+[oddspapi]                     # 电竞（也可以接传统体育）的博彩公司赔率，自动拉。需要在 oddspapi.io 注册拿 API key
+enabled = false
+api_key_env = "ODDSPAPI_API_KEY"   # key 放环境变量，通过 X-API-Key 请求头发送，不会出现在 URL/日志里
+base_url = "https://v5.oddspapi.io"
+bookmakers = ["pinnacle", "1xbet", "bet365", "stake", "thunderpick.io"]   # 用哪几家（slug）。不能放 polymarket / kalshi（已经是参考市场）
+monthly_requests = 250         # 套餐每月请求次数（免费版 250）。程序自己计数，记在缓存文件里，重启不清零
+reserve_requests = 10          # 留给 check --fetch，不用于常规轮询
+# cache_file = "/data/oddspapi.json"   # 不写 = 状态文件所在目录下的 oddspapi.json
+min_interval = "60s"
+match_window = "3h"            # 不写 fixture_id 时按队名找比赛允许的开赛时间偏差；找到多场会跳过
+misses_before_lost = 2         # 连续几次找不到这场比赛就判定这个来源失效
+# 电竞比赛（sport = cs2 / dota2 / lol / valorant …）自动接；传统体育要在比赛里写 [markets.oddspapi] sport_id
+
+[[oddspapi.tiers]]             # 一次请求拉所有比赛，按最近一场的档位；额度不够时按剩余次数均摊到月底，会更慢
+within = "2h"
+every = "3m"
+
+[[oddspapi.tiers]]
+within = "48h"
+every = "20m"
+
+[manual_odds]                  # 没有 API 的比赛：从比价网站读数写进文件，保存即生效
 enabled = true
 path = "odds.toml"             # Railway 上写 "/data/odds.toml"（卷的挂载路径）
 reload_every = "2s"
@@ -217,6 +239,9 @@ outcome_a_name = "MOUZ"
 # event = "KXCS2GAME-26DEC051700MOUZONE"   # 事件 ticker（按队名自动找两队的市场，两本合并）；或写 ticker = "…-MOUZ"
 # outcome_a_name = "MOUZ"              # Kalshi 上 A 队的名字（默认用 outcome_a）
 # outcome_b_name = "THE ONE"           # Kalshi 上 B 队的名字（默认用 outcome_b）。两队名字都要对上，防止填成别的比赛
+# [markets.oddspapi]                   # 开了 [oddspapi] 后电竞比赛自动接，下面都可以不写
+# names = ["MOUZ", "The One"]          # OddsPapi 上的队名写法不同时填，顺序 [A, B]
+# fixture_id = "id17…"                 # 按队名找不到或同日两场时填（check --fetch 会列出候选）
 
 [markets.predict]
 market_id = "填写"             # Predict 市场 id（整数）
@@ -247,3 +272,6 @@ settlement_verified = false
 [markets.odds_api]
 sport_key = "basketball_nba"
 names = ["Los Angeles Lakers", "Boston Celtics"]   # 数据源里的名字，顺序 [A, B]
+
+# [markets.oddspapi]           # 传统体育也想用 OddsPapi 时写（会多花它的额度）
+# sport_id = 11                # 篮球 11、网球 12、棒球 13、美式橄榄球 14、冰球 15

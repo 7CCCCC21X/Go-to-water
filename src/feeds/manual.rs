@@ -241,6 +241,7 @@ pub fn parse(
             odds,
             as_of,
             source: SOURCE.into(),
+            changed_at: None,
         });
     }
     out.keys = items

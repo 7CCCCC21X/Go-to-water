@@ -202,6 +202,66 @@ impl Default for OddsApiConfig {
     }
 }
 
+/// OddsPapi v5：博彩公司赔率（电竞和传统体育都有）。见 [`crate::feeds::oddspapi`]。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OddsPapiConfig {
+    pub enabled: bool,
+    /// 存放 API key 的环境变量名（不要把 key 写进配置文件）。key 用 `X-API-Key` 请求头发送。
+    pub api_key_env: String,
+    pub base_url: String,
+    /// 用哪几家公司的赔率（OddsPapi 的 slug，例如 pinnacle）。必须列出来：官方提醒不限公司时
+    /// 一次响应可能有几十 MB。Polymarket、Kalshi 已经作为参考市场接入，不能放进来。
+    pub bookmakers: Vec<String>,
+    /// 套餐每月能发多少次请求（免费版 250）。OddsPapi 不在响应里告诉剩余次数，
+    /// 程序自己计数，记在缓存文件里，重启不清零。
+    pub monthly_requests: u32,
+    /// 留着不用于常规轮询的次数（给 `check --fetch` 排查问题用）。
+    pub reserve_requests: u32,
+    /// 计数和缓存文件。不写 = 状态文件所在目录下的 oddspapi.json（没有状态文件就放当前目录）。
+    pub cache_file: Option<String>,
+    /// 两次拉取的最小间隔（含提前刷新）。
+    #[serde(with = "dur")]
+    pub min_interval: Duration,
+    /// 按距开赛时间的轮询档位（取最紧的一档）。一次请求拉所有比赛，所以按最近的那场算。
+    pub tiers: Vec<PollTier>,
+    /// 不写 fixture_id 时，按队名找比赛允许的开赛时间偏差；找到多场直接跳过。
+    #[serde(with = "dur")]
+    pub match_window: Duration,
+    /// 连续多少次在响应里找不到这场比赛，就判定这个赔率来源失效（下架、改期）。
+    pub misses_before_lost: u32,
+}
+
+impl Default for OddsPapiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key_env: "ODDSPAPI_API_KEY".into(),
+            base_url: "https://v5.oddspapi.io".into(),
+            bookmakers: ["pinnacle", "1xbet", "bet365", "stake", "thunderpick.io"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            monthly_requests: 250,
+            reserve_requests: 10,
+            cache_file: None,
+            min_interval: Duration::seconds(60),
+            tiers: vec![
+                PollTier {
+                    within: Duration::hours(2),
+                    every: Duration::minutes(3),
+                },
+                PollTier {
+                    within: Duration::hours(48),
+                    every: Duration::minutes(20),
+                },
+            ],
+            match_window: Duration::hours(3),
+            misses_before_lost: 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ManualOddsConfig {
@@ -459,6 +519,32 @@ pub struct MarketOddsApi {
     pub names: Vec<String>,
 }
 
+/// 一场比赛在 OddsPapi 上的映射。电竞比赛不写也会自动接（按 sport 推断项目、按队名找比赛）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct MarketOddsPapi {
+    /// OddsPapi 的 sportId。电竞可以不写：按市场的 sport 推断（cs2 → 17、dota2 → 16、lol → 18、
+    /// valorant → 61 …）；传统体育要写（篮球 11、冰球 15、网球 12 …）。
+    #[serde(default)]
+    pub sport_id: Option<u32>,
+    /// OddsPapi 的 fixtureId（id 开头的字符串）。不写时按队名和开赛时间自动找。
+    #[serde(default)]
+    pub fixture_id: Option<String>,
+    /// OddsPapi 上 A、B（以及可选的平局）的名字，顺序 = [A, B, (平局)]。不写 = [outcome_a, outcome_b]。
+    /// 三个名字 = 三路盘（常规时间胜平负），需要市场的 draw_rule。
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+/// 一场比赛实际怎么接 OddsPapi（全局开关开着、项目确定）。见 [`AppConfig::oddspapi_target`]。
+#[derive(Debug, Clone, PartialEq)]
+pub struct OddsPapiTarget {
+    pub sport_id: u32,
+    /// [A, B] 或 [A, B, 平局]
+    pub names: Vec<String>,
+    pub fixture_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BookOutcome {
@@ -532,6 +618,8 @@ pub struct MarketConfig {
     #[serde(default)]
     pub odds_api: Option<MarketOddsApi>,
     #[serde(default)]
+    pub oddspapi: Option<MarketOddsPapi>,
+    #[serde(default)]
     pub predict: Option<MarketPredict>,
     #[serde(default)]
     pub initial_position: Option<InitialPosition>,
@@ -590,6 +678,7 @@ pub struct AppConfig {
     pub reconcile: ReconcileConfig,
     pub schedules: BTreeMap<String, ScheduleConfig>,
     pub odds_api: OddsApiConfig,
+    pub oddspapi: OddsPapiConfig,
     pub manual_odds: ManualOddsConfig,
     pub polymarket: PolymarketConfig,
     pub kalshi: KalshiConfig,
@@ -633,6 +722,61 @@ impl AppConfig {
             out.push(RefSource::Kalshi);
         }
         out
+    }
+
+    /// 这场比赛怎么接 OddsPapi；不接返回 None。
+    /// - 全局 `[oddspapi]` 没开：不接；
+    /// - 写了 `[markets.oddspapi]`：接，项目用 sport_id，没写就按 sport 推断；
+    /// - 没写：只有电竞自动接（The Odds API 没有电竞）。传统体育一般已经有 The Odds API，
+    ///   自动再接一份会多花两边的额度，要用就写 `[markets.oddspapi]`。
+    pub fn oddspapi_target(&self, m: &MarketConfig) -> Option<OddsPapiTarget> {
+        use crate::feeds::oddspapi::{is_esport, sport_id_for};
+        if !self.oddspapi.enabled {
+            return None;
+        }
+        let (sport_id, names, fixture_id) = match &m.oddspapi {
+            Some(o) => (
+                o.sport_id.or_else(|| sport_id_for(&m.sport))?,
+                o.names.clone(),
+                o.fixture_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !is_placeholder(f))
+                    .map(String::from),
+            ),
+            None => {
+                let id = sport_id_for(&m.sport).filter(|id| is_esport(*id))?;
+                (id, vec![], None)
+            }
+        };
+        let names = if names.is_empty() {
+            vec![m.outcome_a.clone(), m.outcome_b.clone()]
+        } else {
+            names
+        };
+        Some(OddsPapiTarget {
+            sport_id,
+            names,
+            fixture_id,
+        })
+    }
+
+    /// OddsPapi 缓存（请求计数、盘口目录、找到的比赛）文件的位置。
+    /// `state_file` = 实际生效的状态文件（环境变量 PREMATCH_STATE_FILE 优先于配置）。
+    pub fn oddspapi_cache_path(&self, state_file: Option<&Path>) -> std::path::PathBuf {
+        if let Some(p) = self
+            .oddspapi
+            .cache_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            return p.into();
+        }
+        match state_file.and_then(Path::parent) {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join("oddspapi.json"),
+            _ => "oddspapi.json".into(),
+        }
     }
 
     /// 停用（enabled = false）的市场在 Predict 上的 token → 市场 id。实盘启动时这些 token 上的
@@ -915,6 +1059,41 @@ impl AppConfig {
             positive("odds_api.tiers.every", tier.every)?;
             positive("odds_api.tiers.within", tier.within)?;
         }
+        let op = &self.oddspapi;
+        positive("oddspapi.min_interval", op.min_interval)?;
+        positive("oddspapi.match_window", op.match_window)?;
+        for tier in &op.tiers {
+            positive("oddspapi.tiers.every", tier.every)?;
+            positive("oddspapi.tiers.within", tier.within)?;
+        }
+        if op.enabled {
+            if op.monthly_requests <= op.reserve_requests {
+                bail!(
+                    "oddspapi.monthly_requests（{}）必须大于 reserve_requests（{}）",
+                    op.monthly_requests,
+                    op.reserve_requests
+                );
+            }
+            if op.misses_before_lost == 0 {
+                bail!("oddspapi.misses_before_lost 必须 ≥ 1");
+            }
+            if op.bookmakers.is_empty() {
+                bail!(
+                    "oddspapi.bookmakers 不能为空：要列出用哪几家公司（例如 [\"pinnacle\"]），不列时一次响应可能有几十 MB"
+                );
+            }
+            for b in &op.bookmakers {
+                let s = b.trim();
+                if s.is_empty() || s.contains(|c: char| c == ',' || c.is_whitespace()) {
+                    bail!("oddspapi.bookmakers 里的 {b:?} 不是合法的公司 slug");
+                }
+                if crate::feeds::oddspapi::is_reference_book(s) {
+                    bail!(
+                        "oddspapi.bookmakers 不能有 {s}：它已经作为参考市场接入，再算进公允价会重复计算"
+                    );
+                }
+            }
+        }
         positive("manual_odds.reload_every", self.manual_odds.reload_every)?;
         positive("polymarket.ping_every", self.polymarket.ping_every)?;
         positive(
@@ -973,6 +1152,7 @@ impl AppConfig {
                 ("predict.base_url", p.base_url.as_str()),
                 ("predict.rpc_url", rpc.as_str()),
                 ("odds_api.base_url", self.odds_api.base_url.as_str()),
+                ("oddspapi.base_url", self.oddspapi.base_url.as_str()),
                 ("kalshi.base_url", self.kalshi.base_url.as_str()),
                 ("polymarket.ws_url", self.polymarket.ws_url.as_str()),
                 ("polymarket.gamma_url", self.polymarket.gamma_url.as_str()),
@@ -1060,6 +1240,47 @@ impl AppConfig {
                         "市场 {}: odds_api.names 必须是 [A, B] 或 [A, B, 平局]",
                         m.id
                     ),
+                }
+            }
+            if let Some(op) = &m.oddspapi {
+                match op.names.len() {
+                    0 | 2 => {}
+                    3 if m.draw_rule.is_some() => {}
+                    3 => bail!(
+                        "市场 {}: oddspapi.names 有平局（3 个名字），必须指定 draw_rule",
+                        m.id
+                    ),
+                    _ => bail!(
+                        "市场 {}: oddspapi.names 必须是 [A, B] 或 [A, B, 平局]（或者不写，用 outcome_a / outcome_b）",
+                        m.id
+                    ),
+                }
+                if let Some(s) = op.sport_id
+                    && !(10..=99).contains(&s)
+                {
+                    bail!(
+                        "市场 {}: oddspapi.sport_id = {s} 不对（OddsPapi 的项目编号是两位数，例如 CS2 是 17）",
+                        m.id
+                    );
+                }
+                if self.oddspapi.enabled
+                    && op.sport_id.is_none()
+                    && crate::feeds::oddspapi::sport_id_for(&m.sport).is_none()
+                {
+                    bail!(
+                        "市场 {}: [markets.oddspapi] 没写 sport_id，按 sport = {:?} 也推断不出 OddsPapi 的项目编号",
+                        m.id,
+                        m.sport
+                    );
+                }
+                if let Some(f) = op.fixture_id.as_deref().map(str::trim)
+                    && !is_placeholder(f)
+                    && !(f.starts_with("id") && f.chars().all(|c| c.is_ascii_alphanumeric()))
+                {
+                    bail!(
+                        "市场 {}: oddspapi.fixture_id {f:?} 不像 OddsPapi 的比赛 id（id 开头的字母数字）",
+                        m.id
+                    );
                 }
             }
             if e.mode == Mode::Live && m.enabled.unwrap_or(true) {
@@ -1154,6 +1375,42 @@ impl AppConfig {
                     .into(),
             );
         }
+        if !self.oddspapi.enabled && self.active_markets().any(|m| m.oddspapi.is_some()) {
+            w.push(
+                "有市场配了 [markets.oddspapi]，但 [oddspapi] enabled = false：不会拉 OddsPapi 赔率"
+                    .into(),
+            );
+        }
+        // OddsPapi 的额度够不够让赔率一直新鲜（报价要求赔率不超过 max_anchor_age_normal_secs）
+        if self
+            .active_markets()
+            .any(|m| self.oddspapi_target(m).is_some())
+        {
+            let op = &self.oddspapi;
+            let usable = op
+                .monthly_requests
+                .saturating_sub(op.reserve_requests)
+                .max(1) as f64;
+            let month_secs = 30.0 * 86400.0;
+            let even = month_secs / usable;
+            let need = self.quoter.max_anchor_age_normal_secs;
+            if even > need {
+                let human = |s: f64| {
+                    if s >= 3600.0 {
+                        format!("{:.1} 小时", s / 3600.0)
+                    } else {
+                        format!("{:.0} 分钟", s / 60.0)
+                    }
+                };
+                w.push(format!(
+                    "oddspapi.monthly_requests = {}：平均约每 {}才能拉一次赔率，比报价允许的赔率最长年龄（{}）还久，大部分时间不会挂单。要全天保持赔率新鲜，每月至少约 {:.0} 次请求（开赛前 2 小时内还要每几分钟拉一次）",
+                    op.monthly_requests,
+                    human(even),
+                    human(need),
+                    (month_secs / (need * 0.8)).ceil()
+                ));
+            }
+        }
         for m in self.active_markets() {
             if !m.settlement_verified {
                 w.push(format!(
@@ -1190,10 +1447,17 @@ impl AppConfig {
             {
                 w.push(format!("{}: predict 的 market_id/token 仍是占位符", m.id));
             }
-            if m.odds_api.is_none() && !self.manual_odds.enabled {
+            let oddspapi = self.oddspapi_target(m).is_some();
+            if m.odds_api.is_none() && !self.manual_odds.enabled && !oddspapi {
                 w.push(format!(
-                    "{}: 没有赔率来源（odds_api 未配置且 manual_odds 未开启）",
+                    "{}: 没有赔率来源（odds_api 未配置、没接 OddsPapi、manual_odds 未开启）",
                     m.id
+                ));
+            }
+            if self.oddspapi.enabled && !oddspapi && m.odds_api.is_none() {
+                w.push(format!(
+                    "{}: 没接 OddsPapi（sport = {:?} 不是已知的电竞项目）。要接就写 [markets.oddspapi] sport_id = …",
+                    m.id, m.sport
                 ));
             }
         }
@@ -1667,6 +1931,116 @@ start_time = "2026-12-06T00:30:00Z"
 outcome_a = "Lakers"
 outcome_b = "Celtics"
 "#;
+
+    /// OddsPapi：电竞比赛自动接（不用写比赛配置），传统体育要写 [markets.oddspapi]；
+    /// 全局没开就都不接
+    #[test]
+    fn oddspapi_covers_esports_automatically() {
+        let on = format!("{SAMPLE}\n[oddspapi]\nenabled = true\n");
+        let cfg = AppConfig::parse(&on).unwrap();
+        let t = cfg.oddspapi_target(&cfg.markets[0]).expect("cs2 自动接");
+        assert_eq!(t.sport_id, 17);
+        assert_eq!(t.names, ["MOUZ", "THE ONE"], "默认用 outcome_a / outcome_b");
+        assert_eq!(t.fixture_id, None);
+        assert!(
+            cfg.oddspapi_target(&cfg.markets[1]).is_none(),
+            "NBA 没写 [markets.oddspapi]，不自动接"
+        );
+        let off = AppConfig::parse(SAMPLE).unwrap();
+        assert!(off.oddspapi_target(&off.markets[0]).is_none());
+        // 写了 [markets.oddspapi]：传统体育按 sport 推断，名字和比赛 id 用写的；占位符当没写
+        let nba = format!(
+            "{on}\n[markets.oddspapi]\nnames = [\"LA Lakers\", \"Boston\"]\nfixture_id = \"填写\"\n"
+        );
+        let cfg = AppConfig::parse(&nba).unwrap();
+        let t = cfg.oddspapi_target(&cfg.markets[1]).unwrap();
+        assert_eq!(t.sport_id, 11);
+        assert_eq!(t.names, ["LA Lakers", "Boston"]);
+        assert_eq!(t.fixture_id, None);
+        let pinned = nba.replace(
+            "fixture_id = \"填写\"",
+            "fixture_id = \"id1100013262926199\"",
+        );
+        let cfg = AppConfig::parse(&pinned).unwrap();
+        assert_eq!(
+            cfg.oddspapi_target(&cfg.markets[1])
+                .unwrap()
+                .fixture_id
+                .as_deref(),
+            Some("id1100013262926199")
+        );
+    }
+
+    #[test]
+    fn oddspapi_settings_are_validated() {
+        let on = format!("{SAMPLE}\n[oddspapi]\nenabled = true\n");
+        let with = |extra: &str| AppConfig::parse(&format!("{on}{extra}\n")).map(|_| ());
+        // 参考市场不能算进公允价
+        for b in ["kalshi", "Polymarket", "polymarket.us"] {
+            let e = with(&format!("bookmakers = [\"pinnacle\", \"{b}\"]")).unwrap_err();
+            assert!(format!("{e:#}").contains("参考市场"), "{e:#}");
+        }
+        assert!(with("bookmakers = []").is_err());
+        assert!(with("bookmakers = [\"pin nacle\"]").is_err());
+        assert!(with("monthly_requests = 10\nreserve_requests = 10").is_err());
+        assert!(with("misses_before_lost = 0").is_err());
+        assert!(with("min_interval = \"0s\"").is_err());
+        assert!(with("bookmakers = [\"pinnacle\", \"pinnacle+5\"]").is_ok());
+        // 比赛里的写法
+        let market = |extra: &str| {
+            AppConfig::parse(&format!("{on}\n[markets.oddspapi]\n{extra}\n")).map(|_| ())
+        };
+        assert!(
+            market("names = [\"A\", \"B\", \"Draw\"]").is_err(),
+            "三路要 draw_rule"
+        );
+        assert!(market("names = [\"A\"]").is_err());
+        assert!(
+            market("fixture_id = \"12345\"").is_err(),
+            "比赛 id 以 id 开头"
+        );
+        assert!(market("sport_id = 5").is_err());
+        assert!(market("sport_id = 11").is_ok());
+        let curling = on.replace("sport = \"nba\"", "sport = \"curling\"");
+        let e = AppConfig::parse(&format!("{curling}\n[markets.oddspapi]\n")).unwrap_err();
+        assert!(format!("{e:#}").contains("sport_id"), "{e:#}");
+        assert!(
+            AppConfig::parse(&format!("{curling}\n[markets.oddspapi]\nsport_id = 39\n")).is_ok()
+        );
+    }
+
+    #[test]
+    fn oddspapi_cache_sits_next_to_the_state_file_and_budget_is_linted() {
+        let cfg = AppConfig::parse(&format!("{SAMPLE}\n[oddspapi]\nenabled = true\n")).unwrap();
+        assert_eq!(
+            cfg.oddspapi_cache_path(Some(Path::new("/data/state.json"))),
+            Path::new("/data/oddspapi.json")
+        );
+        assert_eq!(
+            cfg.oddspapi_cache_path(Some(Path::new("state.json"))),
+            Path::new("oddspapi.json")
+        );
+        assert_eq!(cfg.oddspapi_cache_path(None), Path::new("oddspapi.json"));
+        let custom = AppConfig::parse(&format!(
+            "{SAMPLE}\n[oddspapi]\nenabled = true\ncache_file = \"/x/op.json\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            custom.oddspapi_cache_path(Some(Path::new("/data/state.json"))),
+            Path::new("/x/op.json")
+        );
+        // 免费版的额度：提醒大部分时间不会挂单
+        let lint = cfg.lint();
+        assert!(
+            lint.iter().any(|w| w.contains("monthly_requests = 250")),
+            "{lint:?}"
+        );
+        let paid = AppConfig::parse(&format!(
+            "{SAMPLE}\n[oddspapi]\nenabled = true\nmonthly_requests = 5000\n"
+        ))
+        .unwrap();
+        assert!(!paid.lint().iter().any(|w| w.contains("monthly_requests")));
+    }
 
     #[test]
     fn parse_and_merge() {

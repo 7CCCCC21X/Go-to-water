@@ -7,7 +7,7 @@
 !/config/example.toml
 !/config/odds.example.toml
 state*.json
-# 运行时生成的请求 / 认领 / 临时文件，手动赔率的“第一次出现时间”记录
+# 运行时生成的请求 / 认领 / 临时文件（含 oddspapi.json.tmp），手动赔率的“第一次出现时间”记录
 *.unhalt
 *.unhalt.*
 *.halt
@@ -15,6 +15,8 @@ state*.json
 *.taking
 *.tmp
 *.seen.json
+# OddsPapi 的请求计数和缓存
+oddspapi.json
 .env
 .env.*
 *.log

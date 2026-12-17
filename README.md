@@ -70,6 +70,7 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 | `RAILWAY_DEPLOYMENT_DRAINING_SECONDS` | `30` | **必须设**。Railway 默认 0 秒：发 SIGTERM 后立刻强杀，程序来不及全撤（实盘退出时最多等 15 秒撤单回执） |
 | `PREMATCH_CONFIG_TOML` | 整个 config.toml 的内容 | 多行变量：Raw Editor 里直接粘贴，或在输入框里按 Ctrl/Cmd+Enter 换行。手动赔率写 `[manual_odds] path = "/data/odds.toml"` |
 | `ODDS_API_KEY` | The Odds API key | 用 The Odds API 时才需要；建议 Seal |
+| `ODDSPAPI_API_KEY` | OddsPapi key | 自动拉电竞赔率时才需要（见下文“电竞赔率自动拉取”）；建议 Seal |
 | `PREDICT_API_KEY`、`PREDICT_PRIVATE_KEY` | | 实盘才需要。**务必 Seal**（封存后控制台和 API 都读不到值）。用专门的热钱包，只放需要的资金 |
 | `PREMATCH_LIVE` | `true` | 实盘开关。配置里 `engine.mode = "live"` 也要满足，两个都满足才会实盘 |
 | `PREMATCH_DRY_RUN` | `true` | 实盘前先只签名、不发送 |
@@ -107,7 +108,7 @@ Ctrl-C 和 SIGTERM（docker stop / systemd）都会触发“全撤后退出”�
 | `draw_rule` | 赔率有平局（三路）时必填：`not_a` / `split` / `void` |
 | `[markets.predict]` `market_id`、`token_a`、`token_b` | 来自 `GET /v1/markets/{id}` 的 `outcomes[].onChainId`；实盘启动时会再核对一遍，对不上直接拒绝启动 |
 | `[markets.polymarket]` `slug`（或 `token_a`） | 同一场比赛的 Polymarket 市场，作实时参考价 |
-| 赔率来源（二选一） | 传统体育：`[markets.odds_api]` 的 `sport_key` + `names`（或 `event_id`），并开 `[odds_api] enabled = true`、设 `ODDS_API_KEY`；电竞：手动赔率文件 `/data/odds.toml` |
+| 赔率来源（至少一个） | 传统体育：`[markets.odds_api]` 的 `sport_key` + `names`（或 `event_id`），并开 `[odds_api] enabled = true`、设 `ODDS_API_KEY`；电竞：开 `[oddspapi] enabled = true`、设 `ODDSPAPI_API_KEY`，电竞比赛自动接（见下文）；也可以用手动赔率文件 `/data/odds.toml` |
 | `quoter = { base_size = …, max_net_shares = … }` | 可选：这场的每次挂单数量和净仓上限 |
 
 全局只需要看一遍的：`[risk]` 的 `max_event_loss`（单场最坏亏损）和 `max_total_loss`（全部场次合计），以及实盘的 `[engine] mode = "live"`、`[predict] endpoints_verified`（测试网跑通后才改 `true`；测试网用 `base_url = "https://api-testnet.predict.fun"`、`chain_id = 97`）。
@@ -146,6 +147,27 @@ docker build -t prematch-mm .
 docker run --rm -p 8080:8080 -v "$PWD/data:/data" -e PREMATCH_CONFIG_TOML="$(cat config.toml)" -e DASHBOARD_PASSWORD=换成你的长密码 prematch-mm
 ```
 
+## 电竞赔率自动拉取（OddsPapi）
+
+The Odds API 没有电竞。电竞的博彩公司赔率用 [OddsPapi](https://oddspapi.io)（v5，已对照官方文档 docs.oddspapi.io 核对，2026-12-17）：CS2、Dota 2、LoL、Valorant、R6、CoD 等都有，公司里有 Pinnacle。
+
+**开启**：在 oddspapi.io 注册拿到 API key，放进环境变量 `ODDSPAPI_API_KEY`（Railway 上 Seal），配置里写
+
+```toml
+[oddspapi]
+enabled = true
+bookmakers = ["pinnacle", "1xbet", "bet365", "stake", "thunderpick.io"]   # 用哪几家（OddsPapi 的 slug）
+monthly_requests = 250        # 你的套餐每月能发多少次请求（免费版 250）
+```
+
+- **哪些比赛会接**：`sport` 是电竞项目（`cs2`、`dota2`、`lol`、`valorant`、`r6`、`cod`、`mlbb` 等）的比赛自动接，不用改比赛配置。程序按两队名字和开赛时间（前后 3 小时）去 OddsPapi 找这场比赛，找到的比赛记在缓存文件里，重启不用再找。名字写法不同时在比赛里加 `[markets.oddspapi] names = ["A 队在 OddsPapi 上的名字", "B 队"]`；同日两场、或者怎么都找不到时写 `fixture_id`（`check --fetch` 会列出开赛时间附近的候选比赛和它们的 `fixture_id`）。传统体育也能用（篮球、网球、冰球……），要在比赛里写 `[markets.oddspapi] sport_id = …`（会多花 OddsPapi 的额度）。
+- **用的是哪个盘口**：整场胜负（含加时，`moneyline` / `result`）。三个名字（含平局）时用常规时间胜平负（`1x2` / `fulltime`），需要比赛的 `draw_rule`。
+- **哪些公司的报价不用**：OddsPapi 标为断线（`staleOdds`，官方说当成停用开关）、停盘（`suspended`）、没有赔率、结果暂停下注（`active = false`）、整个盘口关闭的；Polymarket、Kalshi（已经是参考市场，配置里写了直接报错）。某家公司的主客队和 OddsPapi 相反（`participantsRotated`）时，按官方说明把它的“1”“2”对调；但只有这场还有别家没对调的公司可以对照时才用它——万一对调的理解有误，和别家一比就会被剔除（差 4¢ 以上），或者两家差太多直接不报价。
+- **报价时间**：按拉取时间算（官方：赔率接口返回的是现在的价格）。OddsPapi 给的变价时间（`changedAt`）只用在数据源监控里判断谁先动：价格几个小时不变很正常，不能当成过期。
+- **额度**：OddsPapi 不在响应里告诉还剩多少次，程序自己计数，记在缓存文件 `oddspapi.json`（和状态文件同一个目录，Railway 上就是 `/data/oddspapi.json`；`check --fetch` 用掉的次数也记进去）。每月 1 日（UTC）从 0 开始。本月剩下的次数（扣掉 `reserve_requests` 保留的 10 次）均摊到月底，算出最快多久能拉一次；一次请求拉所有比赛的赔率（最多 100 场），按离开赛最近的那场决定节奏：开赛前 48 小时内每 20 分钟、2 小时内每 3 分钟（`[[oddspapi.tiers]]`），额度不够时按均摊的间隔，更慢。用完后暂停到下个月，期间这些比赛没有 OddsPapi 赔率（有其他赔率来源的照常）。第一次遇到一个项目要多花 1 次请求查盘口目录、每天新比赛要多花 1 次去找比赛，这两样都缓存。连续出错时重试间隔翻倍（每次重试也花额度）；key 无效（401）停止拉取；套餐不含这个接口（403）1 小时后再试；限流（429）按 `Retry-After` 等。
+- **要多少额度**：报价要求赔率不超过 30 分钟（开赛前 2 小时内不超过 5 分钟），所以免费版的 250 次（平均 3 小时一次）只够试用，`check` 会提示。要全天做市，每月至少约 2000 次；每天有几场比赛的话，开赛前 2 小时每 3 分钟一次还要再加（每场约 40 次）。付费套餐按你选的公司和项目定价（电竞每个项目约 3 美元/月，公司另算），在官网价格页自己搭。
+- **核对**：`prematch-mm check --fetch` 会找比赛、拉一次赔率，逐家显示用不用、为什么（例如 `· stake：和这家的连接中断（staleOdds）`），能用的显示赔率和去水后 A 的概率，以及本月已用次数。每次要花 2–3 次请求。
+
 ## 参考市场（Polymarket / Kalshi）与防操纵
 
 报价的依据是博彩公司赔率（锚）。Polymarket 和 Kalshi 只作**参考**：发现锚过时、发现配错比赛或方向，以及在锚更新之间做小幅保护。有人可能在这两个市场上下单拉抬或打压价格，想把我们的报价带偏，所以程序这样防：
@@ -182,7 +204,7 @@ Kalshi 每场比赛是一个事件，每支队伍一个市场（YES = 该队赢�
 - **看哪里**：
   - 看板上的“数据源：谁先动”：每个源的“先动 / 联动”次数、跟随时晚多少、先动时领先多少、最近一小时变价次数、最近一次变价，最快的排在最上面（按先动的比例，再按跟随延迟）。
   - 日志每 5 分钟一行，例如 `数据源监控（最近 6 小时，≥1.0¢ 的联动 13 次）：谁先动 polymarket（先动 9/12，跟随时晚 6 秒）> kalshi（先动 2/11，跟随时晚 9 秒）> … ；最近一小时变价次数：polymarket 142、…`。JSON 日志里有 `fastest`（最快的源）和 `joint_moves` 两个字段。
-- **时间口径**：每个源按它自己给的时间算（博彩公司用读数时间，盘口用盘口时间）。定时拉取的源会晚一个拉取间隔以内：The Odds API 看 `[odds_api]` 的轮询档位，Kalshi 每 3 秒，Predict 盘口每 `book_poll_every`；Polymarket 是推送。手动赔率的时间是人写的，拿来比快慢意义不大。
+- **时间口径**：每个源按它自己给的时间算（博彩公司用读数时间，盘口用盘口时间）。OddsPapi 的公司用 OddsPapi 看到它变价的时间（`changedAt`），不受拉取间隔影响。其他定时拉取的源会晚一个拉取间隔以内：The Odds API 看 `[odds_api]` 的轮询档位，Kalshi 每 3 秒，Predict 盘口每 `book_poll_every`；Polymarket 是推送。手动赔率的时间是人写的，拿来比快慢意义不大。
 - **统计范围**：最近 6 小时的联动；“变价次数”是最近一小时。重启后从头统计。
 - 参数在 `[monitor]`：`move_cents`（默认 1.0，多少美分算一次移动）、`window`（默认 `"10m"`）、`report_every`（默认 `"5m"`）、`enabled`（默认开）。
 
@@ -306,10 +328,11 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 | EIP-712 订单 hash、签名、登录签名 | 与 Python eth-account 逐字节一致（单元测试） |
 | 金额计算 | 照官方 SDK；大数量与 Python 大整数结果一致（单元测试） |
 | The Odds API：`x-api-key` 头、盘口级 `last_update` 含义、`/v4/sports` 不计额度、错误码、额度重置 | 对照官方文档 the-odds-api.com |
+| OddsPapi：地址、`X-API-Key` 头、错误码和限流、盘口目录和结果 id、比赛列表、批量主盘赔率、公司状态（断线、停盘、主客队相反）、时间单位 | 对照官方文档和 OpenAPI 定义 docs.oddspapi.io（2026-12-17）；用本地模拟服务器（按官方示例的响应格式）跑通 `check --fetch` 和模拟盘：找比赛、对调主客队相反的公司、排除断线的公司、按 A/B 顺序算出公允价并挂单、重启后用缓存只花 1 次请求。**没有用真实 key 测过**（没有 key） |
 | Polymarket WS / Gamma | 照官方 Rust SDK（`polymarket_client_sdk_v2` 0.9.2）源码 |
 | Kalshi | 对照官方文档 docs.kalshi.com，并用真实接口核对（2026-12-08）：事件 / 市场结构、`orderbook_fp` 只给两边买单、未知 ticker 404 / 空簿、批量订单簿、限流；实际跑一场 CS2 比赛，两队市场合并后的盘口和参考价进入引擎和看板。2026-12-09 改完轮询后再用三场 Dota 2 比赛实跑：状态复查连续进行的 80 秒里，三场的 Kalshi 数据始终只有 0–2 秒的延迟 |
 | 防操纵 | 单元测试：尘埃单不改变参考价和报价、挂一下就撤的诱导单不会成为漂移基准（关掉确认窗口时会，作对照）、拉抬只抬卖价不抬买价、一个参考市场被推开时被忽略、两边都偏离要持续 30 秒才熔断、成交消息不影响盘口 |
-| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 373 个 |
+| 审计里的场景（10 场全局上限、只减仓旧单、开赛提前、停更赔率、超时未知、撤单部分拒绝、批量 401（本地模拟服务器）、异步取消、链上守卫、模拟盘重复吃单、重启后熔断/已实现盈亏/漂移基准恢复、坏锚与锚分歧、幽灵庄家、跨月额度、WS 未来时间戳……） | 单元/集成测试，共 396 个 |
 | 比赛等级 / discover | 2026-12-07 用 Polymarket Gamma 真实数据核对：电竞事件都带 `eventMetadata.leagueTier`（未来 48 小时 66 场全有），按 slug 查市场的返回里也有；实盘程序跑两场真实比赛，1 级参与、4 级按 `max_tier = 3` 被排除；`discover --toml` 生成的配置能通过校验 |
 | 网页看板 | 单元测试（密码校验、每个路径都要密码、安全头、HTTP 端到端、快照内容、告警合并）；浏览器实测桌面 / 手机 / 深色三种布局、严格 CSP 下无报错、停掉程序后显示“连接中断” |
 | 容器镜像 | 本地 Docker 构建并运行：配置来自 `PREMATCH_CONFIG_TOML`、赔率文件在挂载的 `/data`、运行中更新赔率生效、JSON 日志、程序为 PID 1、SIGTERM 全撤后退出码 0 |
@@ -317,7 +340,7 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 **仍需你确认：**
 
 - 实盘从没连过真实的 Predict（开发环境网络受限）。先在测试网（`base_url = https://api-testnet.predict.fun`、`chain_id = 97`）完整跑一轮：下单 → 撤单 → 成交 → 重启对账，再把 `endpoints_verified` 改为 true。
-- OddsPapi（电竞赔率 API）没有实现。电竞先用手动赔率文件。
+- OddsPapi 没有用真实 key 测过：第一次开启后先跑 `prematch-mm check --fetch`，看比赛找得对不对、A 是 participant1 还是 2、各家赔率和去水后的概率是否合理（尤其是标着“主客队相反，已对调”的公司，和别家对一下）。免费版每月只有 250 次请求，只够试用。
 - 只支持 EOA 私钥签名，不支持 Predict 智能账户。
 - 实时成交通知用的是 REST 轮询（默认 2 秒），没接 WebSocket `predictWalletEvents`；成交在链上结算后才可见，会有几秒延迟。
 - 运行期间不要在同一账户手动交易、合并或赎回这些市场（链上守卫会熔断）。
@@ -330,6 +353,6 @@ venue/predict  ── (自家盘口, 市场状态, 成交回报, 持仓, USDT) �
 ## 运行测试
 
 ```bash
-cargo test                                   # 373 个单元 / 集成测试
+cargo test                                   # 396 个单元 / 集成测试
 cargo clippy --all-targets -- -D warnings
 ```
